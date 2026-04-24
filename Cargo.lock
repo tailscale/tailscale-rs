@@ -6338,9 +6338,11 @@ dependencies = [
 name = "ts_elixir"
 version = "0.8.0"
 dependencies = [
+ "futures-util",
  "rustler",
  "static_assertions",
  "tailscale",
+ "tap",
  "tokio",
  "tracing",
  "tracing-subscriber",
