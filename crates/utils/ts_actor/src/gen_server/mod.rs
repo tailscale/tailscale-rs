@@ -405,6 +405,21 @@ impl Action {
     }
 }
 
+impl<T> From<Result<T, Error>> for Action {
+    fn from(value: Result<T, Error>) -> Self {
+        match value {
+            Ok(_) => Action::None,
+            Err(e) => Action::Stop(Err(e)),
+        }
+    }
+}
+
+impl From<Error> for Action {
+    fn from(e: Error) -> Self {
+        Action::Stop(Err(e))
+    }
+}
+
 /// Reply to a genserver call message.
 ///
 /// This is typically returned by [`ReplyHandle::commit`] in [`GenServer::handle_call`].
