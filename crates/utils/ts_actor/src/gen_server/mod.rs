@@ -28,7 +28,7 @@ use futures_util::FutureExt;
 
 use crate::{
     Error, Handle, Message, MonitorGuard, ProcContext, ProcFuture, StaticStorage, SystemMessage,
-    ToProcName, msg_match,
+    ToProcName, msg_match, protocol,
 };
 
 mod handle;
@@ -98,6 +98,11 @@ where
                     },
                     Cast: Cast(msg) => {
                         action = genserver.handle_cast(&ctx, &mut state, msg).await;
+                    },
+                    protocol::supervisor::Terminate: protocol::supervisor::Terminate(_timeout) => {
+                        // don't handle the timeout explicitly, let the parent kill us if needed
+                        genserver.terminate(&ctx, state).await;
+                        return Ok(());
                     },
                     else msg => {
                         action = genserver.handle_info(&ctx, &mut state, msg).await;
