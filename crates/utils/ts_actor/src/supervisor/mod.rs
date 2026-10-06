@@ -6,8 +6,9 @@ use core::time::Duration;
 use smol_str::SmolStr;
 
 use crate::{
-    Error, LinkExitReason, ProcContext, ProcFuture, StaticProcFuture, StaticStorage, SystemMessage,
-    ToProcName, error::RuntimeStopped, gen_server, gen_server::GenServer, pid::Pid,
+    Error, LinkExitReason, Message, MonitorGuard, ProcContext, ProcFuture, StaticProcFuture,
+    StaticStorage, SystemMessage, ToProcName, error::RuntimeStopped, gen_server,
+    gen_server::GenServer, pid::Pid, protocol,
 };
 
 struct State {
@@ -65,6 +66,17 @@ pub async fn start_child(
     gen_server::call_typed::<_, Supervisor>(ctx, sup, StartChild(child_spec)).await?
 }
 
+struct TerminateChild(SmolStr);
+
+/// Dynamically remove the child with the given `child_id`.
+pub async fn terminate_child(
+    ctx: &ProcContext,
+    sup: &dyn ToProcName,
+    child_id: SmolStr,
+) -> Result<Option<(Pid, ChildSpec)>, Error> {
+    gen_server::call_typed::<_, Supervisor>(ctx, sup, TerminateChild(child_id)).await
+}
+
 struct WhichChild(SmolStr);
 
 /// Get the pid of the child with the specified id.
@@ -74,6 +86,16 @@ pub async fn which_child(
     child_id: SmolStr,
 ) -> Result<Option<(Pid, ChildType)>, Error> {
     gen_server::call_typed::<_, Supervisor>(ctx, sup, WhichChild(child_id)).await
+}
+
+struct WhichChildren;
+
+/// Report the set of children for this supervisor.
+pub async fn which_children(
+    ctx: &ProcContext,
+    sup: &dyn ToProcName,
+) -> Result<BTreeMap<SmolStr, Pid>, Error> {
+    gen_server::call_typed::<_, Supervisor>(ctx, sup, WhichChildren).await
 }
 
 /// Ensure that the child with the given id exists.
@@ -127,6 +149,74 @@ crate::impl_call!(Supervisor, StartChild, Result<Pid, StartChildError>, ctx, sta
 
 crate::impl_call!(
     Supervisor,
+    TerminateChild,
+    Option<(Pid, ChildSpec)>,
+    ctx,
+    state,
+    TerminateChild(id),
+    handle,
+    {
+        let Some(spec) = state.specs.remove(&id) else {
+            return handle.commit(None).into();
+        };
+
+        let Some(pid) = state.pid_lookup.remove(&id) else {
+            tracing::error!(%id, "child spec stored but nothing in pid lookup");
+            return handle.commit(None).into();
+        };
+
+        state.child_ids.remove(&pid);
+
+        let timeout = match spec.shutdown {
+            Shutdown::Kill => {
+                // only errors are if pid is already dead (fine) or the runtime is down (also fine)
+                let _result = ctx.kill(&pid).await;
+                return handle.commit(Some((pid, spec))).into();
+            }
+            Shutdown::Polite => None,
+            Shutdown::Timeout(dur) => Some(dur),
+        };
+
+        match ctx
+            .send(&pid, Message::new(protocol::supervisor::Terminate(timeout)))
+            .await
+        {
+            Ok(()) => {}
+            Err(e) => {
+                // noproc is fine, intended effect. don't handle runtimestopped explicitly (just let the
+                // runtime come down).
+                if !matches!(e, Error::NoProc | Error::RuntimeStopped) {
+                    tracing::error!(error = %e, "unexpected error telling process to shut down");
+                }
+
+                return handle.commit(Some((pid, spec))).into();
+            }
+        }
+
+        let Ok(monitor) = MonitorGuard::new(ctx, &pid).await else {
+            // either a noproc or the runtime is down, bail
+            return handle.commit(Some((pid, spec))).into();
+        };
+
+        let _ret = ctx
+            .recv_where(|msg| {
+                if let Some(msg) = msg.downcast_ref::<SystemMessage>()
+                    && let SystemMessage::Down(handle, _pid) = msg
+                    && *handle == monitor.handle()
+                {
+                    return true;
+                }
+
+                false
+            })
+            .await;
+
+        handle.commit(Some((pid, spec))).into()
+    }
+);
+
+crate::impl_call!(
+    Supervisor,
     WhichChild,
     Option<(Pid, ChildType)>,
     _ctx,
@@ -143,6 +233,19 @@ crate::impl_call!(
         };
 
         caller_handle.commit(Some((*pid, spec.ty))).into()
+    }
+);
+
+crate::impl_call!(
+    Supervisor,
+    WhichChildren,
+    BTreeMap<SmolStr, Pid>,
+    _ctx,
+    state,
+    _,
+    handle,
+    {
+        handle.commit(state.pid_lookup.clone()).into()
     }
 );
 
@@ -230,7 +333,11 @@ impl GenServer for Supervisor {
         Ok((state, gen_server::Action::None))
     }
 
-    crate::typed_call!(StartChild);
+    async fn terminate(&self, _ctx: &ProcContext, _state: Self::State) {
+        // TODO(npry): ordered child shutdown
+    }
+
+    crate::typed_call!(StartChild, TerminateChild, WhichChild, WhichChildren);
     crate::typed_info!(SystemMessage);
 }
 

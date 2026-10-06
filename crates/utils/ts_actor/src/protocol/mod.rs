@@ -5,3 +5,4 @@
 //! with [`registry::Reply`].
 
 pub mod registry;
+pub mod supervisor;
