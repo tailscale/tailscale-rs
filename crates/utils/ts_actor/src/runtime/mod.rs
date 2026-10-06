@@ -30,6 +30,8 @@ use inner::Inner;
 pub(crate) use inner::RtInner;
 pub(crate) use process::{ProcessInitState, ProcessState};
 
+use crate::error::NoProc;
+
 /// Construct a new runtime around the given executor.
 ///
 /// This uses `parking_lot` mutexes.
@@ -79,10 +81,10 @@ impl<T> Rt for T where T: RtInner {}
 impl dyn Rt {
     /// Send a message to `pid`.
     ///
-    /// Returns [`Error::NoProc`] if the process doesn't exist.
-    pub fn send(&self, pid: Pid, message: Message) -> Result<(), Error> {
+    /// Returns [`NoProc`] if the process doesn't exist.
+    pub fn send(&self, pid: Pid, message: Message) -> Result<(), NoProc> {
         <dyn RtInner>::with_proc_mut(self, pid, move |p| p.mailbox.send(message))?
-            .map_err(|_| Error::NoProc)
+            .map_err(|_| NoProc)
     }
 
     /// Spawn a process with the given process constructor, links, and monitors.
@@ -116,8 +118,8 @@ impl dyn Rt {
 
     /// Check that the process corresponding to `pid` is alive.
     ///
-    /// If not, returns `Err(Error::NoProc)`.
-    pub fn check_proc(&self, pid: Pid) -> Result<(), Error> {
+    /// If not, returns [`NoProc`].
+    pub fn check_proc(&self, pid: Pid) -> Result<(), NoProc> {
         <dyn RtInner>::with_proc(self, pid, |_| {})
     }
 

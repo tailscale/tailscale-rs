@@ -233,7 +233,7 @@ pub trait RtInner: Send + Sync {
 
 impl dyn RtInner {
     /// Execute the closure `f` on the [`ProcessState`] corresponding to `pid`.
-    pub fn with_proc<T>(&self, pid: Pid, f: impl FnOnce(&ProcessState) -> T) -> Result<T, Error> {
+    pub fn with_proc<T>(&self, pid: Pid, f: impl FnOnce(&ProcessState) -> T) -> Result<T, NoProc> {
         let mut f = Some(f);
         let mut out = None;
 
@@ -248,7 +248,7 @@ impl dyn RtInner {
         &self,
         pid: Pid,
         f: impl FnOnce(&mut ProcessState) -> T,
-    ) -> Result<T, Error> {
+    ) -> Result<T, NoProc> {
         let mut f = Some(f);
         let mut out = None;
 
