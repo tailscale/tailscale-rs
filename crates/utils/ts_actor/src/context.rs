@@ -393,6 +393,15 @@ impl ProcContext {
         Ok(())
     }
 
+    /// Kill the given process.
+    ///
+    /// May return [`NoProc`] or [`RuntimeStopped`].
+    pub async fn kill(&self, proc: &dyn ToProcName) -> Result<(), Error> {
+        let pid = self.whereis(proc).await?;
+        self.rt()?.kill(pid)?;
+        Ok(())
+    }
+
     pub(crate) fn rt(&self) -> Result<Arc<dyn Rt>, RuntimeStopped> {
         self.handle.runtime()
     }
