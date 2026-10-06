@@ -3,6 +3,7 @@
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
+    vec::Vec,
 };
 use core::{
     any::{Any, TypeId},
@@ -15,8 +16,11 @@ use smol_str::SmolStr;
 type Map<K, V> = BTreeMap<K, V>;
 
 use crate::{
-    Error, Message, ProcContext, ProcFuture, StaticStorage, ToProcName, actors::forward_stream,
-    gen_server, gen_server::GenServer, pid::Pid,
+    Error, Message, ProcContext, ProcFuture, StaticStorage, ToProcName,
+    actors::forward_stream,
+    gen_server,
+    gen_server::{Action, GenServer, TypedReplyHandle},
+    pid::Pid,
 };
 
 /// Default name for the bus actor.
@@ -138,6 +142,23 @@ where
 {
     let resp = gen_server::call_typed::<_, TypedBus>(ctx, bus, GetRetained::new::<M>()).await?;
     Ok(resp.map(|x| x.downcast().unwrap()))
+}
+
+/// Get the value for type `M`, waiting for it to appear if it's not already present.
+pub async fn get_wait<M>(ctx: &ProcContext) -> Result<M, Error>
+where
+    M: Any,
+{
+    get_wait_named::<M>(ctx, &DEFAULT_NAME).await
+}
+
+/// Get the value for type `M`, waiting for it to appear if it's not already present.
+pub async fn get_wait_named<M>(ctx: &ProcContext, bus: &dyn ToProcName) -> Result<M, Error>
+where
+    M: Any,
+{
+    let resp = gen_server::call_typed::<_, TypedBus>(ctx, bus, GetWait::new::<M>()).await?;
+    Ok(resp.downcast().unwrap())
 }
 
 /// Publish an optionally-retained message to the bus.
@@ -264,6 +285,7 @@ where
 pub struct SubState {
     retained: Option<Box<dyn PublishMsg>>,
     recipients: BTreeSet<Pid>,
+    waiting: Vec<TypedReplyHandle<Message>>,
 }
 
 /// Minor abstraction for published messages to support cloning even if the underlying value
@@ -309,7 +331,7 @@ crate::impl_cast!(TypedBus, Register, ctx, state, Register { pid, tid }, {
 
     sub_state.recipients.insert(pid);
 
-    gen_server::Action::None
+    Action::None
 });
 
 crate::impl_cast!(
@@ -321,7 +343,7 @@ crate::impl_cast!(
     {
         #[allow(clippy::question_mark)] // not semantically appropriate
         let Some(sub_state) = state.get_mut(&tid) else {
-            return gen_server::Action::None;
+            return Action::None;
         };
 
         sub_state.recipients.remove(&pid);
@@ -330,7 +352,7 @@ crate::impl_cast!(
             state.remove(&tid);
         }
 
-        gen_server::Action::None
+        Action::None
     }
 );
 
@@ -346,6 +368,10 @@ crate::impl_cast!(
     },
     {
         let sub_state = state.entry(tid).or_default();
+
+        for waiter in sub_state.waiting.drain(..) {
+            waiter.send_reply(ctx, message.clone_to_msg()).await;
+        }
 
         let mut any_missing = false;
 
@@ -375,7 +401,7 @@ crate::impl_cast!(
             });
         }
 
-        gen_server::Action::None
+        Action::None
     }
 );
 
@@ -397,6 +423,26 @@ crate::impl_call!(
     }
 );
 
+crate::impl_call!(
+    TypedBus,
+    GetWait,
+    Message,
+    _ctx,
+    state,
+    GetWait(tid),
+    handle,
+    {
+        let sub_state = state.entry(tid).or_default();
+
+        let Some(ret) = sub_state.retained.as_ref().map(|x| x.clone_to_msg()) else {
+            sub_state.waiting.push(handle);
+            return (None, Action::None);
+        };
+
+        handle.commit(ret).into()
+    }
+);
+
 impl GenServer for TypedBus {
     type Args = ();
     type State = Map<TypeId, SubState>;
@@ -405,11 +451,11 @@ impl GenServer for TypedBus {
         &self,
         _ctx: &ProcContext,
         _args: Self::Args,
-    ) -> Result<(Self::State, gen_server::Action), Error> {
+    ) -> Result<(Self::State, Action), Error> {
         Ok(Default::default())
     }
 
-    crate::typed_call!(GetRetained);
+    crate::typed_call!(GetRetained, GetWait);
     crate::typed_cast!(Register, Unregister, Publish);
 }
 
@@ -492,6 +538,19 @@ impl GetRetained {
         M: Any,
     {
         GetRetained(TypeId::of::<M>())
+    }
+}
+
+/// Get the value for type `M`, waiting indefinitely for it to be published.
+#[derive(Debug, Copy, Clone)]
+pub struct GetWait(TypeId);
+
+impl GetWait {
+    const fn new<M>() -> Self
+    where
+        M: Any,
+    {
+        Self(TypeId::of::<M>())
     }
 }
 
