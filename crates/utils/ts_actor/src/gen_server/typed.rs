@@ -542,6 +542,7 @@ macro_rules! impl_call {
                 $t: $msg,
                 $handle: $crate::gen_server::TypedReplyHandle<$rep>,
             ) -> $crate::gen_server::TypedCallResult<$rep> {
+                #[allow(unused_braces)]
                 $body
             }
         }
@@ -581,6 +582,7 @@ macro_rules! impl_cast {
                 $state: &mut Self::State,
                 $t: $msg,
             ) -> $crate::gen_server::Action {
+                #[allow(unused_braces)]
                 $body
             }
         }
@@ -620,6 +622,7 @@ macro_rules! impl_info {
                 $state: &mut Self::State,
                 $t: $msg,
             ) -> $crate::gen_server::Action {
+                #[allow(unused_braces)]
                 $body
             }
         }
