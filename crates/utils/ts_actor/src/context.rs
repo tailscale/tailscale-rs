@@ -348,10 +348,13 @@ impl ProcContext {
     }
 
     /// Send `message` to the process specified by `pid`.
+    ///
+    /// May error with either [`Error::NoProc`] or [`Error::RuntimeStopped`].
     pub async fn send(&self, name: &dyn ToProcName, message: Message) -> Result<(), Error> {
         let pid = self.whereis(name).await?;
+        self.rt()?.send(pid, message)?;
 
-        self.rt()?.send(pid, message)
+        Ok(())
     }
 
     /// Register this process as `name` with the global registry.
@@ -373,7 +376,8 @@ impl ProcContext {
 
     /// Check whether the proc identified by `pid` is alive.
     pub fn check_proc(&self, pid: Pid) -> Result<(), Error> {
-        self.rt()?.check_proc(pid)
+        self.rt()?.check_proc(pid)?;
+        Ok(())
     }
 
     /// Report the [`Pid`] of the global registry.
