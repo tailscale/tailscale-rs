@@ -113,7 +113,11 @@ impl<Reply> TypedReplyHandle<Reply> {
         TypedReply::new(self, reply)
     }
 
-    fn into_untyped(self) -> ReplyHandle {
+    /// Convert this handle into a [`ReplyHandle`], erasing the `Reply` type association.
+    ///
+    /// You must ensure that the message sent through the handle is of type `Reply`, or else
+    /// [`call_typed`] may panic.
+    pub fn into_untyped(self) -> ReplyHandle {
         ReplyHandle {
             pid: self.pid,
             rf: self.rf,
