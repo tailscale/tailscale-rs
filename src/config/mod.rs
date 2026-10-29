@@ -8,6 +8,9 @@ use ts_keys::PersistState;
 #[cfg(unix)]
 mod unix;
 
+#[cfg(windows)]
+mod windows;
+
 const CONTROL_URL_VAR: &str = "TS_CONTROL_URL";
 const HOSTNAME_VAR: &str = "TS_HOSTNAME";
 const AUTHKEY_VAR: &str = "TS_AUTH_KEY";
@@ -217,14 +220,43 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
 
     cfg_if::cfg_if! {
         if #[cfg(unix)] {
+            // TODO(npry): bail with std::io::Error::other, see
+            //  https://github.com/tailscale/tailscale-rs/issues/510
             if !unix::check_perms(&mut f).await? {
                 tracing::warn!(
-                    "tailscale-rs keyfile has dangerous permissions (expected 0600): fixing"
+                    "tailscale-rs keyfile has dangerous permissions (expected 0600): fixing (this will become a hard error in the future)"
                 );
 
                 if let Err(e) = unix::fix_perms(&mut f).await {
-                    // TODO(npry): bail with std::io::Error::other
-                    tracing::error!(error = %e, "failed to fix permissions for key file, this will become a hard error in the future");
+                    tracing::error!(error = %e, "failed to fix permissions for key file");
+                }
+            }
+        } else if #[cfg(windows)] {
+            match windows::check_perms(&f) {
+                Ok(()) => {},
+                Err(windows::CheckError::Windows(e)) => {
+                    return Err(e.into());
+                },
+                Err(e @ windows::CheckError::WrongOwner) => {
+                    // NOTE(npry): if you're reading this to debug this error, this is
+                    // to mitigate a potential threat vector where another user creates the key file
+                    // before tailscale-rs runs for the first time, and they hold open a handle to
+                    // it. If this happened, their handle would survive tailscale-rs auto-fixing the
+                    // file owner and they would be able to read the key material we write into it.
+                    // Hence, the only generally safe behavior in this case is for us to refuse to
+                    // load the file if it has the wrong owner.
+
+                    tracing::error!(error = %e, "key file is owned by another user, refusing to load");
+
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
+                },
+                // TODO(npry): bail with std::io::Error::other, see
+                //  https://github.com/tailscale/tailscale-rs/issues/510
+                Err(e) => {
+                    tracing::warn!(error = %e, "key file has wrong permissions, fixing (this will become a hard error in the future)");
+                    if let Err(e) = windows::fix_perms_for_path(path) {
+                        tracing::error!(error = %e, "failed to fix permissions for key file");
+                    }
                 }
             }
         } else {
@@ -244,22 +276,28 @@ async fn try_write(
 ) -> Result<(), crate::Error> {
     use tokio::io::AsyncWriteExt;
 
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    cfg_if::cfg_if! {
+        if #[cfg(windows)] {
+            let f = windows::open_for_write(path);
+        } else {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
 
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
+            #[cfg(unix)]
+            {
+                opts.mode(0o600);
+            }
+
+            #[cfg(not(unix))]
+            {
+                tracing::warn!(
+                    "protection of key state file permissions is not implemented on this platform"
+                );
+            }
+
+            let f = opts.open(path.as_ref()).await;
+        }
     }
-
-    #[cfg(not(unix))]
-    {
-        tracing::warn!(
-            "protection of key state file permissions is not implemented on this platform"
-        );
-    }
-
-    let f = opts.open(path.as_ref()).await;
 
     let mut f = f.map_err(|e| {
         tracing::error!(error = %e, "opening key file for write");
