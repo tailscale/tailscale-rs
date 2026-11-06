@@ -37,6 +37,20 @@ pub enum StartChildError {
     Other(#[from] Error),
 }
 
+impl StartChildError {
+    /// Unwrap this [`StartChildError`] to an [`Error`].
+    ///
+    /// # Panics
+    ///
+    /// If this is [`StartChildError::Exists`].
+    pub fn unwrap(self) -> Error {
+        match self {
+            StartChildError::Exists => panic!("child already exists"),
+            StartChildError::Other(e) => e,
+        }
+    }
+}
+
 struct StartChild(ChildSpec);
 
 /// Dynamically add a child with the given `child_spec` to the supervisor process `sup`.
@@ -49,6 +63,45 @@ pub async fn start_child(
     child_spec: ChildSpec,
 ) -> Result<Pid, StartChildError> {
     gen_server::call_typed::<_, Supervisor>(ctx, sup, StartChild(child_spec)).await?
+}
+
+struct WhichChild(SmolStr);
+
+/// Get the pid of the child with the specified id.
+pub async fn which_child(
+    ctx: &ProcContext,
+    sup: &dyn ToProcName,
+    child_id: SmolStr,
+) -> Result<Option<(Pid, ChildType)>, Error> {
+    gen_server::call_typed::<_, Supervisor>(ctx, sup, WhichChild(child_id)).await
+}
+
+/// Ensure that the child with the given id exists.
+///
+/// This is a convenience helper which checks [`which_child`] before calling
+/// [`start_child`]. It does not guarantee atomicity -- only intended to be used in cases
+/// where a single process interacts with the supervisor.
+///
+/// # Panics
+///
+/// May panic if a child of the same name is created concurrently with this call on the
+/// same supervisor.
+pub async fn ensure_child(
+    ctx: &ProcContext,
+    sup: &dyn ToProcName,
+    child_id: SmolStr,
+    make_spec: impl FnOnce() -> ChildSpec,
+) -> Result<Pid, Error> {
+    match which_child(ctx, &sup, child_id.clone()).await? {
+        Some((pid, _)) => Ok(pid),
+        None => {
+            let spec = make_spec();
+
+            start_child(ctx, &sup, spec)
+                .await
+                .map_err(StartChildError::unwrap)
+        }
+    }
 }
 
 struct Supervisor;
@@ -71,6 +124,27 @@ crate::impl_call!(Supervisor, StartChild, Result<Pid, StartChildError>, ctx, sta
 
     caller_handle.commit(result).into()
 });
+
+crate::impl_call!(
+    Supervisor,
+    WhichChild,
+    Option<(Pid, ChildType)>,
+    _ctx,
+    state,
+    WhichChild(id),
+    caller_handle,
+    {
+        let Some(spec) = state.specs.get(&id) else {
+            return caller_handle.commit(None).into();
+        };
+
+        let Some(pid) = state.pid_lookup.get(&id) else {
+            panic!("supervisor has child spec but no pid entry");
+        };
+
+        caller_handle.commit(Some((*pid, spec.ty))).into()
+    }
+);
 
 crate::impl_info!(Supervisor, SystemMessage, ctx, state, msg, {
     match msg {
