@@ -119,7 +119,7 @@ pub async fn call(
 ) -> Result<Message, Error> {
     let mon = MonitorGuard::new(ctx, server).await?;
 
-    let rf = ctx.new_ref()?;
+    let rf = ctx.new_handle()?;
     ctx.send(
         server,
         Message::new(Call {

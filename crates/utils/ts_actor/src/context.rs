@@ -28,7 +28,7 @@ pub struct ProcContext {
 impl ProcContext {
     /// Generate a new [`Handle`], which is completely unique compared to any [`Handle`] generated
     /// before.
-    pub fn new_ref(&self) -> Result<Handle, RuntimeStopped> {
+    pub fn new_handle(&self) -> Result<Handle, RuntimeStopped> {
         Ok(self.rt()?.new_handle())
     }
 
@@ -258,7 +258,7 @@ impl ProcContext {
     /// # struct MyRequest(ts_actor::Handle);
     /// # struct MyResponse(ts_actor::Handle);
     /// # rt.run(async |ctx| {
-    /// let rf = ctx.new_ref()?;
+    /// let rf = ctx.new_handle()?;
     ///
     /// ctx.send(&"target_pid", Message::new(MyRequest(rf))).await?;
     /// let rep = ctx.recv_where(|msg| {
