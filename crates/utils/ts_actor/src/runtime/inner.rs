@@ -475,8 +475,9 @@ where
         let monitored_pid = {
             let mon_proc = monitoring_proc.read();
             let Some(&monitored_pid) = mon_proc.monitors.get(&monitor_handle) else {
-                tracing::error!("requested monitor doesn't exist");
-                return Err(Error::BadArg);
+                // When the monitored process dies, it removes itself from the monitoring
+                // process's monitor table, so this is expected.
+                return Ok(());
             };
 
             monitored_pid

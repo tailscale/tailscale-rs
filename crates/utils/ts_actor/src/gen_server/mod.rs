@@ -140,7 +140,6 @@ pub async fn call(
             }
 
             let Some(rep) = msg.downcast_ref::<CallReply>() else {
-                tracing::trace!("msg no match");
                 return false;
             };
 

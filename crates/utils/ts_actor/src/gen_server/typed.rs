@@ -42,7 +42,12 @@ where
     GS: TypedCall<M>,
 {
     let result = crate::gen_server::call(ctx, server, Message::new(msg)).await?;
-    result.downcast().map_err(|_| Error::BadArg)
+    result.downcast().map_err(|_| {
+        tracing::error!(
+            "bad reply downcast in gen_server::call_typed (is the handler registered?)"
+        );
+        Error::BadArg
+    })
 }
 
 /// Send a cast to the [`GenServer`] identified by `server`.
