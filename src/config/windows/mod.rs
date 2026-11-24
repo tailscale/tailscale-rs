@@ -67,7 +67,7 @@ use windows::{
             GetSecurityDescriptorControl, GetTokenInformation, INHERITED_ACE,
             InitializeSecurityDescriptor, IsValidSid, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID, SetSecurityDescriptorControl,
             SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
             TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
         },
@@ -82,6 +82,10 @@ use windows::{
     },
     core::{Owned, PCWSTR, PWSTR},
 };
+
+mod aligned_buf;
+
+use aligned_buf::AlignedBuf;
 
 /// A DACL which holds exactly two explicit entries to a) allow full access for the
 /// specified principal and b) allow `DELETE` for `Administrators`.
@@ -499,7 +503,7 @@ pub fn fix_perms_for_path(path: impl AsRef<Path>) -> std::io::Result<()> {
 /// A SID which owns and manages the allocation of its backing storage.
 ///
 /// Convertible to/from the [`PSID`] that most of the win32 security APIs expect.
-struct OwnedSid(Vec<u8>);
+struct OwnedSid(AlignedBuf);
 
 impl OwnedSid {
     fn copy_from(psid: PSID) -> windows::core::Result<Self> {
@@ -510,10 +514,10 @@ impl OwnedSid {
 
         // SAFETY: checked that the sid is valid.
         let len = unsafe { GetLengthSid(psid) };
-        let mut out = vec![0u8; len as usize];
+        let mut out = AlignedBuf::zeroed::<SID>(len as usize);
 
         // SAFETY: length is specified as the length in bytes for both getlengthsid and copysid.
-        unsafe { CopySid(len, PSID(out.as_mut_ptr() as *mut _), psid) }?;
+        unsafe { CopySid(len, PSID(out.as_mut_c_void()), psid) }?;
 
         Ok(Self(out))
     }
@@ -523,12 +527,12 @@ impl OwnedSid {
     /// Assumes no domain component.
     fn well_known(ty: WELL_KNOWN_SID_TYPE) -> windows::core::Result<Self> {
         let mut len = 32u32;
-        let mut out = vec![0u8; len as usize];
+        let mut out = AlignedBuf::zeroed::<SID>(len as usize);
 
-        unsafe { CreateWellKnownSid(ty, None, Some(PSID(out.as_mut_ptr() as *mut _)), &mut len) }?;
+        unsafe { CreateWellKnownSid(ty, None, Some(PSID(out.as_mut_c_void())), &mut len) }?;
 
         // CreateWellKnownSid mutates len to indicate how many bytes it actually took up.
-        out.truncate(len as usize);
+        out.resize(len as usize);
 
         Ok(Self(out))
     }
@@ -539,7 +543,7 @@ impl OwnedSid {
     ///
     /// You must guarantee that the returned [`PSID`] doesn't outlive this [`OwnedSid`].
     unsafe fn as_psid(&mut self) -> PSID {
-        PSID(self.0.as_mut_ptr() as *mut _)
+        PSID(self.0.as_mut_c_void())
     }
 }
 
@@ -562,23 +566,21 @@ fn process_owner_sid() -> windows::core::Result<OwnedSid> {
             Err(e) => return Err(e),
         }
 
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = AlignedBuf::zeroed::<TOKEN_USER>(len as _);
 
         // SAFETY: no specific safety invariants, just ffi.
         GetTokenInformation(
             *token_handle,
             TokenUser,
-            Some(buf.as_mut_ptr() as _),
+            Some(buf.as_mut_c_void()),
             len,
             &mut len,
         )?;
 
-        // SAFETY: Win32 told us it got the token successfully in the last call, and we requested
-        // TokenUser, so the buffer can be interpreted as a TOKEN_USER.
+        // SAFETY: Win32 told us it got the token successfully in the last call, we requested
+        // TokenUser, and AlignedBuf guarantees pointer alignment, so the buffer can be interpreted
+        // as a TOKEN_USER.
         let ret = (*(buf.as_mut_ptr() as *mut TOKEN_USER)).User.Sid;
-        if ret.is_invalid() {
-            return Err(ERROR_INVALID_DATA.into());
-        }
 
         OwnedSid::copy_from(ret)
     }
