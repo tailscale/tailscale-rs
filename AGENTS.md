@@ -37,6 +37,7 @@
 - Clippy runs with `-D warnings` and `--all-features`, so code behind features (e.g. `axum`,
   `ssh`) must be warning-free too.
 - Tests run with `cargo nextest`; doc tests run separately with `cargo test --doc`.
+- Use `mdbook build` in the `guide` directory to check the user guide.
 
 ## Commits and changes
 
