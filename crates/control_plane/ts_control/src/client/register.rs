@@ -147,8 +147,6 @@ pub async fn register(
         ..Default::default()
     };
 
-    tracing::info!(?register_req);
-
     let body = if cfg!(debug_assertions) {
         serde_json::to_string_pretty(&register_req)?
     } else {

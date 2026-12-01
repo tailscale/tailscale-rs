@@ -9,7 +9,7 @@ use tokio::time::MissedTickBehavior;
 use ts_control::StateUpdate;
 use ts_logtail::client::LogtailClient;
 use ts_logtail::id::LogtailPrivateId;
-use ts_logtail::model::{LogEntryBuilder, MetricsExportType};
+use ts_logtail::model::{LogEntry, MetricsExportType};
 use ts_metrics_core::{Metrics, MetricsSnapshot};
 
 const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
@@ -19,7 +19,6 @@ pub struct LogtailExporter {
     metrics: Arc<Metrics>,
     prev_snapshot: MetricsSnapshot,
     logtail_client: LogtailClient,
-    log_entry_builder: LogEntryBuilder
 }
 
 #[derive(Clone)]
@@ -51,8 +50,7 @@ impl kameo::Actor for LogtailExporter {
             last_name_report: Instant::now() - NAME_REPORT_INTERVAL,
             metrics: args.env.metrics.clone(),
             prev_snapshot: MetricsSnapshot::new(&*args.env.metrics),
-            logtail_client: LogtailClient::new(collection, args.logtail_id),
-            log_entry_builder: LogEntryBuilder::new(&args.crate_features),
+            logtail_client: LogtailClient::new(collection, args.logtail_id, args.crate_features.as_str()),
         })
     }
 }
@@ -71,7 +69,7 @@ impl Message<Tick> for LogtailExporter {
             MetricsExportType::DELTA
         };
 
-        let Some(le) = self.log_entry_builder.new_metrics_export(export_type, &self.prev_snapshot, &cur_snapshot) else {
+        let Some(le) = LogEntry::with_metrics(export_type, &self.prev_snapshot, &cur_snapshot) else {
             return;
         };
         if self.logtail_client.post_log_entry(&le).await.is_err() {
