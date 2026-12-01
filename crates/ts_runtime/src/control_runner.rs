@@ -314,13 +314,12 @@ impl ControlRunner {
             mrb = mrb.preferred_derp(id);
         }
 
-        let latencies: Vec<(String, f64)> = store.DerpLatency.with_iter(KV_OWNER, |latencies| {
-            latencies
-                .map(|(id, latency)| (ts_netcheck::latency_map_key(*id), *latency))
-                .collect()
-        });
-        if !latencies.is_empty() {
-            mrb = mrb.derp_latencies(latencies.iter().map(|(k, v)| (k.as_str(), *v)));
+        if !store.DerpLatency.is_empty() {
+            mrb = store.DerpLatency.with_iter(KV_OWNER, |latencies| {
+                mrb.derp_latencies(
+                    latencies.map(|(id, latency)| (ts_netcheck::latency_map_key(*id), *latency)),
+                )
+            });
         }
 
         let client_name = self.params.config.format_client_name();

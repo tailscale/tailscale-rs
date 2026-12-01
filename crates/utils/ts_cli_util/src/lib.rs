@@ -158,20 +158,20 @@ pub async fn set_closest_derp(
     let Some(RegionResult { id, .. }) = regions.first() else {
         return Err("no derp regions found".into());
     };
+    let id = *id;
 
     let mr = MapRequestBuilder::new(keys)
         .as_request()
-        .preferred_derp(*id)
-        .derp_latencies(regions.iter().map(|result| {
-            (
-                result.latency_map_key.as_str(),
-                result.latency.as_secs_f64(),
-            )
-        }))
+        .preferred_derp(id)
+        .derp_latencies(
+            regions
+                .into_iter()
+                .map(|result| (result.latency_map_key, result.latency.as_secs_f64())),
+        )
         .build();
 
     ts_control::client::send_map_request(mr, &control_url.join("machine/map").unwrap(), conn)
         .await?;
 
-    Ok((*id, map.get(id).unwrap().servers.clone()))
+    Ok((id, map.get(&id).unwrap().servers.clone()))
 }

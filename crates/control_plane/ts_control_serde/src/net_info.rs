@@ -1,4 +1,4 @@
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, string::String};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,7 +6,7 @@ use crate::derp_map::RegionId;
 
 /// Map of stringified DERP region IDs and address families to their average latency in
 /// milliseconds.
-pub type DerpLatencyMap<'a> = BTreeMap<&'a str, f64>;
+pub type DerpLatencyMap = BTreeMap<String, f64>;
 
 /// Indicates the type of physical link (layer 2) connecting a Tailscale node to the network.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -76,7 +76,7 @@ pub struct NetInfo<'a> {
     ///
     /// This should only be updated rarely, or when there's a material change, as any change here
     /// also gets uploaded to the control plane.
-    pub derp_latency: Option<DerpLatencyMap<'a>>,
+    pub derp_latency: Option<DerpLatencyMap>,
     /// Encodes both which firewall mode was selected and why, to help debug iptables-vs-nftables
     /// issues. The string is of the form "{nft,ift}-REASON", like "nft-forced" or "ipt-default".
     ///
