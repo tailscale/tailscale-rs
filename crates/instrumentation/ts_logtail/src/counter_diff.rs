@@ -22,24 +22,26 @@ impl <'a, 'b> Iterator for CounterDiffIterator<'a, 'b> {
     type Item = CounterDiff;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.idx < self.prev.values.len() && self.prev.values[self.idx] == self.cur.values[self.idx] {
+        while self.idx < self.prev.len() && self.prev.metric_value(self.idx) == self.cur.metric_value(self.idx) {
             self.idx += 1;
         }
 
-        if self.idx == self.prev.values.len() {
+        if self.idx == self.prev.len() {
             None
         } else {
-            let diff = self.cur.values[self.idx] - self.prev.values[self.idx];
+            let result = Some(CounterDiff {
+                idx: self.idx,
+                name: self.prev.metric_name(self.idx),
+                diff: self.cur.metric_value(self.idx) - self.prev.metric_value(self.idx),
+            });
             self.idx += 1;
-            Some(CounterDiff {
-                metric_id: self.idx - 1,
-                diff,
-            })
+            result
         }
     }
 }
 
 pub struct CounterDiff {
-    pub metric_id: usize,
+    pub idx: usize,
+    pub name: &'static str,
     pub diff: usize,
 }

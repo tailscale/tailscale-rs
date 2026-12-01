@@ -25,7 +25,7 @@ macro_rules! define_metrics {
                 /// Names for all of the counters. The format is "tsrs_<category>_<name>". This array
                 /// is indexed by metric id, the same as `MetricsSnapshot`. If that ever fails to hold
                 /// then we will report metrics with the wrong name.
-                pub const NAMES: [&'static str; 0usize $( $( + __replace_expr!($names, 1usize))+ )+] = [
+                const NAMES: [&'static str; 0usize $( $( + __replace_expr!($names, 1usize))+ )+] = [
                     $($(concat!("tsrs_", stringify!($categories), "_", stringify!($names)),)+)+
                 ];
             }
@@ -47,7 +47,7 @@ macro_rules! define_metrics {
             pub struct MetricsSnapshot {
                 /// This array is indexed by metric id, the same as `Metrics::NAMES`. If that ever
                 /// fails to hold then we will report metrics with the wrong name.
-                pub values: [usize; 0usize $( $( + __replace_expr!($names, 1usize))+ )+]
+                values: [usize; 0usize $( $( + __replace_expr!($names, 1usize))+ )+]
             }
 
             impl MetricsSnapshot {
@@ -67,7 +67,65 @@ macro_rules! define_metrics {
 
                     snapshot
                 }
+
+                pub fn len(&self) -> usize {
+                    self.values.len()
+                }
+                
+                pub fn point(&self, idx: usize) -> Point {
+                    Point {
+                        name: Metrics::NAMES[idx],
+                        value: self.values[idx],
+                    }
+                }
+
+                pub fn metric_value(&self, idx: usize) -> usize {
+                    self.values[idx]
+                }
+
+                pub fn metric_name(&self, idx: usize) -> &'static str {
+                    Metrics::NAMES[idx]
+                }
             }
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a MetricsSnapshot {
+    type Item = Point;
+    type IntoIter = PointIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        PointIter {
+            idx: 0,
+            snapshot: self,
+        }
+    }
+}
+
+pub struct Point {
+    pub name: &'static str,
+    pub value: usize,
+}
+
+pub struct PointIter<'a> {
+    idx: usize,
+    snapshot: &'a MetricsSnapshot,
+}
+
+impl <'a> Iterator for PointIter<'a> {
+    type Item = Point;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.idx >= self.snapshot.len() {
+            None
+        } else {
+            let result = Some(Point {
+                name: self.snapshot.metric_name(self.idx),
+                value: self.snapshot.metric_value(self.idx),
+            });
+            self.idx += 1;
+            result
         }
     }
 }

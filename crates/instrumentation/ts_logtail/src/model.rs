@@ -5,7 +5,7 @@ use serde::Serializer;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use ts_metrics_core::{Metrics, MetricsSnapshot};
+use ts_metrics_core::{Metrics, MetricsSnapshot, Point};
 
 const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version
@@ -100,20 +100,20 @@ impl<'a, 'b> Display for LogtailMetricsSerializer<'a, 'b> {
         match self.export_type {
             MetricsExportType::DELTA => {
                 for diff in CounterDiffIterator::new(self.prev, self.cur) {
-                    id_buf.encode((diff.metric_id + 1) as u64);
+                    id_buf.encode((diff.idx + 1) as u64);
                     value_buf.encode(diff.diff as u64);
                     f.write_fmt(format_args!("I{}{}", id_buf, value_buf))?;
                 }
             },
             MetricsExportType::FULL => {
-                let mut iter = Metrics::NAMES.iter().enumerate();
                 let mut name_len_buf = enc::VarintBuf::new();
 
-                while let Some((metric_id, metric_name)) = iter.next() {
-                    name_len_buf.encode(metric_name.len() as u64);
-                    id_buf.encode((metric_id + 1) as u64);
-                    value_buf.encode(self.cur.values[metric_id] as u64);
-                    f.write_fmt(format_args!("N{}{}S{}{}", name_len_buf, metric_name, id_buf, value_buf))?;
+                let mut iter = self.cur.into_iter().enumerate();
+                while let Some((idx, Point { name, value })) = iter.next() {
+                    name_len_buf.encode(name.len() as u64);
+                    id_buf.encode((idx + 1) as u64);
+                    value_buf.encode(value as u64);
+                    f.write_fmt(format_args!("N{}{}S{}{}", name_len_buf, name, id_buf, value_buf))?;
                 }
             }
         }
