@@ -149,7 +149,7 @@ impl StateFile for KeyFile {
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize, Default)]
 #[cfg(feature = "metrics")]
 struct LogtailFile {
     logtail_id: ts_logtail::id::LogtailPrivateId,
@@ -161,16 +161,6 @@ impl StateFile for LogtailFile {
 
     fn into_state(self) -> Self::State {
         self.logtail_id
-    }
-}
-
-#[cfg(feature = "metrics")]
-impl Default for LogtailFile {
-    fn default() -> Self {
-        let mut result = LogtailFile {
-            logtail_id: ts_logtail::id::LogtailPrivateId::default(),
-        };
-        result
     }
 }
 
