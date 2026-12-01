@@ -18,8 +18,6 @@ chrono = { workspace = true, features = ["now", "serde"] }
 hex.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-reqwest-middleware.workspace = true
-reqwest-tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

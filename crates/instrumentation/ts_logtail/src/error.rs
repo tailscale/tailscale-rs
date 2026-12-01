@@ -39,8 +39,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-impl From<reqwest_middleware::Error> for Error {
-    fn from(error: reqwest_middleware::Error) -> Self {
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
         tracing::error!(%error, "http error");
         Error::Internal(InternalErrorKind::Http)
     }
