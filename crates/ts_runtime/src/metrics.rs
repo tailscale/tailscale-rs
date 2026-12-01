@@ -3,7 +3,6 @@
 use crate::env::Env;
 use kameo::actor::ActorRef;
 use kameo::message::{Context, Message};
-use std::ops::Sub;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::MissedTickBehavior;
@@ -49,7 +48,7 @@ impl kameo::Actor for LogtailExporter {
         let collection = "tailnode.log.tailscale.io";
 
         Ok(LogtailExporter {
-            last_name_report: Instant::now().sub(NAME_REPORT_INTERVAL),
+            last_name_report: Instant::now() - NAME_REPORT_INTERVAL,
             metrics: args.env.metrics.clone(),
             prev_snapshot: MetricsSnapshot::new(&*args.env.metrics),
             logtail_client: LogtailClient::new(collection, args.logtail_id),
@@ -66,7 +65,7 @@ impl Message<Tick> for LogtailExporter {
 
     async fn handle(&mut self, _: Tick, _: &mut Context<Self, Self::Reply>) {
         let cur_snapshot = MetricsSnapshot::new(&*self.metrics);
-        let export_type = if Instant::now().sub(self.last_name_report).ge(&NAME_REPORT_INTERVAL) {
+        let export_type = if self.last_name_report.elapsed() >= NAME_REPORT_INTERVAL {
             MetricsExportType::FULL
         } else {
             MetricsExportType::DELTA
