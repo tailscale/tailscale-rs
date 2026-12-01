@@ -2,7 +2,7 @@ use bytes::Bytes;
 use smoltcp::{iface::SocketHandle, socket::tcp};
 
 use crate::netcore::{
-    Netstack,
+    Netstack, WARN_PENDING_CLOSES,
     command::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
@@ -100,14 +100,28 @@ impl Netstack {
                 }
             }
 
-            TcpStreamCommand::Close => {
+            TcpStreamCommand::Drop { abort } => {
                 let handle = handle.unwrap();
 
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
-                sock.close();
-
+                if abort {
+                    sock.abort();
+                } else {
+                    sock.close();
+                }
                 self.pending_tcp_closes.push(handle);
+                Response::Ok
+            }
 
+            TcpStreamCommand::Shutdown => {
+                let handle = handle.unwrap();
+                self.socket_set.get_mut::<tcp::Socket>(handle).close();
+                Response::Ok
+            }
+
+            TcpStreamCommand::Abort => {
+                let handle = handle.unwrap();
+                self.socket_set.get_mut::<tcp::Socket>(handle).abort();
                 Response::Ok
             }
         }
@@ -117,25 +131,31 @@ impl Netstack {
     #[tracing::instrument(skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self) {
         self.pending_tcp_closes.retain(|&handle| {
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
-
-            let should_remove = state == tcp::State::Closed;
+            let sock = self.socket_set.get::<tcp::Socket>(handle);
+            let should_remove =
+                sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none();
             if should_remove {
                 self.socket_set.remove(handle);
             }
 
             !should_remove
         });
+
+        let num_pending_closes = self.pending_tcp_closes.len();
+        let excessive = num_pending_closes > WARN_PENDING_CLOSES;
+        if excessive && !self.excessive_pending_warned {
+            tracing::warn!(num_pending_closes, "excessive number of pending tcp closes");
+        }
+        self.excessive_pending_warned = excessive;
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
         let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
 
         match sock.state() {
-            tcp::State::Established => {
+            // CLOSE-WAIT means the peer sent a FIN after the handshake completed, but there may be
+            // data to read from the connection, so return Connected.
+            tcp::State::Established | tcp::State::CloseWait => {
                 tracing::trace!("connection succeeded");
                 TcpStreamResponse::Connected { handle }.into()
             }
