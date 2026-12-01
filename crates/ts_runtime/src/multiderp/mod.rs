@@ -65,10 +65,6 @@ impl kameo::Actor for Multiderp {
     }
 }
 
-/// Notify other actors that the derp map in the kv store has changed.
-#[derive(Clone)]
-pub struct DerpMapUpdate;
-
 impl Multiderp {
     async fn ensure_all_regions(&self, slf: &ActorRef<Self>) {
         let regions: Vec<(RegionId, DerpRegion)> =
@@ -153,16 +149,8 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Multiderp {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if notifications
-                    .iter()
-                    .any(|n| matches!(n, kv::Notification::DerpMap(_)))
-                {
-                    // Handle changes to the derp map and then notify other actors.
+                if kv::has_derp_map(&notifications) {
                     self.ensure_all_regions(ctx.actor_ref()).await;
-
-                    if let Err(e) = self.env.publish(DerpMapUpdate).await {
-                        tracing::error!(error = %e, "publishing derp map update");
-                    }
                 }
             }
             StreamMessage::Finished(()) => {

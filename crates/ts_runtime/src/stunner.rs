@@ -5,14 +5,14 @@ use std::{
 
 use kameo::{
     actor::{ActorRef, Spawn},
-    message::{Context, Message},
+    message::{Context, Message, StreamMessage},
 };
 use tokio::{sync::oneshot, time::MissedTickBehavior};
 use ts_derp::IpUsage;
 use ts_netcheck::stun::TransactionId;
 use zerocopy::IntoBytes;
 
-use crate::{dataplane::IncomingStunMsg, direct::DirectActor, env::Env, multiderp::DerpMapUpdate};
+use crate::{dataplane::IncomingStunMsg, direct::DirectActor, env::Env, kv};
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 
@@ -79,7 +79,7 @@ impl kameo::Actor for Stunner {
     type Error = crate::Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        env.subscribe::<DerpMapUpdate>(&slf).await?;
+        env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
         env.scheduler
             .tell(
@@ -109,14 +109,24 @@ impl Message<Tick> for Stunner {
     }
 }
 
-impl Message<DerpMapUpdate> for Stunner {
+impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        _: DerpMapUpdate,
-        _ctx: &mut Context<Self, Self::Reply>,
+        msg: ts_kv_store_kameo::Message<kv::Notification>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        match msg {
+            StreamMessage::Next(notifications) if !kv::has_derp_map(&notifications) => return,
+            StreamMessage::Finished(()) => {
+                tracing::error!("kv store subscription ended, restarting");
+                ctx.stop();
+                return;
+            }
+            _ => {}
+        }
+
         let was_empty = self.servers.is_empty();
         self.servers.clear();
 

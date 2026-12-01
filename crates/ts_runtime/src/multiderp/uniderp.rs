@@ -110,7 +110,7 @@ impl kameo::Actor for Uniderp {
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
 
-        args.env.subscribe::<super::DerpMapUpdate>(&slf).await?;
+        args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
         args.env
             .register(Some(Self::name(args.region_id)), &slf)
@@ -141,49 +141,6 @@ impl kameo::Actor for Uniderp {
     }
 }
 
-impl Message<super::DerpMapUpdate> for Uniderp {
-    type Reply = ();
-
-    async fn handle(&mut self, _msg: super::DerpMapUpdate, ctx: &mut Context<Self, Self::Reply>) {
-        let Some(region) = self
-            .env
-            .kv_store()
-            .DerpMap
-            .get(KV_OWNER, &self.runner_state.region_id)
-        else {
-            tracing::debug!(
-                region_id = ?self.runner_state.region_id,
-                "derp region disappeared from map, stopping"
-            );
-            ctx.stop();
-            return;
-        };
-
-        if self.runner_state.region == region {
-            return;
-        }
-
-        tracing::debug!(id = %self.runner_state.region_id, "region changed, restarting task");
-        self.runner_state.region = region;
-
-        self.task.unlink(ctx.actor_ref()).await;
-        self.task.stop_gracefully().await.unwrap();
-        self.task
-            .wait_for_shutdown_with_result(|e| {
-                if let Err(e) = e {
-                    tracing::error!(error = ?e, "shutting down derp task on region update");
-                }
-            })
-            .await;
-
-        self.task = Task::spawn_link(
-            ctx.actor_ref(),
-            start_runner(self.runner_state.clone()).boxed(),
-        )
-        .await;
-    }
-}
-
 impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
     type Reply = ();
 
@@ -194,10 +151,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if notifications
-                    .iter()
-                    .any(|n| matches!(n, kv::Notification::DerpLatency(_)))
-                {
+                if kv::has_derp_latency(&notifications) {
                     let preferred = derp_latency::preferred_region(self.env.kv_store(), KV_OWNER);
                     self.home_derp_tx.send_if_modified(|x| {
                         let new_val = preferred == Some(self.runner_state.region_id);
@@ -206,6 +160,43 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
 
                         changed
                     });
+                }
+
+                if kv::has_derp_map(&notifications) {
+                    let Some(region) = self
+                        .env
+                        .kv_store()
+                        .DerpMap
+                        .get(KV_OWNER, &self.runner_state.region_id)
+                    else {
+                        tracing::debug!(
+                            region_id = ?self.runner_state.region_id,
+                            "derp region disappeared from map, stopping"
+                        );
+                        ctx.stop();
+                        return;
+                    };
+
+                    if self.runner_state.region != region {
+                        tracing::debug!(id = %self.runner_state.region_id, "region changed, restarting task");
+                        self.runner_state.region = region;
+
+                        self.task.unlink(ctx.actor_ref()).await;
+                        self.task.stop_gracefully().await.unwrap();
+                        self.task
+                            .wait_for_shutdown_with_result(|e| {
+                                if let Err(e) = e {
+                                    tracing::error!(error = ?e, "shutting down derp task on region update");
+                                }
+                            })
+                            .await;
+
+                        self.task = Task::spawn_link(
+                            ctx.actor_ref(),
+                            start_runner(self.runner_state.clone()).boxed(),
+                        )
+                        .await;
+                    }
                 }
             }
             StreamMessage::Finished(()) => {

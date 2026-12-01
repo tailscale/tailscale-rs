@@ -525,10 +525,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if notifications
-                    .iter()
-                    .any(|n| matches!(n, kv::Notification::DerpLatency(_)))
-                {
+                if kv::has_derp_latency(&notifications) {
                     self.update_map_request().await;
                 }
             }

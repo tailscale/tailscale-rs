@@ -136,3 +136,15 @@ impl MultiIndexRead<IpNet, PeerId> for BartRouteIndex {
             .map(|ids| ids.iter())
     }
 }
+
+pub fn has_derp_map(notifications: &[Notification]) -> bool {
+    notifications
+        .iter()
+        .any(|n| matches!(n, Notification::DerpMap(_)))
+}
+
+pub fn has_derp_latency(notifications: &[Notification]) -> bool {
+    notifications
+        .iter()
+        .any(|n| matches!(n, Notification::DerpLatency(_)))
+}
