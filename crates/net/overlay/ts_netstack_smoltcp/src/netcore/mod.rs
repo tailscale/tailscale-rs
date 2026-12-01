@@ -37,6 +37,15 @@ use util::NoopCapDev;
 pub use util::{DisplayExt, DisplayToDebug, OptionExt, ResultExt};
 pub use wake_device::AsyncWakeDevice;
 
+/// Maximum number of pending TCP closes considered "normal", after which we should log a warning.
+///
+/// A [`Netstack`] should be calling [`Netstack::drain_tcp_closes()`] at the same/higher rate than
+/// pending TCP closes are being enqueued, such that [`Netstack::pending_tcp_closes`] is not
+/// regularly growing. If the queue length exceeds this value, we're not draining the queue
+/// frequently enough, or we're not seeing sockets in the queue transitioning to the `CLOSED` state
+/// rapidly enough. Either is a problem; this value is a crude way of warning about it.
+pub(crate) const WARN_PENDING_CLOSES: usize = 10000;
+
 /// Internally i/o free userspace network stack built around `smoltcp`.
 pub struct Netstack {
     config: Config,
@@ -52,9 +61,27 @@ pub struct Netstack {
     /// completion.
     blocked_commands: VecDeque<Request>,
 
-    /// Set of TCP socket handles that are expected to close in the future, held onto for
-    /// graceful shutdown.
+    /// TCP sockets without an owner that are in the process of being closed/aborted.
+    ///
+    /// Sockets need to be stepped through the closing states of the TCP state machine even if no
+    /// user code references the socket anymore (for example, the owning `TcpStream` is dropped or
+    /// the owning future is canceled). A gracefully closed socket still has work to do (send/recv
+    /// a `FIN`, complete `TIME-WAIT`, etc.); an aborted socket still has to send a `RST`. This vec
+    /// owns sockets (via [`SocketHandle`]s) that are being stepped through the closing states until
+    /// they reach the `CLOSED` state, when they're removed and the underlying [`Socket`][1] can be
+    /// dropped.
+    ///
+    /// See also: [`Netstack::drain_tcp_closes`].
+    ///
+    /// [1]: smoltcp::socket::tcp::Socket
     pending_tcp_closes: Vec<SocketHandle>,
+
+    /// If `true`, we've logged a warning that the length of `pending_tcp_closes` exceeds
+    /// [`WARN_PENDING_CLOSES`]. This flag prevents us from spamming the logs on every netstack poll
+    /// that we exceed the threshold.
+    ///
+    /// Must be reset to `false` every time `pending_tcp_closes.len()` drops below the threshold.
+    excessive_pending_warned: bool,
 
     /// Active TCP listeners.
     ///
@@ -105,6 +132,7 @@ impl Netstack {
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
+            excessive_pending_warned: false,
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
@@ -329,6 +357,16 @@ impl Netstack {
             }
         }
 
+        // NOTE (dylan): changed is only set if one or more sockets sent or received packets. This
+        //      means state transitions that don't involve packets, such as TIME_WAIT->CLOSED,
+        //      won't cause drain_tcp_closes() to be called. This could lead to the
+        //      pending_tcp_closes buffer filling up with CLOSED sockets that never get removed:
+        //      for example, if a bunch of sockets communicate, enter TIME_WAIT, and no other
+        //      packets are sent/received to trigger a drain. The alternatives are to
+        //      unconditionally call drain_tcp_closes(), which would force a walk of
+        //      pending_tcp_closes on every poll, or a background garbage collection task that
+        //      calls drain_tcp_closes() on a timer. I'm not convinced this is a real-world problem,
+        //      so I'm punting for now but calling it out.
         if changed {
             self.drain_tcp_closes();
         }
@@ -458,7 +496,7 @@ impl Netstack {
     /// Reprocess all blocked socket commands.
     ///
     /// This is `O(n)` in the number of socket commands in the queue: it attempts to run
-    /// all of them. Any that return [`Command::WouldBlock`] are requeued as normal.
+    /// all of them. Any that return [`Response::WouldBlock`] are requeued as normal.
     #[tracing::instrument(skip_all, level = "trace")]
     fn pump_blocked_commands(&mut self) {
         // NB: we pop_front here and push_back in process_one_cmd: since we're taking len()
@@ -607,6 +645,8 @@ where
         }
 
         if progress_made {
+            // See note in poll_device_io() about calling drain_tcp_closes() only when packets are
+            // sent/received.
             stack.drain_tcp_closes();
             Poll::Ready(())
         } else {

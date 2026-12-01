@@ -15,6 +15,14 @@ use crate::{
 #[cfg(any(feature = "tokio", feature = "futures-io"))]
 type PinBoxFut<T> = core::pin::Pin<alloc::boxed::Box<dyn Future<Output = T> + Send>>;
 
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+#[derive(Default)]
+struct StreamFutures {
+    read: Option<PinBoxFut<Result<Bytes, netcore::Error>>>,
+    write: Option<PinBoxFut<Result<usize, netcore::Error>>>,
+    shutdown: Option<PinBoxFut<Result<(), netcore::Error>>>,
+}
+
 /// A TCP stream.
 pub struct TcpStream {
     sender: netcore::Channel,
@@ -23,14 +31,41 @@ pub struct TcpStream {
     local: SocketAddr,
     remote: SocketAddr,
 
+    /// Indicates if a `TcpStream` should gracefully close (`FIN`) or abort (`RST`) the connection
+    /// on `drop()`.
+    ///
+    /// On drop, a `TcpStream` may be established/communicating with their peer, half-closed,
+    /// already fully closed, or in the process of gracefully closing (`CLOSING`/`TIME_WAIT`/etc.)
+    /// or aborting (sending a `RST`). By default, the netstack takes ownership of a dropped
+    /// `TcpStream`'s underlying `SocketHandle` and gracefully closes the underlying connection, as
+    /// if `close()/close_blocking()` had been called and completed before the `drop()` call. See
+    /// [`Netstack::pending_tcp_closes`][1] and [`Netstack::drain_tcp_closes()`][2] for details.
+    ///
+    /// This works for every case except when [`TcpStream::abort()`] is canceled before the netstack
+    /// processes the [`Command::Abort`][3]. To ensure the abort is honored (we send `RST` instead
+    /// of `FIN`), `abort()` sets this flag to `true` when called, so the subsequent `drop()` of the
+    /// stream knows to abort rather than close gracefully. See the related comment in
+    /// [`TcpStream::abort()`] for details.
+    ///
+    /// [1]: netcore::Netstack::pending_tcp_closes
+    /// [2]: netcore::Netstack::drain_tcp_closes
+    /// [3]: tcp::stream::Command::Abort
+    abort_on_drop: bool,
+
+    /// Holds the futures of in-flight commands (if any) on this `TcpStream`, such as reads, writes,
+    /// and shutdowns.
+    ///
+    /// Boxed so `TcpStream` can be used as/in an `Err`-variant, such as `Result<(), TcpStream>`.
+    /// Without boxing, `TcpStream` exceeds 128 bytes in size, which takes up a lot of space on the
+    /// stack and has knock-on performance impacts related to copying and embedding errors in
+    /// higher-level error variants. For details, see the
+    /// [clippy's `result_large_err` lint.](https://clippy.rust-lang.org/stable/index.html#result_large_err)
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    read_fut: Option<PinBoxFut<Result<Bytes, netcore::Error>>>,
-    #[cfg(any(feature = "tokio", feature = "futures-io"))]
-    write_fut: Option<PinBoxFut<Result<usize, netcore::Error>>>,
+    futures: alloc::boxed::Box<StreamFutures>,
 }
 
 impl TcpStream {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         sender: netcore::Channel,
         handle: SocketHandle,
         remote: SocketAddr,
@@ -41,12 +76,10 @@ impl TcpStream {
             handle,
             remote,
             local,
+            abort_on_drop: false,
 
             #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            read_fut: None,
-
-            #[cfg(any(feature = "tokio", feature = "futures-io"))]
-            write_fut: None,
+            futures: alloc::boxed::Box::new(StreamFutures::default()),
         }
     }
 }
@@ -63,6 +96,7 @@ impl Debug for TcpStream {
             .field("handle", &self.handle.as_display_debug())
             .field("local_endpoint", &self.local)
             .field("remote_endpoint", &self.remote)
+            .field("abort_on_drop", &self.abort_on_drop)
             .finish()
     }
 }
@@ -169,6 +203,66 @@ impl TcpStream {
         Ok(buf)
     }
 
+    /// Closes the write-half of the stream. Bytes can still be received from the remote, but cannot
+    /// be sent to the remote.
+    ///
+    /// This is also known as a "half-closed" connection. After calling this method, subsequent
+    /// calls to [`TcpStream::send`] and [`TcpStream::send_blocking`] will always fail with an
+    /// error.
+    pub fn shutdown_blocking(&self) -> Result<(), netcore::Error> {
+        self.request_blocking(tcp::stream::Command::Shutdown)?
+            .to_ok()
+    }
+
+    /// Closes the write-half of the stream. Bytes can still be received from the remote, but cannot
+    /// be sent to the remote.
+    ///
+    /// This is also known as a "half-closed" connection. After calling this method, subsequent
+    /// calls to [`TcpStream::send`] and [`TcpStream::send_blocking`] will always fail with an
+    /// error.
+    pub async fn shutdown(&self) -> Result<(), netcore::Error> {
+        self.request(tcp::stream::Command::Shutdown).await?.to_ok()
+    }
+
+    /// Gracefully closes the stream. Any queued bytes are sent to the remote, followed by sending a
+    /// `FIN` and stepping through the closing states.
+    ///
+    /// You don't have to call this method to gracefully close the stream; simply dropping this
+    /// `TcpStream` will also gracefully close streams that are still established. This method
+    /// exists to explicitly state the intent to close the stream.
+    pub fn close_blocking(self) -> Result<(), netcore::Error> {
+        self.request_blocking(tcp::stream::Command::Shutdown)?
+            .to_ok()
+    }
+
+    /// Gracefully closes the stream. Any queued bytes are sent to the remote, followed by sending a
+    /// `FIN` and stepping through the closing states.
+    ///
+    /// You don't have to call this method to gracefully close the stream; simply dropping this
+    /// `TcpStream` will also gracefully close streams that are still established. This method
+    /// exists to explicitly state the intent to close the stream.
+    pub async fn close(self) -> Result<(), netcore::Error> {
+        self.request(tcp::stream::Command::Shutdown).await?.to_ok()
+    }
+
+    /// Aborts the stream. Sends a `RST` and discards any data queued in either direction.
+    pub fn abort_blocking(mut self) -> Result<(), netcore::Error> {
+        self.abort_on_drop = true;
+        self.request_blocking(tcp::stream::Command::Abort)?.to_ok()
+    }
+
+    /// Aborts the stream. Sends a `RST` and discards any data queued in either direction.
+    pub fn abort(mut self) -> impl Future<Output = Result<(), netcore::Error>> {
+        // Implementing this as a sync method that returns an async block ensures abort_on_drop is
+        // always set before this method returns. If abort() were implemented as an async method,
+        // abort_on_drop is set on the first poll of the future, which never happens if the future
+        // that owns the TcpStream is dropped before the executor polls it. In that case,
+        // TcpStream's drop implementation would see abort_on_drop as false and initiate a graceful
+        // close, despite abort() having been called before the owning future was dropped.
+        self.abort_on_drop = true;
+        async move { self.request(tcp::stream::Command::Abort).await?.to_ok() }
+    }
+
     #[cfg(any(feature = "tokio", feature = "futures-io"))]
     fn poll_read(
         mut self: core::pin::Pin<&mut Self>,
@@ -181,11 +275,11 @@ impl TcpStream {
         let cap = buf.len();
 
         loop {
-            match self.read_fut.as_mut() {
+            match self.futures.read.as_mut() {
                 None => {
                     let sender = self.sender.clone();
 
-                    let _ret = self.read_fut.insert(alloc::boxed::Box::pin(async move {
+                    let _ret = self.futures.read.insert(alloc::boxed::Box::pin(async move {
                         let resp = sender
                             .request(
                                 Some(handle),
@@ -203,11 +297,12 @@ impl TcpStream {
 
                 Some(x) => {
                     let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
+                    let ret = core::task::ready!(poll_result);
 
+                    self.futures.read.take();
+
+                    let ret = ret?;
                     buf[..ret.len()].copy_from_slice(&ret);
-
-                    self.read_fut.take();
 
                     break core::task::Poll::Ready(Ok(ret.len()));
                 }
@@ -226,28 +321,74 @@ impl TcpStream {
         let handle = self.handle;
 
         loop {
-            match &mut self.write_fut {
+            match &mut self.futures.write {
                 None => {
                     let b = Bytes::copy_from_slice(buf);
                     let sender = self.sender.clone();
 
-                    let _ret = self.write_fut.insert(alloc::boxed::Box::pin(async move {
-                        let resp = sender
-                            .request(Some(handle), tcp::stream::Command::Send { buf: b })
-                            .await?;
+                    let _ret = self
+                        .futures
+                        .write
+                        .insert(alloc::boxed::Box::pin(async move {
+                            let resp = sender
+                                .request(Some(handle), tcp::stream::Command::Send { buf: b })
+                                .await?;
 
-                        try_response_as!(resp, tcp::stream::Response::Sent { n });
-                        Ok(n)
-                    }));
+                            try_response_as!(resp, tcp::stream::Response::Sent { n });
+                            Ok(n)
+                        }));
                 }
 
                 Some(x) => {
                     let poll_result = x.as_mut().poll(cx);
-                    let ret = core::task::ready!(poll_result)?;
+                    let ret = core::task::ready!(poll_result);
 
-                    self.write_fut.take();
+                    self.futures.write.take();
+
+                    let ret = ret?;
 
                     break core::task::Poll::Ready(Ok(ret));
+                }
+            }
+        }
+    }
+
+    /// Half-closes the stream (the `AsyncWrite` notion of shutdown): sends `FIN` after any
+    /// queued data. Reads stay open.
+    #[cfg(any(feature = "tokio", feature = "futures-io"))]
+    fn poll_shutdown(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        use netcore::HasChannel;
+
+        let handle = self.handle;
+
+        loop {
+            match &mut self.futures.shutdown {
+                None => {
+                    let sender = self.sender.clone();
+
+                    let _ret = self
+                        .futures
+                        .shutdown
+                        .insert(alloc::boxed::Box::pin(async move {
+                            sender
+                                .request(Some(handle), tcp::stream::Command::Shutdown)
+                                .await?
+                                .to_ok()
+                        }));
+                }
+
+                Some(x) => {
+                    let poll_result = x.as_mut().poll(cx);
+                    let ret = core::task::ready!(poll_result);
+
+                    self.futures.shutdown.take();
+
+                    ret?;
+
+                    break core::task::Poll::Ready(Ok(()));
                 }
             }
         }
@@ -258,10 +399,12 @@ impl TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        if let Err(e) = self
-            .sender
-            .request_nonblocking(Some(self.handle), tcp::stream::Command::Close)
-        {
+        if let Err(e) = self.sender.request_nonblocking(
+            Some(self.handle),
+            tcp::stream::Command::Drop {
+                abort: self.abort_on_drop,
+            },
+        ) {
             tracing::warn!(err = %e, "possible socket leak");
         }
     }
@@ -280,6 +423,10 @@ impl std::io::Write for TcpStream {
         self.send_blocking(buf).map_err(netcore::Error::into)
     }
 
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         let mut buf = Bytes::copy_from_slice(buf);
 
@@ -290,10 +437,6 @@ impl std::io::Write for TcpStream {
             let _consumed = buf.split_to(n);
         }
 
-        Ok(())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
@@ -331,14 +474,9 @@ impl tokio::io::AsyncWrite for TcpStream {
 
     fn poll_shutdown(
         self: core::pin::Pin<&mut Self>,
-        _cx: &mut core::task::Context<'_>,
+        cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<std::io::Result<()>> {
-        // NOTE(npry): explicit shutdown semantics don't make sense for us because we have to
-        // support closing the socket out-of-band anyway, since we can't rely on an async runtime
-        // driving us. This creates this unfortunate situation where calling shutdown doesn't
-        // actually confirm that we're closed, so any dependents using close for signaling (before
-        // dropping the socket) could hang here.
-        core::task::Poll::Ready(Ok(()))
+        self.poll_shutdown(cx)
     }
 }
 
@@ -372,9 +510,14 @@ impl futures_io::AsyncWrite for TcpStream {
 
     fn poll_close(
         self: core::pin::Pin<&mut Self>,
-        _cx: &mut core::task::Context<'_>,
+        cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<std::io::Result<()>> {
-        // See note above in poll_shutdown.
-        core::task::Poll::Ready(Ok(()))
+        // NOTE (dylan): tokio's AsyncWrite has a poll_shutdown(), futures_io's AsyncWrite has a
+        //      poll_close(). I'm interpreting both as a half-close of the stream (as in, closed for
+        //      writes but still able to read), considering these trait methods are only present on
+        //      AsyncWrite, and tokio-util::compat forwards futures_io::AsyncWrite::poll_close()
+        //      directly to tokio::io::AsyncWrite::poll_shutdown().
+        //      See: https://github.com/tokio-rs/tokio/blob/d64421a1fcd56d17b6a6347935246fbd22052b74/tokio-util/src/compat.rs#L344
+        self.poll_shutdown(cx)
     }
 }
