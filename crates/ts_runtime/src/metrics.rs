@@ -1,23 +1,31 @@
 #![cfg(feature = "metrics")]
 
-use crate::env::Env;
-use kameo::actor::ActorRef;
-use kameo::message::{Context, Message};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use kameo::{
+    actor::ActorRef,
+    message::{Context, Message},
+};
 use tokio::time::MissedTickBehavior;
 use ts_control::StateUpdate;
-use ts_logtail::client::LogtailClient;
-use ts_logtail::id::LogtailPrivateId;
-use ts_logtail::model::{LogEntry, MetricsExportType};
-use ts_metrics_core::{Metrics, MetricsSnapshot};
+use ts_logtail::{
+    client::LogtailClient,
+    id::LogtailPrivateId,
+    model::{LogEntry, MetricsExportType},
+};
+use ts_metrics_core::{MetricsRegistry, Snapshot};
+
+use crate::env::Env;
 
 const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
 
 pub struct LogtailExporter {
     last_name_report: Instant,
-    metrics: Arc<Metrics>,
-    prev_snapshot: MetricsSnapshot,
+    metrics: MetricsRegistry,
+    prev_snapshot: Snapshot,
     logtail_client: LogtailClient,
 }
 
@@ -33,7 +41,8 @@ impl kameo::Actor for LogtailExporter {
     type Error = crate::error::Error;
 
     async fn on_start(args: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        args.env.scheduler
+        args.env
+            .scheduler
             .tell(
                 kameo_actors::scheduler::SetInterval::new(
                     slf.downgrade(),
@@ -49,8 +58,12 @@ impl kameo::Actor for LogtailExporter {
         Ok(LogtailExporter {
             last_name_report: Instant::now() - NAME_REPORT_INTERVAL,
             metrics: args.env.metrics.clone(),
-            prev_snapshot: MetricsSnapshot::new(&*args.env.metrics),
-            logtail_client: LogtailClient::new(collection, args.logtail_id, args.crate_features.as_str()),
+            prev_snapshot: args.env.metrics.snapshot(),
+            logtail_client: LogtailClient::new(
+                collection,
+                args.logtail_id,
+                args.crate_features.as_str(),
+            ),
         })
     }
 }
@@ -62,20 +75,21 @@ impl Message<Tick> for LogtailExporter {
     type Reply = ();
 
     async fn handle(&mut self, _: Tick, _: &mut Context<Self, Self::Reply>) {
-        let cur_snapshot = MetricsSnapshot::new(&*self.metrics);
+        let cur_snapshot = self.metrics.snapshot();
         let export_type = if self.last_name_report.elapsed() >= NAME_REPORT_INTERVAL {
             MetricsExportType::FULL
         } else {
             MetricsExportType::DELTA
         };
 
-        let Some(le) = LogEntry::with_metrics(export_type, &self.prev_snapshot, &cur_snapshot) else {
+        let Some(le) = LogEntry::with_metrics(export_type, &self.prev_snapshot, &cur_snapshot)
+        else {
             return;
         };
         if self.logtail_client.post_log_entry(&le).await.is_err() {
             return;
         }
-        
+
         self.prev_snapshot = cur_snapshot;
         if export_type == MetricsExportType::FULL {
             self.last_name_report = Instant::now();

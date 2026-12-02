@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::sync::{Mutex, mpsc, watch};
-use ts_metrics_core::Metrics;
+use ts_metrics_core::Registered;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
@@ -102,7 +102,7 @@ impl DataPlane {
     /// outgoing traffic, as tracked by the dataplane.
     pub fn new(
         my_key: NodeKeyPair,
-        metrics: Arc<Metrics>,
+        metrics: Registered<crate::DataplaneMetrics>,
     ) -> (
         Self,
         Rx<DiscoBatch>,

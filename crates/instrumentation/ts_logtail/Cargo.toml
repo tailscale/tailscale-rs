@@ -26,5 +26,8 @@ tracing.workspace = true
 
 ts_metrics_core.workspace = true
 
+[dev-dependencies]
+ts_metrics_core = { workspace = true, features = ["metrics"] }
+
 [lints]
 workspace = true

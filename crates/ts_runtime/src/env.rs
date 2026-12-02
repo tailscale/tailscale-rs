@@ -10,8 +10,7 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
-
-use ts_metrics_core::Metrics;
+use ts_metrics_core::MetricsRegistry;
 
 use crate::{
     Error, ErrorKind,
@@ -28,7 +27,7 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
-    pub metrics: Arc<Metrics>
+    pub metrics: MetricsRegistry,
 }
 
 impl Env {
@@ -38,7 +37,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
-            metrics: Arc::new(Default::default()),
+            metrics: Default::default(),
         }
     }
 

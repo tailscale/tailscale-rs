@@ -1,188 +1,467 @@
 #![doc = include_str!("../README.md")]
-#![no_std]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-use pastey::paste;
+#[cfg(feature = "metrics")]
+use core::sync::atomic::Ordering;
+use core::{any::TypeId, ops::Deref};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-macro_rules! define_metrics {
-    ($({ category: $categories:ident, counters: [ $($names:ident : $doc:literal),+ ]}),+) => {
-        paste! {
-            /// Holder for all of the per-Device counters. A single instance is shared by the entire
-            /// Device. We may run in multicore environments, so we need to be concerned about false
-            /// sharing with so many atomics packed together. This is addressed by organizing the
-            /// metrics by category, and padding the struct for each category to cache line size.
-            /// The intent is that only or at most a few threads will be updating counters
-            /// in any given category.
-            #[derive(Default)]
-            pub struct Metrics {
-                $(
-                #[doc = concat!(stringify!($categories), " counters")]
-                pub [<$categories>]: crossbeam_utils::CachePadded<[<$categories:camel Metrics>]>
-                ),+
-            }
+use crossbeam_utils::CachePadded;
 
-            impl Metrics {
-                /// Names for all of the counters. The format is "tsrs_<category>_<name>". This array
-                /// is indexed by metric id, the same as `MetricsSnapshot`. If that ever fails to hold
-                /// then we will report metrics with the wrong name.
-                const NAMES: [&'static str; 0usize $( $( + __replace_expr!($names, 1usize))+ )+] = [
-                    $($(concat!("tsrs_", stringify!($categories), "_", stringify!($names)),)+)+
-                ];
-            }
+#[cfg(all(feature = "metrics", target_pointer_width = "64"))]
+type Atomic = core::sync::atomic::AtomicU64;
+#[cfg(all(feature = "metrics", not(target_pointer_width = "64")))]
+type Atomic = core::sync::atomic::AtomicUsize;
 
-            $(
-            /// [<categories:camel>]-related counters. Held by `Metrics`, not intended to be used on
-            /// its own.
-            #[derive(Default)]
-            pub struct [<$categories:camel Metrics>] {
-                $(
-                #[doc = $doc]
-                pub $names: Counter
-                ),+
-            }
-            )+
+/// Mask applied to aggregated values and deltas so they wrap at the native counter width.
+///
+/// Counters are `u64` on 64-bit targets and `usize` elsewhere, because relaxed 64-bit atomic
+/// loads and stores aren't plain instructions on most 32-bit targets. Aggregates are kept in `u64`
+/// but are only meaningful modulo the native width.
+pub const VALUE_MASK: u64 = usize::MAX as u64;
 
-            /// A packed snapshot of `Metrics` counter values
-            #[derive(Copy, Clone)]
-            pub struct MetricsSnapshot {
-                /// This array is indexed by metric id, the same as `Metrics::NAMES`. If that ever
-                /// fails to hold then we will report metrics with the wrong name.
-                values: [usize; 0usize $( $( + __replace_expr!($names, 1usize))+ )+]
-            }
+/// Computes the increase of a counter from `prev` to `cur`, accounting for wraparound at the
+/// native counter width.
+pub fn counter_delta(prev: u64, cur: u64) -> u64 {
+    cur.wrapping_sub(prev) & VALUE_MASK
+}
 
-            impl MetricsSnapshot {
-                /// Take a snapshot. Counters are loaded individually so a completed snapshot
-                /// doesn't reflect the instantaneous state of the system. However, even if this
-                /// function is preempted a snapshot should take only a few ms to complete.
-                pub fn new(metrics: &Metrics) -> Self {
-                    let mut snapshot = MetricsSnapshot {
-                        values: Default::default(),
-                    };
+/// The kind of a metric, which determines how it is aggregated and exported.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Kind {
+    /// A monotonic counter. When a shard is dropped its values are folded into the metric set's
+    /// retired total, so counters never go backwards across actor restarts.
+    Counter,
+}
 
-                    let mut idx = 0;
-                    $($(
-                    snapshot.values[idx] = metrics.$categories.$names.get();
-                    idx += 1;
-                    )+)+
-
-                    snapshot
-                }
-
-                pub fn len(&self) -> usize {
-                    self.values.len()
-                }
-                
-                pub fn point(&self, idx: usize) -> Point {
-                    Point {
-                        name: Metrics::NAMES[idx],
-                        value: self.values[idx],
-                    }
-                }
-
-                pub fn metric_value(&self, idx: usize) -> usize {
-                    self.values[idx]
-                }
-
-                pub fn metric_name(&self, idx: usize) -> &'static str {
-                    Metrics::NAMES[idx]
-                }
-            }
+impl Kind {
+    /// Whether a dropped shard's value should still count towards the total.
+    fn persists_after_drop(self) -> bool {
+        match self {
+            Kind::Counter => true,
         }
     }
 }
 
-impl<'a> IntoIterator for &'a MetricsSnapshot {
-    type Item = Point;
-    type IntoIter = PointIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        PointIter {
-            idx: 0,
-            snapshot: self,
-        }
-    }
-}
-
-pub struct Point {
+/// Static description of a single metric in a [`MetricSet`].
+#[derive(Debug, Copy, Clone)]
+pub struct Descriptor {
+    /// Exported metric name, `tsrs_<prefix>_<field>`.
     pub name: &'static str,
-    pub value: usize,
+    /// The metric kind.
+    pub kind: Kind,
 }
 
-pub struct PointIter<'a> {
-    idx: usize,
-    snapshot: &'a MetricsSnapshot,
+/// A single metric primitive that can be a field of a [`MetricSet`].
+pub trait Metric: Send + Sync + 'static {
+    /// The kind of this metric.
+    const KIND: Kind;
+
+    /// Constructs a zeroed metric. Only [`MetricsRegistry::register`] should construct metrics,
+    /// via the code generated by [`metric_set!`]; a metric constructed any other way isn't
+    /// exported.
+    #[doc(hidden)]
+    fn __zeroed() -> Self;
+
+    /// Current value of this metric.
+    fn value(&self) -> u64;
 }
 
-impl <'a> Iterator for PointIter<'a> {
-    type Item = Point;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.idx >= self.snapshot.len() {
-            None
-        } else {
-            let result = Some(Point {
-                name: self.snapshot.metric_name(self.idx),
-                value: self.snapshot.metric_value(self.idx),
-            });
-            self.idx += 1;
-            result
-        }
-    }
-}
-
-macro_rules! __replace_expr {
-    ($_arg:tt, $sub:expr) => { $sub };
-}
-
-define_metrics! {
-    {
-        category: control_plane,
-        counters: [
-            handled_state_update: "state updates successfully handled"
-        ]
-    },
-    {
-        category: network,
-        counters: [
-            rx_pkts_wg: "wireguard packets received",
-            rx_pkts_disco: "disco packets received",
-            rx_pkts_stun: "stun packets received"
-        ]
-    }
-}
-
-/// A thread-safe monotonic counter. Using `usize` enables us to scale down to 32-bit systems.
+/// A monotonic counter.
+///
+/// **Single writer:** `inc`/`add` are a plain load followed by a plain store, not an atomic
+/// read-modify-write, so they compile to ordinary `mov` (x86-64) or `ldr`/`str` (aarch64). This is
+/// only correct if one thread at a time writes a given counter. Concurrent writers don't cause UB
+/// but will lose increments. Each actor instance gets its own shard from
+/// [`MetricsRegistry::register`], so keep a [`Registered`] inside one actor (or behind one lock)
+/// and register a new one for anything that runs concurrently with it.
+///
 /// Wraps around on overflow.
 pub struct Counter {
     #[cfg(feature = "metrics")]
-    count: AtomicUsize,
+    value: Atomic,
 }
 
 impl Counter {
-    /// Increment the counter
+    /// Increments the counter by 1.
+    #[inline]
     pub fn inc(&self) {
         self.add(1);
     }
 
-    /// Add `value` to the counter
-    pub fn add(&self, value: usize) {
+    /// Adds `n` to the counter.
+    #[inline]
+    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    pub fn add(&self, n: usize) {
         #[cfg(feature = "metrics")]
-        self.count.fetch_add(value, Ordering::Relaxed);
+        {
+            let v = self.value.load(Ordering::Relaxed);
+            self.value.store(v.wrapping_add(n as _), Ordering::Relaxed);
+        }
+    }
+}
+
+impl Metric for Counter {
+    const KIND: Kind = Kind::Counter;
+
+    fn __zeroed() -> Self {
+        Counter {
+            #[cfg(feature = "metrics")]
+            value: Atomic::new(0),
+        }
     }
 
-    fn get(&self) -> usize {
+    #[inline]
+    // The cast is a no-op on 64-bit targets.
+    #[allow(clippy::unnecessary_cast)]
+    fn value(&self) -> u64 {
         #[cfg(feature = "metrics")]
-        return self.count.load(Ordering::Relaxed);
+        return self.value.load(Ordering::Relaxed) as u64;
         #[cfg(not(feature = "metrics"))]
         return 0;
     }
 }
 
-impl Default for Counter {
-    fn default() -> Self {
-        Counter {
-            #[cfg(feature = "metrics")]
-            count: AtomicUsize::new(0)
+/// A group of metrics owned by one actor instance. Implemented by [`metric_set!`].
+pub trait MetricSet: Send + Sync + Sized + 'static {
+    /// Descriptors for every metric in the set, in field order.
+    const METRICS: &'static [Descriptor];
+
+    /// Constructs a zeroed set. Use [`MetricsRegistry::register`] instead.
+    #[doc(hidden)]
+    fn __zeroed() -> Self;
+
+    /// Adds the current value of each metric to the corresponding element of `out`, which has the
+    /// same length as [`MetricSet::METRICS`].
+    fn accumulate(&self, out: &mut [u64]);
+}
+
+/// Defines a [`MetricSet`]: a struct of metrics owned by one actor.
+///
+/// Each field is exported as `tsrs_<prefix>_<field>`. Get an instance with
+/// [`MetricsRegistry::register`].
+///
+/// ```
+/// ts_metrics_core::metric_set! {
+///     /// Example metrics.
+///     pub struct ExampleMetrics: "example" {
+///         /// Things that happened.
+///         pub things: Counter,
+///     }
+/// }
+///
+/// let registry = ts_metrics_core::MetricsRegistry::default();
+/// let metrics = registry.register::<ExampleMetrics>();
+/// metrics.things.inc();
+/// ```
+#[macro_export]
+macro_rules! metric_set {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident : $prefix:literal {
+            $(
+                $(#[$fmeta:meta])*
+                $fvis:vis $field:ident : $ty:ident
+            ),+ $(,)?
         }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $(
+                $(#[$fmeta])*
+                $fvis $field: $crate::$ty,
+            )+
+        }
+
+        impl $crate::MetricSet for $name {
+            const METRICS: &'static [$crate::Descriptor] = &[
+                $(
+                    $crate::Descriptor {
+                        name: concat!("tsrs_", $prefix, "_", stringify!($field)),
+                        kind: <$crate::$ty as $crate::Metric>::KIND,
+                    },
+                )+
+            ];
+
+            fn __zeroed() -> Self {
+                Self {
+                    $($field: <$crate::$ty as $crate::Metric>::__zeroed(),)+
+                }
+            }
+
+            fn accumulate(&self, out: &mut [u64]) {
+                let mut i = 0;
+                $(
+                    out[i] = out[i].wrapping_add($crate::Metric::value(&self.$field));
+                    i += 1;
+                )+
+                let _ = i;
+            }
+        }
+    };
+}
+
+/// Type-erased view of a registered shard, used by the registry.
+trait ErasedShard: Send + Sync {
+    fn accumulate(&self, out: &mut [u64]);
+    fn addr(&self) -> *const ();
+}
+
+impl<T: MetricSet> ErasedShard for CachePadded<T> {
+    fn accumulate(&self, out: &mut [u64]) {
+        T::accumulate(self, out);
+    }
+
+    fn addr(&self) -> *const () {
+        self as *const Self as *const ()
+    }
+}
+
+/// Registry state for a single [`MetricSet`] type.
+struct SetEntry {
+    type_id: TypeId,
+    metrics: &'static [Descriptor],
+    /// Values folded in from dropped shards.
+    retired: Vec<u64>,
+    /// Live shards.
+    shards: Vec<Arc<dyn ErasedShard>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Metric sets in first-registration order. Entries are never removed, so a snapshot is
+    /// always a prefix of every later snapshot.
+    sets: Vec<SetEntry>,
+}
+
+/// Per-Device registry of metric shards.
+///
+/// Actors call [`register`](Self::register) to get a [`Registered`] shard. The exporter calls
+/// [`snapshot`](Self::snapshot) to read the aggregate for each metric: retired values plus the
+/// sum over live shards. The lock is only taken when a shard is registered or dropped and when
+/// a snapshot is taken, never when a metric is updated.
+#[derive(Clone, Default)]
+pub struct MetricsRegistry {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl MetricsRegistry {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers a new zeroed shard of `T`.
+    ///
+    /// Call this once per writer (typically in the actor's `on_start`). Counters are aggregated
+    /// across all shards of `T`, including ones that have been dropped, so actor restarts and
+    /// multiple instances of an actor don't need any special handling.
+    pub fn register<T: MetricSet>(&self) -> Registered<T> {
+        let shard = Arc::new(CachePadded::new(T::__zeroed()));
+        let mut inner = self.lock();
+
+        let type_id = TypeId::of::<T>();
+        let entry = match inner.sets.iter().position(|s| s.type_id == type_id) {
+            Some(idx) => &mut inner.sets[idx],
+            None => {
+                debug_assert!(
+                    T::METRICS.iter().all(|new| inner
+                        .sets
+                        .iter()
+                        .flat_map(|s| s.metrics)
+                        .all(|old| old.name != new.name)),
+                    "duplicate metric name in {}",
+                    core::any::type_name::<T>(),
+                );
+                inner.sets.push(SetEntry {
+                    type_id,
+                    metrics: T::METRICS,
+                    retired: vec![0; T::METRICS.len()],
+                    shards: Vec::new(),
+                });
+                inner.sets.last_mut().unwrap()
+            }
+        };
+        entry.shards.push(shard.clone());
+        drop(inner);
+
+        Registered {
+            shard,
+            registry: self.clone(),
+        }
+    }
+
+    /// Takes a snapshot of the aggregate value of every metric.
+    ///
+    /// Metrics are read individually, so the snapshot doesn't reflect a single instant.
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = self.lock();
+        let mut points = Vec::new();
+        let mut values = Vec::new();
+
+        for set in &inner.sets {
+            values.clear();
+            values.extend_from_slice(&set.retired);
+            for shard in &set.shards {
+                shard.accumulate(&mut values);
+            }
+            points.extend(set.metrics.iter().zip(&values).map(|(d, &v)| Point {
+                name: d.name,
+                kind: d.kind,
+                value: v & VALUE_MASK,
+            }));
+        }
+
+        Snapshot { points }
+    }
+
+    /// Removes a shard, folding its persistent values into the retired totals.
+    fn retire<T: MetricSet>(&self, shard: &CachePadded<T>) {
+        let mut inner = self.lock();
+        let type_id = TypeId::of::<T>();
+        let Some(entry) = inner.sets.iter_mut().find(|s| s.type_id == type_id) else {
+            return;
+        };
+
+        let addr = shard as *const CachePadded<T> as *const ();
+        entry.shards.retain(|s| s.addr() != addr);
+
+        let mut values = vec![0; T::METRICS.len()];
+        shard.accumulate(&mut values);
+        for ((retired, value), desc) in entry.retired.iter_mut().zip(values).zip(T::METRICS) {
+            if desc.kind.persists_after_drop() {
+                *retired = retired.wrapping_add(value);
+            }
+        }
+    }
+}
+
+/// A shard of `T` registered with a [`MetricsRegistry`]. Derefs to `T`.
+///
+/// Deliberately not `Clone`: each writer should own its own shard. When this is dropped, its
+/// counter values are folded into the registry's totals for `T`.
+pub struct Registered<T: MetricSet> {
+    shard: Arc<CachePadded<T>>,
+    registry: MetricsRegistry,
+}
+
+impl<T: MetricSet> Deref for Registered<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.shard
+    }
+}
+
+impl<T: MetricSet> Drop for Registered<T> {
+    fn drop(&mut self) {
+        self.registry.retire::<T>(&self.shard);
+    }
+}
+
+/// The aggregate value of a single metric at the time of a [`Snapshot`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Point {
+    /// Metric name.
+    pub name: &'static str,
+    /// Metric kind.
+    pub kind: Kind,
+    /// Aggregate value, masked with [`VALUE_MASK`].
+    pub value: u64,
+}
+
+/// Aggregate values of every registered metric.
+///
+/// Points are in a stable order: a snapshot is always a prefix of any later snapshot from the same
+/// registry, so a point's index can be used as a stable ID.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    points: Vec<Point>,
+}
+
+impl Snapshot {
+    /// The points in this snapshot.
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use super::*;
+
+    metric_set! {
+        /// Test metrics A.
+        pub struct A: "a" {
+            /// x
+            pub x: Counter,
+            /// y
+            pub y: Counter,
+        }
+    }
+
+    metric_set! {
+        /// Test metrics B.
+        pub struct B: "b" {
+            /// z
+            pub z: Counter,
+        }
+    }
+
+    fn values(s: &Snapshot) -> Vec<(&'static str, u64)> {
+        s.points().iter().map(|p| (p.name, p.value)).collect()
+    }
+
+    #[test]
+    fn single_shard() {
+        let reg = MetricsRegistry::default();
+        let a = reg.register::<A>();
+        a.x.inc();
+        a.y.add(5);
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 1), ("tsrs_a_y", 5)]);
+    }
+
+    #[test]
+    fn survives_restart() {
+        let reg = MetricsRegistry::default();
+        let a = reg.register::<A>();
+        a.x.add(3);
+        drop(a);
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 3), ("tsrs_a_y", 0)]);
+
+        let a = reg.register::<A>();
+        a.x.inc();
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 4), ("tsrs_a_y", 0)]);
+    }
+
+    #[test]
+    fn instances_sum() {
+        let reg = MetricsRegistry::default();
+        let a1 = reg.register::<A>();
+        let a2 = reg.register::<A>();
+        a1.x.add(2);
+        a2.x.add(3);
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 5), ("tsrs_a_y", 0)]);
+        drop(a1);
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 5), ("tsrs_a_y", 0)]);
+        drop(a2);
+        assert_eq!(values(&reg.snapshot()), [("tsrs_a_x", 5), ("tsrs_a_y", 0)]);
+    }
+
+    #[test]
+    fn snapshot_is_prefix() {
+        let reg = MetricsRegistry::default();
+        let _a = reg.register::<A>();
+        let before = reg.snapshot();
+        let _b = reg.register::<B>();
+        let after = reg.snapshot();
+        assert_eq!(after.points()[..before.points().len()], *before.points());
+        assert_eq!(after.points()[2].name, "tsrs_b_z");
+    }
+
+    #[test]
+    fn delta_wraps() {
+        assert_eq!(counter_delta(VALUE_MASK, 1), 2);
+        assert_eq!(counter_delta(1, 4), 3);
     }
 }

@@ -46,7 +46,6 @@ lazy_static = "1.5"
 pin-project-lite = "0.2"
 proptest = "1"
 itertools = "0.14"
-pastey = "0.2.3"
 rand = "0.10"
 reqwest = "0.13"
 serde = { version = "1", features = ["derive"] }
@@ -89,7 +88,6 @@ ts_metrics_core = { path = "crates/instrumentation/ts_metrics_core", version = "
 ts_logtail = { path = "crates/instrumentation/ts_logtail", version = "0.7.1" }
 
 ts_kv_store = { path = "crates/kv_store/ts_kv_store", version = "0.7.1" }
-ts_kv_store_tokio = { path = "crates/kv_store/ts_kv_store_tokio", version = "0.7.1" }
 
 ts_dataplane = { path = "crates/net/ts_dataplane", version = "0.7.1" }
 ts_derp = { path = "crates/net/underlay/ts_derp", version = "0.7.1" }
@@ -104,8 +102,6 @@ ts_packetfilter_serde = { path = "crates/net/overlay/ts_packetfilter_serde", ver
 ts_packetfilter_state = { path = "crates/net/overlay/ts_packetfilter_state", version = "0.7.1" }
 ts_transport = { path = "crates/net/ts_transport", version = "0.7.1" }
 ts_tunnel = { path = "crates/net/protocol/ts_tunnel", version = "0.7.1" }
-
-ts_actor = { path = "crates/utils/ts_actor", version = "0.7.1" }
 ts_cli_util = { path = "crates/utils/ts_cli_util" }
 ts_http_util = { path = "crates/utils/ts_http_util", version = "0.7.1" }
 ts_keys = { path = "crates/utils/ts_keys", version = "0.7.1" }

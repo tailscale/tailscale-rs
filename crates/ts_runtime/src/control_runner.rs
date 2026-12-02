@@ -13,6 +13,8 @@ use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
+use ts_metrics_core::{Registered, metric_set};
+
 use crate::{
     Task,
     derp_latency::{DerpLatencyMeasurement, DerpLatencyMeasurer},
@@ -33,6 +35,16 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
+
+    metrics: Registered<ControlMetrics>,
+}
+
+metric_set! {
+    /// Metrics written by the [`ControlRunner`].
+    struct ControlMetrics: "control_plane" {
+        /// State updates successfully handled.
+        handled_state_update: Counter,
+    }
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -187,6 +199,7 @@ impl kameo::Actor for ControlRunner {
         params.env.register(None, &slf).await?;
 
         Ok(Self {
+            metrics: params.env.metrics.register(),
             state: RegState::NotRegistered {
                 pending_auth_requests: Default::default(),
             },
@@ -494,7 +507,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         }
 
-        self.params.env.metrics.control_plane.handled_state_update.inc();
+        self.metrics.handled_state_update.inc();
     }
 }
 
