@@ -44,9 +44,6 @@ pub struct Config {
 
     #[cfg(feature = "metrics")]
     pub export_metrics: bool,
-
-    #[cfg(feature = "metrics")]
-    pub logtail_id: ts_logtail::id::LogtailPrivateId,
 }
 
 impl Config {
@@ -57,11 +54,9 @@ impl Config {
     ///
     /// See [`load_key_file`] for more details and an alternative with more options for reading
     /// the key file.
-    pub async fn default_with_state_files(key_file_path: impl AsRef<Path>, #[cfg(feature = "metrics")] logtail_file_path: impl AsRef<Path>) -> Result<Self, crate::Error> {
+    pub async fn default_with_state_files(key_file_path: impl AsRef<Path>) -> Result<Self, crate::Error> {
         Ok(Config {
             key_state: load_key_file(key_file_path, Default::default()).await?,
-            #[cfg(feature = "metrics")]
-            logtail_id: load_logtail_file(logtail_file_path, Default::default()).await?,
             ..Default::default()
         })
     }
@@ -113,14 +108,6 @@ pub async fn load_key_file(
     load_state_file::<KeyFile>(p, bad_format).await
 }
 
-#[cfg(feature = "metrics")]
-pub async fn load_logtail_file(
-    p: impl AsRef<Path>,
-    bad_format: BadFormatBehavior,
-) -> Result<ts_logtail::id::LogtailPrivateId, crate::Error> {
-    load_state_file::<LogtailFile>(p, bad_format).await
-}
-
 async fn load_state_file<T: StateFile>(p: impl AsRef<Path>, bad_format: BadFormatBehavior) -> Result<T::State, crate::Error> {
     let p = p.as_ref();
 
@@ -146,21 +133,6 @@ impl StateFile for KeyFile {
 
     fn into_state(self) -> Self::State {
         self.key_state
-    }
-}
-
-#[derive(serde::Deserialize, serde::Serialize, Default)]
-#[cfg(feature = "metrics")]
-struct LogtailFile {
-    logtail_id: ts_logtail::id::LogtailPrivateId,
-}
-
-#[cfg(feature = "metrics")]
-impl StateFile for LogtailFile {
-    type State = ts_logtail::id::LogtailPrivateId;
-
-    fn into_state(self) -> Self::State {
-        self.logtail_id
     }
 }
 
@@ -196,8 +168,6 @@ impl Default for Config {
             ephemeral: false,
             #[cfg(feature = "metrics")]
             export_metrics: true,
-            #[cfg(feature = "metrics")]
-            logtail_id: ts_logtail::id::LogtailPrivateId::default(),
         }
     }
 }

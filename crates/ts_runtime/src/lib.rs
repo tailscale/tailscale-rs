@@ -59,8 +59,6 @@ pub struct Config {
     pub export_metrics: bool,
     #[cfg(feature = "metrics")]
     pub crate_features: String,
-    #[cfg(feature = "metrics")]
-    pub logtail_id: ts_logtail::id::LogtailPrivateId,
 }
 
 impl kameo::Actor for Runtime {
@@ -89,7 +87,7 @@ impl kameo::Actor for Runtime {
             metrics::LogtailExporter::supervise(&slf, metrics::Args {
                 env: env.clone(),
                 crate_features: config.crate_features.clone(),
-                logtail_id: config.logtail_id.clone(),
+                logtail_id: (&*env.keys).into(),
             }).spawn().await;
         }
 
@@ -155,7 +153,6 @@ impl kameo::Actor for Runtime {
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),
-                #[cfg(feature = "metrics")] logtail_id: config.logtail_id.clone()
             },
         )
         .spawn()

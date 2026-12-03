@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 use sha2::{Digest, Sha256};
+use ts_keys::NodeState;
+use zerocopy::IntoBytes;
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Copy, Clone)]
 pub struct LogtailPrivateId(pub(crate) [u8; 32]);
@@ -10,11 +12,9 @@ impl LogtailPrivateId {
     }
 }
 
-impl Default for LogtailPrivateId {
-    fn default() -> Self {
-        let mut id = [0; 32];
-        rand::fill(&mut id);
-        LogtailPrivateId(id)
+impl From<&NodeState> for LogtailPrivateId {
+    fn from(node_state: &NodeState) -> Self {
+        LogtailPrivateId(Sha256::digest(node_state.node_keys.public.as_bytes()).0)
     }
 }
 

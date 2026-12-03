@@ -132,6 +132,7 @@ pub use config::Config;
 pub use error::{Error, InternalErrorKind};
 #[doc(inline)]
 pub use ts_control::Node as NodeInfo;
+use ts_keys::NodeState;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
@@ -210,8 +211,6 @@ impl Device {
             export_metrics: config.export_metrics,
             #[cfg(feature = "metrics")]
             crate_features: Config::FEATURES.to_owned(),
-            #[cfg(feature = "metrics")]
-            logtail_id: config.logtail_id,
         });
 
         rt.wait_for_startup_result()

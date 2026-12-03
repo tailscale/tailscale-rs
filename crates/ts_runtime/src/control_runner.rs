@@ -14,7 +14,7 @@ use ts_control::{
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
 use ts_metrics_core::{
-    metric_set, 
+    metric_set,
     registry::Registered
 };
 use crate::{
@@ -99,9 +99,6 @@ pub struct Params {
 
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
-
-    #[cfg(feature = "metrics")]
-    pub(crate) logtail_id: ts_logtail::id::LogtailPrivateId,
 }
 
 #[doc(hidden)]
@@ -156,7 +153,6 @@ impl kameo::Actor for ControlRunner {
                             followup,
                             &params.env.keys,
                             &client,
-                            #[cfg(feature = "metrics")] &params.logtail_id
                         )
                         .await;
 

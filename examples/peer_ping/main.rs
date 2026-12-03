@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let args = Args::parse();
 
-    let mut config = Config::default_with_state_files(&args.key_file, #[cfg(feature = "metrics")] &args.logtail_file).await?;
+    let mut config = Config::default_with_state_files(&args.key_file).await?;
     config.requested_hostname = args.hostname;
 
     if let Some(url) = args.control_url {
