@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -7,7 +7,7 @@ use futures::FutureExt;
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::ActorStopReason,
-    message::{Context, Message},
+    message::{Context, Message, StreamMessage},
 };
 use smol_str::SmolStr;
 use tokio::sync::{Mutex, watch};
@@ -21,10 +21,10 @@ use ts_transport::{BatchRecvIter, DynEndpoint, UnderlayTransport, UnderlayTransp
 use crate::{
     Task,
     dataplane::{DataplaneActor, NewUnderlayTransport},
-    derp_latency::DerpLatencyMeasurement,
+    derp_latency,
     env::Env,
+    kv,
     multiderp::{Multiderp, SetRegionTransportId},
-    peer_tracker::{PeerDb, PeerState},
     task::ErasedTask,
 };
 
@@ -74,11 +74,15 @@ async fn start_runner(mut runner: Runner) {
     }
 }
 
+const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("uniderp");
+
 impl kameo::Actor for Uniderp {
     type Args = Args;
     type Error = crate::Error;
 
     async fn on_start(args: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        args.env.subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
+
         let (home_derp_tx, home_derp_rx) = watch::channel(false);
 
         let (transport_id, from_dataplane, to_dataplane) = args
@@ -98,7 +102,6 @@ impl kameo::Actor for Uniderp {
             region_id: args.region_id,
             region: args.region,
             transport_id,
-            peer_db: Arc::new(RwLock::new(None)),
             home_derp_rx,
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
@@ -107,11 +110,7 @@ impl kameo::Actor for Uniderp {
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
 
-        args.env
-            .subscribe::<Arc<ts_control::StateUpdate>>(&slf)
-            .await?;
-        args.env.subscribe::<Arc<PeerState>>(&slf).await?;
-        args.env.subscribe::<DerpLatencyMeasurement>(&slf).await?;
+        args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
         args.env
             .register(Some(Self::name(args.region_id)), &slf)
@@ -142,77 +141,70 @@ impl kameo::Actor for Uniderp {
     }
 }
 
-impl Message<Arc<ts_control::StateUpdate>> for Uniderp {
+impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        msg: Arc<ts_control::StateUpdate>,
+        msg: ts_kv_store_kameo::Message<kv::Notification>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let Some(derp) = &msg.derp else {
-            return;
-        };
+        match msg {
+            StreamMessage::Next(notifications) => {
+                if kv::has_derp_latency(&notifications) {
+                    let preferred = derp_latency::preferred_region(self.env.kv_store(), KV_OWNER);
+                    self.home_derp_tx.send_if_modified(|x| {
+                        let new_val = preferred == Some(self.runner_state.region_id);
+                        let changed = new_val != *x;
+                        *x = new_val;
 
-        let Some(region) = derp.get(&self.runner_state.region_id) else {
-            tracing::debug!(
-                region_id = ?self.runner_state.region_id,
-                "derp region disappeared from map, stopping"
-            );
-            ctx.stop();
-            return;
-        };
-
-        if &self.runner_state.region == region {
-            return;
-        }
-
-        tracing::debug!(id = %self.runner_state.region_id, "region changed, restarting task");
-        self.runner_state.region = region.clone();
-
-        self.task.unlink(ctx.actor_ref()).await;
-        self.task.stop_gracefully().await.unwrap();
-        self.task
-            .wait_for_shutdown_with_result(|e| {
-                if let Err(e) = e {
-                    tracing::error!(error = ?e, "shutting down derp task on region update");
+                        changed
+                    });
                 }
-            })
-            .await;
 
-        self.task = Task::spawn_link(
-            ctx.actor_ref(),
-            start_runner(self.runner_state.clone()).boxed(),
-        )
-        .await;
-    }
-}
+                if kv::has_derp_map(&notifications) {
+                    let Some(region) = self
+                        .env
+                        .kv_store()
+                        .DerpMap
+                        .get(KV_OWNER, &self.runner_state.region_id)
+                    else {
+                        tracing::debug!(
+                            region_id = ?self.runner_state.region_id,
+                            "derp region disappeared from map, stopping"
+                        );
+                        ctx.stop();
+                        return;
+                    };
 
-impl Message<Arc<PeerState>> for Uniderp {
-    type Reply = ();
+                    if self.runner_state.region != region {
+                        tracing::debug!(id = %self.runner_state.region_id, "region changed, restarting task");
+                        self.runner_state.region = region;
 
-    async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        let mut db = self.runner_state.peer_db.write().unwrap();
-        *db = Some(msg.peers.clone());
-    }
-}
+                        self.task.unlink(ctx.actor_ref()).await;
+                        self.task.stop_gracefully().await.unwrap();
+                        self.task
+                            .wait_for_shutdown_with_result(|e| {
+                                if let Err(e) = e {
+                                    tracing::error!(error = ?e, "shutting down derp task on region update");
+                                }
+                            })
+                            .await;
 
-impl Message<DerpLatencyMeasurement> for Uniderp {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: DerpLatencyMeasurement, _ctx: &mut Context<Self, Self::Reply>) {
-        let Some(result) = msg.measurement.as_ref().first() else {
-            tracing::trace!("received home derp measurement message but none was set");
-            return;
-        };
-
-        self.home_derp_tx.send_if_modified(|x| {
-            let new_val = result.id == self.runner_state.region_id;
-            let changed = new_val != *x;
-            *x = new_val;
-
-            changed
-        });
+                        self.task = Task::spawn_link(
+                            ctx.actor_ref(),
+                            start_runner(self.runner_state.clone()).boxed(),
+                        )
+                        .await;
+                    }
+                }
+            }
+            StreamMessage::Finished(()) => {
+                tracing::error!("kv store subscription ended, restarting");
+                ctx.stop();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -224,7 +216,6 @@ struct Runner {
     home_derp_rx: watch::Receiver<bool>,
     to_dataplane: Tx<FromUnderlay>,
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
-    peer_db: Arc<RwLock<Option<Arc<PeerDb>>>>,
     keys: NodeKeyPair,
 }
 

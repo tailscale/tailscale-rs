@@ -93,7 +93,7 @@ impl<'a> MapRequestBuilder<'a> {
 
     /// Set the [`NetInfo::derp_latency`] field (inside [`MapRequest::host_info`] ->
     /// [`HostInfo::net_info`]).
-    pub fn derp_latencies(mut self, value: impl IntoIterator<Item = (&'a str, f64)>) -> Self {
+    pub fn derp_latencies(mut self, value: impl IntoIterator<Item = (String, f64)>) -> Self {
         self.net_info_mut().derp_latency = Some(value.into_iter().collect());
 
         self

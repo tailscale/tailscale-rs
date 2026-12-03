@@ -46,7 +46,7 @@ pub struct CommonArgs {
 impl CommonArgs {
     /// Convert the args to a [`tailscale::Config`].
     pub async fn config(&self) -> Result<tailscale::Config> {
-        let mut config = tailscale::Config::default_with_state_files(&self.key_state_path).await?;
+        let mut config = tailscale::Config::default_with_key_file(&self.key_state_path).await?;
 
         config.requested_hostname = self.hostname.clone();
         config.control_server_url = self
@@ -83,7 +83,6 @@ impl CommonArgs {
             None,
             &key_state,
             &conn,
-            #[cfg(feature = "metrics")] (&key_state).into(),
         )
         .await?;
 
@@ -159,20 +158,20 @@ pub async fn set_closest_derp(
     let Some(RegionResult { id, .. }) = regions.first() else {
         return Err("no derp regions found".into());
     };
+    let id = *id;
 
     let mr = MapRequestBuilder::new(keys)
         .as_request()
-        .preferred_derp(*id)
-        .derp_latencies(regions.iter().map(|result| {
-            (
-                result.latency_map_key.as_str(),
-                result.latency.as_secs_f64(),
-            )
-        }))
+        .preferred_derp(id)
+        .derp_latencies(
+            regions
+                .into_iter()
+                .map(|result| (result.latency_map_key, result.latency.as_secs_f64())),
+        )
         .build();
 
     ts_control::client::send_map_request(mr, &control_url.join("machine/map").unwrap(), conn)
         .await?;
 
-    Ok((*id, map.get(id).unwrap().servers.clone()))
+    Ok((id, map.get(&id).unwrap().servers.clone()))
 }

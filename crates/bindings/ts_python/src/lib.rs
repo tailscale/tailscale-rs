@@ -66,7 +66,7 @@ pub mod _internal {
                     .map_err(|_| py_value_err("invalid keys"))?;
                 state.into()
             } else if let Some(key_file_path) = key_file_path {
-                ts::Config::default_with_state_files(key_file_path)
+                ts::Config::default_with_key_file(key_file_path)
                     .await
                     .map_err(py_value_err)?
             } else {
