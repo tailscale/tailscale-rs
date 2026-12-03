@@ -9,6 +9,7 @@ use std::{
 };
 
 use ts_bart::RoutingTable;
+use ts_metrics_core::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
@@ -21,7 +22,6 @@ mod packet_ident;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
-use ts_metrics_core::{Registered, metric_set};
 
 metric_set! {
     /// Metrics written by the [`DataPlane`].

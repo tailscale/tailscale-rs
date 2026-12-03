@@ -29,7 +29,7 @@ impl LogtailClient {
     }
 
     #[tracing::instrument(skip_all, err)]
-    pub async fn post_log_entry(&self, log_entry: &LogEntry<'_, '_, '_>) -> Result<(), Error> {
+    pub async fn post_log_entry(&self, log_entry: &LogEntry<'_>) -> Result<(), Error> {
         let mut req = self
             .client
             .post(&self.logtail_url)

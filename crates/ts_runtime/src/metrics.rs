@@ -16,7 +16,7 @@ use ts_logtail::{
     id::LogtailPrivateId,
     model::{LogEntry, MetricsExportType},
 };
-use ts_metrics_core::{MetricsRegistry, Snapshot};
+use ts_metrics_core::{registry::MetricsRegistry, Snapshot};
 
 use crate::env::Env;
 

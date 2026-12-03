@@ -42,14 +42,14 @@ pub enum MetricsExportType {
 }
 
 #[derive(serde::Serialize)]
-pub struct LogEntry<'a, 'b, 'c> {
+pub struct LogEntry<'a> {
     logtail: Logtail,
     text: &'a str,
-    metrics: Option<LogtailMetricsSerializer<'b, 'c>>,
+    metrics: Option<LogtailMetricsSerializer>,
 }
 
-impl<'a> LogEntry<'a, '_, '_> {
-    pub fn with_message(text: &'a str) -> LogEntry<'a, '_, '_> {
+impl<'a> LogEntry<'a> {
+    pub fn with_message(text: &'a str) -> LogEntry<'a> {
         LogEntry {
             logtail: Logtail::new(),
             text,
@@ -58,29 +58,32 @@ impl<'a> LogEntry<'a, '_, '_> {
     }
 }
 
-impl<'prev, 'cur> LogEntry<'static, 'prev, 'cur> {
+impl LogEntry<'static> {
     pub fn with_metrics(
         export_type: MetricsExportType,
-        prev: &'prev Snapshot,
-        cur: &'cur Snapshot,
-    ) -> Option<LogEntry<'static, 'prev, 'cur>> {
-        Some(export_type)
-            .filter(|et| match et {
-                MetricsExportType::FULL => true,
-                MetricsExportType::DELTA => CounterDiffIterator::new(prev, cur).next().is_some(),
-            })
-            .map(|_| LogEntry {
+        prev: &Snapshot,
+        cur: &Snapshot,
+    ) -> Option<LogEntry<'static>> {
+        let points_prev = if export_type == MetricsExportType::FULL {
+            vec![]
+        } else {
+            prev.points()
+        };
+        let points_cur = cur.points();
+
+        CounterDiffIterator::new(&points_prev, &points_cur).next().map(|_| {
+            LogEntry {
                 logtail: Logtail::new(),
                 text: METRICS_EXPORT_TEXT
                     .get()
                     .map(|s| s.as_str())
                     .unwrap_or("init_metrics_export_text was not called"),
                 metrics: Some(LogtailMetricsSerializer {
-                    export_type,
-                    prev,
-                    cur,
-                }),
-            })
+                    points_prev,
+                    points_cur,
+                })
+            }
+        })
     }
 }
 
@@ -101,34 +104,24 @@ impl Logtail {
     }
 }
 
-struct LogtailMetricsSerializer<'a, 'b> {
-    export_type: MetricsExportType,
-    prev: &'a Snapshot,
-    cur: &'b Snapshot,
+struct LogtailMetricsSerializer {
+    points_prev: Vec<Point>,
+    points_cur: Vec<Point>,
 }
 
-impl<'a, 'b> Display for LogtailMetricsSerializer<'a, 'b> {
+impl Display for LogtailMetricsSerializer {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let mut id_buf = enc::VarintBuf::new();
         let mut value_buf = enc::VarintBuf::new();
 
-        match self.export_type {
-            MetricsExportType::DELTA => {
-                for change in CounterDiffIterator::new(self.prev, self.cur) {
-                    match change {
-                        Change::Increment { id, delta } => {
-                            id_buf.encode(id);
-                            value_buf.encode(delta);
-                            f.write_fmt(format_args!("I{}{}", id_buf, value_buf))?;
-                        }
-                        Change::New { id, point } => write_named(f, id, &point)?,
-                    }
+        for change in CounterDiffIterator::new(&self.points_prev, &self.points_cur) {
+            match change {
+                Change::Increment { id, delta } => {
+                    id_buf.encode(id);
+                    value_buf.encode(delta);
+                    f.write_fmt(format_args!("I{}{}", id_buf, value_buf))?;
                 }
-            }
-            MetricsExportType::FULL => {
-                for (idx, point) in self.cur.points().iter().enumerate() {
-                    write_named(f, idx as u64 + 1, point)?;
-                }
+                Change::New { id, point } => write_named(f, id, &point)?,
             }
         }
 
@@ -150,7 +143,7 @@ fn write_named(f: &mut Formatter<'_>, id: u64, point: &Point) -> fmt::Result {
     ))
 }
 
-impl<'a, 'b> serde::Serialize for LogtailMetricsSerializer<'a, 'b> {
+impl serde::Serialize for LogtailMetricsSerializer {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -161,7 +154,7 @@ impl<'a, 'b> serde::Serialize for LogtailMetricsSerializer<'a, 'b> {
 
 #[cfg(test)]
 mod tests {
-    use ts_metrics_core::{MetricsRegistry, metric_set};
+    use ts_metrics_core::{registry::MetricsRegistry, metric_set};
 
     use super::*;
 
@@ -178,11 +171,10 @@ mod tests {
         }
     }
 
-    fn encode(export_type: MetricsExportType, prev: &Snapshot, cur: &Snapshot) -> String {
+    fn encode(prev: &Snapshot, cur: &Snapshot) -> String {
         LogtailMetricsSerializer {
-            export_type,
-            prev,
-            cur,
+            points_prev: prev.points(),
+            points_cur: cur.points(),
         }
         .to_string()
     }
@@ -200,13 +192,9 @@ mod tests {
 
         // Increment for a (id 1), b unchanged, c is new so it's named and set (id 3).
         assert_eq!(
-            encode(MetricsExportType::DELTA, &prev, &cur),
+            encode(&prev, &cur),
             "I0206N10tsrs_u_cS0602"
         );
-        assert_eq!(
-            encode(MetricsExportType::FULL, &prev, &cur),
-            "N10tsrs_t_aS0206N10tsrs_t_bS0400N10tsrs_u_cS0602"
-        );
-        assert_eq!(encode(MetricsExportType::DELTA, &cur, &cur), "");
+        assert_eq!(encode(&cur, &cur), "");
     }
 }

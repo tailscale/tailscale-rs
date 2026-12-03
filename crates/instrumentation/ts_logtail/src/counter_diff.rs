@@ -1,4 +1,4 @@
-use ts_metrics_core::{Point, Snapshot, counter_delta};
+use ts_metrics_core::{Point, Snapshot};
 
 /// A change between two [`Snapshot`]s that needs to be reported in a delta export.
 pub enum Change {
@@ -11,44 +11,68 @@ pub enum Change {
 
 /// Iterator over the changes between two snapshots from the same registry. On most exports,
 /// logtail only reports metrics that have changed since the last export.
-///
-/// Relies on `prev` being a prefix of `cur`, which `MetricsRegistry` guarantees, so a point's wire
-/// ID is its index plus one.
 pub struct CounterDiffIterator<'a, 'b> {
-    idx: usize,
-    prev: &'a Snapshot,
-    cur: &'b Snapshot,
+    new_metrics_possible: bool,
+
+    idx_prev: usize,
+    points_prev: &'a Vec<Point>,
+
+    idx_cur: usize,
+    points_cur: &'b Vec<Point>,
 }
 
-impl<'a, 'b> CounterDiffIterator<'a, 'b> {
-    pub fn new(prev: &'a Snapshot, cur: &'b Snapshot) -> Self {
-        CounterDiffIterator { idx: 0, prev, cur }
+impl <'a, 'b> CounterDiffIterator<'a, 'b> {
+    pub fn new(points_prev: &'a Vec<Point>, points_cur: &'b Vec<Point>) -> Self {
+        CounterDiffIterator {
+            // The registry never drops metrics, so snapshots can only grow. If prev and cur are
+            // the same length then we can fast-path in next()
+            new_metrics_possible: points_prev.len() != points_cur.len(),
+            idx_prev: 0,
+            points_prev,
+            idx_cur: 0,
+            points_cur
+        }
     }
 }
 
-impl Iterator for CounterDiffIterator<'_, '_> {
+impl <'a, 'b> Iterator for CounterDiffIterator<'a, 'b> {
     type Item = Change;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let prev = self.prev.points();
-        let cur = self.cur.points();
+        if !self.new_metrics_possible {
+            while self.idx_prev < self.points_prev.len() {
+                let prev = self.points_prev[self.idx_prev];
+                let cur = self.points_cur[self.idx_prev];
 
-        while let Some(point) = cur.get(self.idx) {
-            let idx = self.idx;
-            self.idx += 1;
-            let id = idx as u64 + 1;
+                self.idx_prev += 1;
 
-            let Some(old) = prev.get(idx) else {
-                return Some(Change::New { id, point: *point });
-            };
-            debug_assert_eq!(old.name, point.name, "snapshot order changed");
-
-            let delta = counter_delta(old.value, point.value);
-            if delta != 0 {
-                return Some(Change::Increment { id, delta });
+                let delta = cur.value - prev.value;
+                if delta != 0 {
+                    return Some(Change::Increment { id, delta })
+                }
             }
-        }
 
-        None
+            None
+        } else {
+            while let Some(cur) = self.points_cur.get(self.idx_cur) {
+                self.idx_cur += 1;
+
+                if let Some(prev) = self.points_prev.get(self.idx_prev) {
+                    if cur.name == prev.name {
+                        self.idx_prev += 1;
+                        let delta = cur.value - prev.value;
+                        if delta != 0 {
+                            return Some(Change::Increment { id, delta });
+                        }
+                    } else {
+                        return Some(Change::New { id, point: *cur });
+                    }
+                } else {
+                    return Some(Change::New { id, point: *cur });
+                }
+            }
+
+            None
+        }
     }
 }
