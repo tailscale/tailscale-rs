@@ -103,10 +103,7 @@ impl Message<Arc<StateUpdate>> for LogtailExporter {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<StateUpdate>, _ctx: &mut Context<Self, Self::Reply>) {
-        let Some(log_auth_tokens) = &msg.log_auth_tokens else {
-            return;
-        };
-        let Some(log_auth_token) = log_auth_tokens.iter().last() else {
+        let Some(log_auth_token) = msg.log_auth_tokens.iter().last() else {
             return;
         };
         self.logtail_client.update_auth_token(log_auth_token);

@@ -34,9 +34,7 @@ tracy-client = { version = "0.18", optional = true }
 tracing-tracy = { version = "0.11", optional = true }
 
 [features]
-default = ["metrics"]
 tracy = ["dep:tracing-tracy", "dep:tracy-client"]
-metrics = ["tailscale/metrics"]
 
 [lints]
 workspace = true

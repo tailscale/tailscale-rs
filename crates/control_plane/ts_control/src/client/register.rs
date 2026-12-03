@@ -5,7 +5,6 @@ use ts_capabilityversion::CapabilityVersion;
 use ts_control_serde::{HostInfo, RegisterAuth, RegisterRequest, RegisterResponse};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use url::Url;
-use ts_logtail::id::LogtailPrivateId;
 
 const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
 
@@ -128,7 +127,9 @@ pub async fn register(
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
+    #[cfg(feature = "metrics")]
     let logtail_private_id: ts_logtail::id::LogtailPrivateId = node_keystate.into();
+    #[cfg(feature = "metrics")]
     let logtail_public_id = logtail_private_id.public_id();
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,

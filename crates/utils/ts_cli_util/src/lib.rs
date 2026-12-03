@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::{Stream, StreamExt};
@@ -76,6 +75,7 @@ impl CommonArgs {
 
         let ctrl_conf: ts_control::Config = (&config).into();
         let key_state = config.key_state.clone().into();
+
         ts_control::register(
             &ctrl_conf,
             &config.control_server_url,

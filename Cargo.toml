@@ -266,7 +266,7 @@ default = ["metrics"]
 # listener.
 axum = ["dep:axum"]
 ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
-metrics = ["ts_runtime/metrics", "ts_control/metrics", "ts_logtail"]
+metrics = ["ts_runtime/metrics", "ts_control/metrics", "dep:ts_logtail"]
 
 [[example]]
 name = "axum"
