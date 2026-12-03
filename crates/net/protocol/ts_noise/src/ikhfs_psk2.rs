@@ -115,7 +115,7 @@ impl ReceivedHandshake {
 
 /// A partially completed handshake, where the peer is the handshake's responder.
 pub struct SentHandshake<P: Pod> {
-    state: State,
+    state: Box<State>,
     my_ephemeral: x25519_dalek::StaticSecret,
     my_kem: DecapsulationKey,
     _phantom: PhantomData<P>,
@@ -178,7 +178,7 @@ impl<P: Pod> SentHandshake<P> {
             .seal(out.payload.as_mut_bytes(), &mut out.payload_tag); // payload
 
         SentHandshake {
-            state,
+            state: Box::new(state),
             my_ephemeral: my_ephemeral.private,
             my_kem: my_kem.0,
             _phantom: PhantomData,
@@ -232,8 +232,7 @@ mod tests {
     use std::ops::Range;
 
     use itertools::Itertools;
-    use ml_kem::{Generate, Seed};
-    use zerocopy::IntoByteSlice;
+    use ml_kem::Seed;
 
     use super::*;
 
