@@ -131,6 +131,7 @@ pub async fn register(
     let logtail_private_id: ts_logtail::id::LogtailPrivateId = node_keystate.into();
     #[cfg(feature = "metrics")]
     let logtail_public_id = logtail_private_id.public_id();
+
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: node_public_key,

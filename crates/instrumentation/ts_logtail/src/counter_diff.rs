@@ -37,18 +37,18 @@ impl <'a, 'b> Iterator for CounterDiffIterator<'a, 'b> {
         while let Some(cur) = self.points_cur.get(self.idx_cur) {
             self.idx_cur += 1;
 
-            if let Some(prev) = self.points_prev.get(self.idx_prev) {
-                if cur.id == prev.id {
-                    self.idx_prev += 1;
-                    let delta = cur.value - prev.value;
-                    if delta != 0 {
-                        return Some(Change::Increment { id: cur.id, delta });
-                    }
-                } else {
-                    return Some(Change::New { id: cur.id, value: cur.value });
-                }
-            } else {
+            let Some(prev) = self.points_prev.get(self.idx_prev) else {
                 return Some(Change::New { id: cur.id, value: cur.value });
+            };
+
+            if cur.id != prev.id {
+                return Some(Change::New { id: cur.id, value: cur.value });
+            }
+
+            self.idx_prev += 1;
+            let delta = cur.value - prev.value;
+            if delta != 0 {
+                return Some(Change::Increment { id: cur.id, delta });
             }
         }
 
