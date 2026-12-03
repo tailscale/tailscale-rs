@@ -1,8 +1,11 @@
 #![doc = include_str!("README.md")]
 
 /// Provide internal `request` and `request_async` helper methods for sockets, wrapping
-/// [`netcore::request_blocking`] and [`netcore::request`]. Automatically passes
-/// the internal socket `handle` and wraps/unwraps request and response types.
+/// [`netcore::request_blocking`][1] and [`netcore::request`][2]. Automatically passes the internal
+/// socket `handle` and wraps/unwraps request and response types.
+///
+/// [1]: crate::netcore::request_blocking
+/// [2]: crate::netcore::request
 macro_rules! socket_requestor_impl {
     () => {
         fn request_blocking(
