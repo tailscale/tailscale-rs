@@ -9,8 +9,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use serde::Serializer;
-use ts_metrics_core::{Point, Snapshot};
-
+use ts_metrics_core::registry::MetricsRegistry;
+use ts_metrics_core::snapshot::{Point, Snapshot};
 use crate::{
     counter_diff::{Change, CounterDiffIterator},
     enc, id,
@@ -61,8 +61,9 @@ impl<'a> LogEntry<'a> {
 impl LogEntry<'static> {
     pub fn with_metrics(
         export_type: MetricsExportType,
-        prev: &Snapshot,
-        cur: &Snapshot,
+        metrics_registry: MetricsRegistry,
+        prev: &impl Snapshot,
+        cur: &impl Snapshot,
     ) -> Option<LogEntry<'static>> {
         let points_prev = if export_type == MetricsExportType::FULL {
             vec![]
@@ -79,6 +80,7 @@ impl LogEntry<'static> {
                     .map(|s| s.as_str())
                     .unwrap_or("init_metrics_export_text was not called"),
                 metrics: Some(LogtailMetricsSerializer {
+                    metrics_registry,
                     points_prev,
                     points_cur,
                 })
@@ -105,42 +107,43 @@ impl Logtail {
 }
 
 struct LogtailMetricsSerializer {
+    metrics_registry: MetricsRegistry,
     points_prev: Vec<Point>,
     points_cur: Vec<Point>,
 }
 
 impl Display for LogtailMetricsSerializer {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut name_len_buf = enc::VarintBuf::new();
         let mut id_buf = enc::VarintBuf::new();
         let mut value_buf = enc::VarintBuf::new();
 
         for change in CounterDiffIterator::new(&self.points_prev, &self.points_cur) {
             match change {
                 Change::Increment { id, delta } => {
-                    id_buf.encode(id);
+                    id_buf.encode(id as u64);
                     value_buf.encode(delta);
                     f.write_fmt(format_args!("I{}{}", id_buf, value_buf))?;
                 }
-                Change::New { id, point } => write_named(f, id, &point)?,
+                Change::New { id, value } => {
+                    let Some(name) = self.metrics_registry.get_metric_name(id) else {
+                        tracing::error!("unknown metric id {} at export time", id);
+                        continue;
+                    };
+                    
+                    name_len_buf.encode(name.len() as u64);
+                    id_buf.encode(id as u64);
+                    value_buf.encode(value);
+                    f.write_fmt(format_args!(
+                        "N{}{}S{}{}",
+                        name_len_buf, name, id_buf, value_buf
+                    ))?
+                },
             }
         }
 
         Ok(())
     }
-}
-
-/// Writes a metric's name and absolute value.
-fn write_named(f: &mut Formatter<'_>, id: u64, point: &Point) -> fmt::Result {
-    let mut name_len_buf = enc::VarintBuf::new();
-    let mut id_buf = enc::VarintBuf::new();
-    let mut value_buf = enc::VarintBuf::new();
-    name_len_buf.encode(point.name.len() as u64);
-    id_buf.encode(id);
-    value_buf.encode(point.value);
-    f.write_fmt(format_args!(
-        "N{}{}S{}{}",
-        name_len_buf, point.name, id_buf, value_buf
-    ))
 }
 
 impl serde::Serialize for LogtailMetricsSerializer {
@@ -171,8 +174,9 @@ mod tests {
         }
     }
 
-    fn encode(prev: &Snapshot, cur: &Snapshot) -> String {
+    fn encode(metrics_registry: MetricsRegistry, prev: &impl Snapshot, cur: &impl Snapshot) -> String {
         LogtailMetricsSerializer {
+            metrics_registry,
             points_prev: prev.points(),
             points_cur: cur.points(),
         }
@@ -191,10 +195,7 @@ mod tests {
         let cur = reg.snapshot();
 
         // Increment for a (id 1), b unchanged, c is new so it's named and set (id 3).
-        assert_eq!(
-            encode(&prev, &cur),
-            "I0206N10tsrs_u_cS0602"
-        );
-        assert_eq!(encode(&cur, &cur), "");
+        assert_eq!(encode(reg.clone(), &prev, &cur), "I0206N10tsrs_u_cS0602");
+        assert_eq!(encode(reg.clone(), &cur, &cur), "");
     }
 }

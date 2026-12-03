@@ -13,8 +13,10 @@ use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
-use ts_metrics_core::{Registered, metric_set};
-
+use ts_metrics_core::{
+    metric_set, 
+    registry::Registered
+};
 use crate::{
     Task,
     derp_latency::{DerpLatencyMeasurement, DerpLatencyMeasurer},

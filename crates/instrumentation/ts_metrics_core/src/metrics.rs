@@ -1,5 +1,5 @@
+use crate::snapshot::{Kind, Point, Snapshot};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::{Snapshot, registry::MetricsRegistry};
 
 /// A single metric primitive that can be a field of a [`MetricSet`].
 pub trait Metric: Send + Sync + 'static {
@@ -14,7 +14,7 @@ pub trait Metric: Send + Sync + 'static {
     /// Current value of this metric.
     fn value(&self) -> u64;
 
-    fn accumulate(&self, snapshot: &mut Snapshot);
+    fn accumulate(&self, snapshot: &mut impl Snapshot);
 }
 
 /// A monotonic counter.
@@ -65,7 +65,7 @@ impl Metric for Counter {
         #[cfg(feature = "metrics")]
         return self.id;
         #[cfg(not(feature = "metrics"))]
-        return "";
+        return 0;
     }
 
     fn value(&self) -> u64 {
@@ -75,8 +75,12 @@ impl Metric for Counter {
         return 0;
     }
 
-    fn accumulate(&self, snapshot: &mut Snapshot) {
+    fn accumulate(&self, snapshot: &mut impl Snapshot) {
         #[cfg(feature = "metrics")]
-        snapshot.add_counter(self.id, self.value.load(Ordering::Relaxed));
+        snapshot.add_point(Point {
+            kind: Kind::Counter,
+            id: self.id,
+            value: self.value.load(Ordering::Relaxed),
+        });
     }
 }

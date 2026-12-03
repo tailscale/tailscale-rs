@@ -1,18 +1,26 @@
+use crate::snapshot::{FullSnapshot, PartialSnapshot, Snapshot};
+use crate::metric_set::MetricSet;
+use crossbeam_utils::CachePadded;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use crossbeam_utils::CachePadded;
-use crate::{metric_set::MetricSet, Snapshot};
 
 /// Type-erased view of a registered shard, used by the registry.
 trait ErasedShard: Send + Sync {
-    fn accumulate(&self, out: &mut Snapshot);
+    fn accumulate_full(&self, out: &mut FullSnapshot);
+
+    fn accumulate_partial(&self, out: &mut PartialSnapshot);
+
     fn addr(&self) -> *const ();
 }
 
 impl<T: MetricSet> ErasedShard for CachePadded<T> {
-    fn accumulate(&self, out: &mut Snapshot) {
+    fn accumulate_full(&self, out: &mut FullSnapshot) {
+        T::accumulate(self, out);
+    }
+
+    fn accumulate_partial(&self, out: &mut PartialSnapshot) {
         T::accumulate(self, out);
     }
 
@@ -25,23 +33,29 @@ impl<T: MetricSet> ErasedShard for CachePadded<T> {
 struct SetEntry {
     type_id: TypeId,
     /// Values folded in from dropped shards.
-    retired: Snapshot,
+    retired: PartialSnapshot,
     /// Live shards.
     shards: Vec<Arc<dyn ErasedShard>>,
 }
 
-pub(crate) struct MetricIdRegistry {
+pub struct MetricIdRegistry {
     next_id: u32,
     id_map: HashMap<&'static str, u32>,
+    name_map: HashMap<u32, &'static str>,
 }
 
 impl MetricIdRegistry {
-    pub(crate) fn id_for(&mut self, metric_name: &'static str) -> u32 {
+    pub fn id_for(&mut self, metric_name: &'static str) -> u32 {
         *self.id_map.entry(metric_name).or_insert_with(|| {
-            let result = self.next_id;
+            let id = self.next_id;
             self.next_id += 1;
-            result
+            self.name_map.insert(id, metric_name);
+            id
         })
+    }
+
+    pub fn name_for(&self, metric_id: u32) -> Option<&'static str> {
+        self.name_map.get(&metric_id).copied()
     }
 }
 
@@ -50,6 +64,7 @@ impl Default for MetricIdRegistry {
         MetricIdRegistry {
             next_id: 1,
             id_map: HashMap::new(),
+            name_map: HashMap::new(),
         }
     }
 }
@@ -93,7 +108,7 @@ impl MetricsRegistry {
             None => {
                 inner.sets.push_mut(SetEntry {
                     type_id,
-                    retired: Snapshot::new(),
+                    retired: PartialSnapshot::new(),
                     shards: Vec::new(),
                 })
             }
@@ -110,15 +125,15 @@ impl MetricsRegistry {
     /// Takes a snapshot of the aggregate value of every metric.
     ///
     /// Metrics are read individually, so the snapshot doesn't reflect a single instant.
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self) -> FullSnapshot {
         let inner = self.lock();
 
-        let mut values = Snapshot::new();
+        let mut values = FullSnapshot::new(inner.metric_ids.next_id as usize);
         for set in &inner.sets {
             values.add_snapshot(&set.retired);
 
             for shard in &set.shards {
-                shard.accumulate(&mut values);
+                shard.accumulate_full(&mut values);
             }
         }
         values
@@ -135,7 +150,12 @@ impl MetricsRegistry {
 
         let addr = shard as *const CachePadded<T> as *const ();
         entry.shards.retain(|s| s.addr() != addr);
-        shard.accumulate(&mut entry.retired);
+        shard.accumulate_partial(&mut entry.retired);
+    }
+    
+    pub fn get_metric_name(&self, metric_id: u32) -> Option<&'static str> {
+        let inner = self.lock();
+        inner.metric_ids.name_for(metric_id)
     }
 }
 

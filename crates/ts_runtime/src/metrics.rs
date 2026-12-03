@@ -16,8 +16,10 @@ use ts_logtail::{
     id::LogtailPrivateId,
     model::{LogEntry, MetricsExportType},
 };
-use ts_metrics_core::{registry::MetricsRegistry, Snapshot};
-
+use ts_metrics_core::{
+    registry::MetricsRegistry,
+    snapshot::FullSnapshot
+};
 use crate::env::Env;
 
 const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
@@ -25,7 +27,7 @@ const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
 pub struct LogtailExporter {
     last_name_report: Instant,
     metrics: MetricsRegistry,
-    prev_snapshot: Snapshot,
+    prev_snapshot: FullSnapshot,
     logtail_client: LogtailClient,
 }
 
@@ -82,7 +84,7 @@ impl Message<Tick> for LogtailExporter {
             MetricsExportType::DELTA
         };
 
-        let Some(le) = LogEntry::with_metrics(export_type, &self.prev_snapshot, &cur_snapshot)
+        let Some(le) = LogEntry::with_metrics(export_type, self.metrics.clone(), &self.prev_snapshot, &cur_snapshot)
         else {
             return;
         };

@@ -1,5 +1,5 @@
 use crate::registry::MetricIdRegistry;
-use crate::Snapshot;
+use crate::snapshot::Snapshot;
 
 /// A group of metrics owned by one actor instance. Implemented by [`metric_set!`].
 pub trait MetricSet: Send + Sync + Sized + 'static {
@@ -9,7 +9,7 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 
     /// Adds the current value of each metric to the corresponding element of `out`, which has the
     /// same length as [`MetricSet::METRICS`].
-    fn accumulate(&self, out: &mut Snapshot);
+    fn accumulate(&self, out: &mut impl Snapshot);
 }
 
 /// Defines a [`MetricSet`]: a struct of metrics owned by one actor.
@@ -26,7 +26,7 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 ///     }
 /// }
 ///
-/// let registry = ts_metrics_core::MetricsRegistry::default();
+/// let registry = ts_metrics_core::registry::MetricsRegistry::default();
 /// let metrics = registry.register::<ExampleMetrics>();
 /// metrics.things.inc();
 /// ```
@@ -59,7 +59,7 @@ macro_rules! metric_set {
                 }
             }
 
-            fn accumulate(&self, out: &mut $crate::Snapshot) {
+            fn accumulate(&self, out: &mut impl $crate::snapshot::Snapshot) {
                 $(
                     $crate::metrics::Metric::accumulate(&self.$field, out);
                 )+
