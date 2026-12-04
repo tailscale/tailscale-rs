@@ -6663,6 +6663,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "clap",
+ "divan",
  "hex",
  "itertools 0.14.0",
  "proptest",
