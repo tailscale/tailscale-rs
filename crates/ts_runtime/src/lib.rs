@@ -21,6 +21,7 @@ mod disco;
 mod env;
 mod error;
 mod kv;
+mod metrics;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
@@ -54,6 +55,13 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+
+    /// Whether to export metrics. See `tailscale::Config` for more information.
+    #[cfg(feature = "metrics")]
+    pub export_metrics: bool,
+    /// Enabled cargo features. See `tailscale::Config` for more information.
+    #[cfg(feature = "metrics")]
+    pub crate_features: String,
 }
 
 impl kameo::Actor for Runtime {
@@ -75,6 +83,20 @@ impl kameo::Actor for Runtime {
             {
                 tracing::error!(error = %e, "console died");
             };
+        }
+
+        #[cfg(feature = "metrics")]
+        if config.export_metrics {
+            metrics::LogtailExporter::supervise(
+                &slf,
+                metrics::Args {
+                    env: env.clone(),
+                    crate_features: config.crate_features.clone(),
+                    logtail_id: (&*env.keys).into(),
+                },
+            )
+            .spawn()
+            .await;
         }
 
         DataplaneActor::supervise(&slf, env.clone()).spawn().await;

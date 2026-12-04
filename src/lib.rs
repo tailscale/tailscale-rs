@@ -206,6 +206,10 @@ impl Device {
             control_config: config.into(),
             auth_key,
             keys,
+            #[cfg(feature = "metrics")]
+            export_metrics: config.export_metrics,
+            #[cfg(feature = "metrics")]
+            crate_features: Config::FEATURES.to_owned(),
         });
 
         rt.wait_for_startup_result()

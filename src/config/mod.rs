@@ -48,6 +48,16 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// Whether this node should export metrics to Tailscale.
+    ///
+    /// If true, will report:
+    /// * crate version
+    /// * enabled cargo features
+    /// * language binding in use, if any
+    /// * coarse performance counters
+    #[cfg(feature = "metrics")]
+    pub export_metrics: bool,
 }
 
 impl Config {
@@ -104,6 +114,10 @@ impl Config {
 
         config
     }
+
+    /// A comma-separated string of the enabled cargo features, emitted by build.rs.
+    #[cfg(feature = "metrics")]
+    pub const FEATURES: &'static str = env!("TS_ENABLED_FEATURES");
 }
 
 /// Load an auth key from the `TS_AUTH_KEY` environment variable.
@@ -182,6 +196,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            export_metrics: true,
         }
     }
 }

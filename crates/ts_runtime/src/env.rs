@@ -11,6 +11,7 @@ use kameo::{
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
 use ts_kv_store::Owner;
+use ts_metrics::registry::MetricsRegistry;
 
 use crate::{
     Error, ErrorKind,
@@ -27,6 +28,7 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+    pub metrics: MetricsRegistry,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
@@ -39,6 +41,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            metrics: Default::default(),
             notifier,
         }
     }

@@ -127,6 +127,12 @@ pub async fn register(
     let node_public_key = node_keystate.node_keys.public;
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
+    #[cfg(feature = "metrics")]
+    let logtail_public_id = {
+        let logtail_private_id: ts_logtail::id::LogtailPrivateId = node_keystate.into();
+        logtail_private_id.public_id()
+    };
+
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: node_public_key,
@@ -134,6 +140,8 @@ pub async fn register(
             hostname: config.hostname.as_deref(),
             app: &config.format_client_name(),
             ipn_version: crate::PKG_VERSION,
+            #[cfg(feature = "metrics")]
+            backend_log_id: logtail_public_id.as_str(),
             ..Default::default()
         },
         nl_key: Some(network_lock_public_key),
