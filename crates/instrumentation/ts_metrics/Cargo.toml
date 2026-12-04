@@ -1,5 +1,5 @@
 [package]
-name = "ts_metrics_core"
+name = "ts_metrics"
 version.workspace = true
 description = "tailscale metrics core"
 categories = [

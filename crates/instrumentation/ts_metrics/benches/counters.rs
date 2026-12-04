@@ -1,6 +1,6 @@
 #![allow(missing_docs)]
 
-//! Compares `ts_metrics_core` with third-party metrics crates in a packet loop.
+//! Compares `ts_metrics` with third-party metrics crates in a packet loop.
 //!
 //! Each iteration processes a batch of `BATCH` packets and updates 5 counters per packet. Each
 //! crate is used in its highest-performance idiomatic configuration:
@@ -18,12 +18,12 @@
 //! counter overhead shows up as a large fraction of the total. Real packet processing (WireGuard
 //! decryption etc.) is far more expensive per packet.
 //!
-//! Run with `cargo bench -p ts_metrics_core --features metrics --bench counters`.
+//! Run with `cargo bench -p ts_metrics --features metrics --bench counters`.
 
 use std::sync::LazyLock;
 
 use divan::{Bencher, black_box};
-use ts_metrics_core::{
+use ts_metrics::{
     metric_set,
     registry::{MetricsRegistry, Registered},
 };

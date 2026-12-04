@@ -26,10 +26,10 @@ tracing.workspace = true
 zerocopy.workspace = true
 
 ts_keys.workspace = true
-ts_metrics_core.workspace = true
+ts_metrics.workspace = true
 
 [dev-dependencies]
-ts_metrics_core = { workspace = true, features = ["metrics"] }
+ts_metrics = { workspace = true, features = ["metrics"] }
 
 [lints]
 workspace = true

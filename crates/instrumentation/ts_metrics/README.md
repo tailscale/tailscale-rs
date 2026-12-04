@@ -1,4 +1,4 @@
-# ts_metrics_core
+# ts_metrics
 
 Low-overhead, per-actor metrics for tailscale-rs.
 

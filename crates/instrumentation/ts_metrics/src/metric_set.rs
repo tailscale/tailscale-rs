@@ -17,7 +17,7 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 /// [`MetricsRegistry::register`].
 ///
 /// ```
-/// ts_metrics_core::metric_set! {
+/// ts_metrics::metric_set! {
 ///     /// Example metrics.
 ///     pub struct ExampleMetrics: "example" {
 ///         /// Things that happened.
@@ -25,7 +25,7 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 ///     }
 /// }
 ///
-/// let registry = ts_metrics_core::registry::MetricsRegistry::default();
+/// let registry = ts_metrics::registry::MetricsRegistry::default();
 /// let metrics = registry.register::<ExampleMetrics>();
 /// metrics.things.inc();
 /// ```

@@ -8,7 +8,7 @@ use std::{
 };
 
 use tokio::sync::{Mutex, mpsc, watch};
-use ts_metrics_core::registry::Registered;
+use ts_metrics::registry::Registered;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;

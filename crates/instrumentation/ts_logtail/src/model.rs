@@ -9,7 +9,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use serde::Serializer;
-use ts_metrics_core::{
+use ts_metrics::{
     registry::MetricsRegistry,
     snapshot::{Point, Snapshot},
 };
@@ -160,7 +160,7 @@ impl serde::Serialize for LogtailMetricsSerializer {
 
 #[cfg(test)]
 mod tests {
-    use ts_metrics_core::{metric_set, registry::MetricsRegistry};
+    use ts_metrics::{metric_set, registry::MetricsRegistry};
 
     use super::*;
 

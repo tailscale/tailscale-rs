@@ -1,4 +1,4 @@
-use ts_metrics_core::snapshot::{Point, Snapshot};
+use ts_metrics::snapshot::{Point, Snapshot};
 
 /// A change between two [`Snapshot`]s that needs to be reported in a delta export.
 pub enum Change {

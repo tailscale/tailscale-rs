@@ -9,7 +9,7 @@ use std::{
 };
 
 use ts_bart::RoutingTable;
-use ts_metrics_core::{metric_set, registry::Registered};
+use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};

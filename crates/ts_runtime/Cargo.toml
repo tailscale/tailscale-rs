@@ -23,7 +23,7 @@ ts_disco_protocol.workspace = true
 ts_keys.workspace = true
 ts_kv_store.workspace = true
 ts_kv_store_kameo.workspace = true
-ts_metrics_core.workspace = true
+ts_metrics.workspace = true
 ts_netcheck.workspace = true
 ts_netmon.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
@@ -64,8 +64,7 @@ tokio-test = "0.4"
 [features]
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
-metrics = ["ts_logtail", "ts_metrics_core/metrics"]
+metrics = ["ts_logtail", "ts_metrics/metrics"]
 
 [lints]
 workspace = true
-
