@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter};
 
 pub struct VarintBuf {
     buf: [u8; 20],
-    len: u8
+    len: u8,
 }
 
 const HEX_CHARS: [u8; 16] = [
@@ -11,7 +11,10 @@ const HEX_CHARS: [u8; 16] = [
 
 impl VarintBuf {
     pub fn new() -> Self {
-        VarintBuf { buf: [0; 20], len: 0 }
+        VarintBuf {
+            buf: [0; 20],
+            len: 0,
+        }
     }
 
     pub fn encode(&mut self, mut value: u64) {

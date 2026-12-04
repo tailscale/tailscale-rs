@@ -10,8 +10,8 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
-use ts_metrics_core::registry::MetricsRegistry;
 use ts_kv_store::Owner;
+use ts_metrics_core::registry::MetricsRegistry;
 
 use crate::{
     Error, ErrorKind,

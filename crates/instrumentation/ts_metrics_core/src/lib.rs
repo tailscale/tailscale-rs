@@ -1,15 +1,15 @@
 #![doc = include_str!("../README.md")]
 
+pub mod metric_set;
 pub mod metrics;
 pub mod registry;
-pub mod metric_set;
 pub mod snapshot;
 
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
+    use super::*;
     use crate::registry::MetricsRegistry;
     use crate::snapshot::Snapshot;
-    use super::*;
 
     metric_set! {
         /// Test metrics A.
@@ -22,7 +22,11 @@ mod tests {
     }
 
     fn values(reg: &MetricsRegistry) -> Vec<(&'static str, u64)> {
-        reg.snapshot().points().iter().map(|p| (reg.get_metric_name(p.id).unwrap(), p.value)).collect()
+        reg.snapshot()
+            .points()
+            .iter()
+            .map(|p| (reg.get_metric_name(p.id).unwrap(), p.value))
+            .collect()
     }
 
     #[test]

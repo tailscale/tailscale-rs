@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::env::Env;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
@@ -16,11 +17,7 @@ use ts_logtail::{
     id::LogtailPrivateId,
     model::{LogEntry, MetricsExportType},
 };
-use ts_metrics_core::{
-    registry::MetricsRegistry,
-    snapshot::FullSnapshot
-};
-use crate::env::Env;
+use ts_metrics_core::{registry::MetricsRegistry, snapshot::FullSnapshot};
 
 const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
 
@@ -84,8 +81,12 @@ impl Message<Tick> for LogtailExporter {
             MetricsExportType::DELTA
         };
 
-        let Some(le) = LogEntry::with_metrics(export_type, self.metrics.clone(), &self.prev_snapshot, &cur_snapshot)
-        else {
+        let Some(le) = LogEntry::with_metrics(
+            export_type,
+            self.metrics.clone(),
+            &self.prev_snapshot,
+            &cur_snapshot,
+        ) else {
             return;
         };
         if self.logtail_client.post_log_entry(&le).await.is_err() {

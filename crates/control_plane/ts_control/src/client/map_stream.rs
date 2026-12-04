@@ -217,11 +217,15 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                         .ok()
                 }),
                 dial_plan: map_response.control_dial_plan.map(Into::into),
-                log_auth_tokens: map_response.node.as_ref()
+                log_auth_tokens: map_response
+                    .node
+                    .as_ref()
                     .and_then(|node| {
-                        node.cap_map.get("log-upload-auth").map(|vs| vs.0.iter().map(ToString::to_string).collect())
+                        node.cap_map
+                            .get("log-upload-auth")
+                            .map(|vs| vs.0.iter().map(ToString::to_string).collect())
                     })
-                    .unwrap_or(vec![])
+                    .unwrap_or(vec![]),
             },
             reader,
         ))

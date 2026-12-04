@@ -7,14 +7,14 @@ use std::{
     },
 };
 
-use chrono::{DateTime, Utc};
-use serde::Serializer;
-use ts_metrics_core::registry::MetricsRegistry;
-use ts_metrics_core::snapshot::{Point, Snapshot};
 use crate::{
     counter_diff::{Change, CounterDiffIterator},
     enc, id,
 };
+use chrono::{DateTime, Utc};
+use serde::Serializer;
+use ts_metrics_core::registry::MetricsRegistry;
+use ts_metrics_core::snapshot::{Point, Snapshot};
 
 const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version
@@ -72,8 +72,9 @@ impl LogEntry<'static> {
         };
         let points_cur = cur.points();
 
-        CounterDiffIterator::new(&points_prev, &points_cur).next().map(|_| {
-            LogEntry {
+        CounterDiffIterator::new(&points_prev, &points_cur)
+            .next()
+            .map(|_| LogEntry {
                 logtail: Logtail::new(),
                 text: METRICS_EXPORT_TEXT
                     .get()
@@ -83,9 +84,8 @@ impl LogEntry<'static> {
                     metrics_registry,
                     points_prev,
                     points_cur,
-                })
-            }
-        })
+                }),
+            })
     }
 }
 
@@ -130,7 +130,7 @@ impl Display for LogtailMetricsSerializer {
                         tracing::error!("unknown metric id {} at export time", id);
                         continue;
                     };
-                    
+
                     name_len_buf.encode(name.len() as u64);
                     id_buf.encode(id as u64);
                     value_buf.encode(value);
@@ -138,7 +138,7 @@ impl Display for LogtailMetricsSerializer {
                         "N{}{}S{}{}",
                         name_len_buf, name, id_buf, value_buf
                     ))?
-                },
+                }
             }
         }
 
@@ -157,7 +157,7 @@ impl serde::Serialize for LogtailMetricsSerializer {
 
 #[cfg(test)]
 mod tests {
-    use ts_metrics_core::{registry::MetricsRegistry, metric_set};
+    use ts_metrics_core::{metric_set, registry::MetricsRegistry};
 
     use super::*;
 
@@ -174,7 +174,11 @@ mod tests {
         }
     }
 
-    fn encode(metrics_registry: MetricsRegistry, prev: &impl Snapshot, cur: &impl Snapshot) -> String {
+    fn encode(
+        metrics_registry: MetricsRegistry,
+        prev: &impl Snapshot,
+        cur: &impl Snapshot,
+    ) -> String {
         LogtailMetricsSerializer {
             metrics_registry,
             points_prev: prev.points(),

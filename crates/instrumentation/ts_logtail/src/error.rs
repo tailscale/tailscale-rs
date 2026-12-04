@@ -5,7 +5,7 @@ use std::fmt::{Display, Formatter};
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     #[error("{0}")]
-    Internal(InternalErrorKind)
+    Internal(InternalErrorKind),
 }
 
 #[non_exhaustive]

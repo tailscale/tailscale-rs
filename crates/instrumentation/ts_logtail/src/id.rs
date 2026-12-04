@@ -1,5 +1,5 @@
-use std::sync::LazyLock;
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
 use ts_keys::NodeState;
 use zerocopy::IntoBytes;
 
@@ -29,6 +29,4 @@ impl LogtailProcId {
 
 /// The proc_id field is used in the backend to disambiguate multiple client instances sharing a
 /// privateid, e.g. to detect restarts. It should be fixed for all clients in a single process.
-pub(crate) static PROC_ID: LazyLock<LogtailProcId> = LazyLock::new(|| {
-    LogtailProcId::new()
-});
+pub(crate) static PROC_ID: LazyLock<LogtailProcId> = LazyLock::new(|| LogtailProcId::new());

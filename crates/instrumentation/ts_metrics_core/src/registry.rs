@@ -1,5 +1,5 @@
-use crate::snapshot::{FullSnapshot, PartialSnapshot, Snapshot};
 use crate::metric_set::MetricSet;
+use crate::snapshot::{FullSnapshot, PartialSnapshot, Snapshot};
 use crossbeam_utils::CachePadded;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -74,7 +74,7 @@ struct Inner {
     /// Metric sets in first-registration order. Entries are never removed, so a snapshot is
     /// always a prefix of every later snapshot.
     sets: Vec<SetEntry>,
-    metric_ids: MetricIdRegistry
+    metric_ids: MetricIdRegistry,
 }
 
 /// Per-Device registry of metric shards.
@@ -105,13 +105,11 @@ impl MetricsRegistry {
         let type_id = TypeId::of::<T>();
         let entry = match inner.sets.iter().position(|s| s.type_id == type_id) {
             Some(idx) => &mut inner.sets[idx],
-            None => {
-                inner.sets.push_mut(SetEntry {
-                    type_id,
-                    retired: PartialSnapshot::new(),
-                    shards: Vec::new(),
-                })
-            }
+            None => inner.sets.push_mut(SetEntry {
+                type_id,
+                retired: PartialSnapshot::new(),
+                shards: Vec::new(),
+            }),
         };
         entry.shards.push(shard.clone());
         drop(inner);
@@ -152,7 +150,7 @@ impl MetricsRegistry {
         entry.shards.retain(|s| s.addr() != addr);
         shard.accumulate_partial(&mut entry.retired);
     }
-    
+
     pub fn get_metric_name(&self, metric_id: u32) -> Option<&'static str> {
         let inner = self.lock();
         inner.metric_ids.name_for(metric_id)

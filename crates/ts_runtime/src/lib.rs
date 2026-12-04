@@ -21,6 +21,7 @@ mod disco;
 mod env;
 mod error;
 mod kv;
+mod metrics;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
@@ -33,7 +34,6 @@ mod route_updater;
 mod src_filter;
 mod stunner;
 mod task;
-mod metrics;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
@@ -85,11 +85,16 @@ impl kameo::Actor for Runtime {
 
         #[cfg(feature = "metrics")]
         if config.export_metrics {
-            metrics::LogtailExporter::supervise(&slf, metrics::Args {
-                env: env.clone(),
-                crate_features: config.crate_features.clone(),
-                logtail_id: (&*env.keys).into(),
-            }).spawn().await;
+            metrics::LogtailExporter::supervise(
+                &slf,
+                metrics::Args {
+                    env: env.clone(),
+                    crate_features: config.crate_features.clone(),
+                    logtail_id: (&*env.keys).into(),
+                },
+            )
+            .spawn()
+            .await;
         }
 
         DataplaneActor::supervise(&slf, env.clone()).spawn().await;

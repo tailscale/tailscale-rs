@@ -35,12 +35,23 @@ impl PartialSnapshot {
 impl Snapshot for PartialSnapshot {
     fn add_point(&mut self, p: Point) {
         match p.kind {
-            Kind::Counter => self.0.entry(p.id).and_modify(|v| *v += p.value).or_insert(p.value),
+            Kind::Counter => self
+                .0
+                .entry(p.id)
+                .and_modify(|v| *v += p.value)
+                .or_insert(p.value),
         };
     }
 
     fn points(&self) -> Vec<Point> {
-        self.0.iter().map(|(id, v)| Point { kind: Kind::Counter, id: *id, value: *v }).collect()
+        self.0
+            .iter()
+            .map(|(id, v)| Point {
+                kind: Kind::Counter,
+                id: *id,
+                value: *v,
+            })
+            .collect()
     }
 }
 
@@ -60,8 +71,14 @@ impl Snapshot for FullSnapshot {
     }
 
     fn points(&self) -> Vec<Point> {
-        self.0[1..].iter().enumerate()
-            .map(|(id, v)| Point { kind: Kind::Counter, id: (id + 1) as u32, value: *v })
+        self.0[1..]
+            .iter()
+            .enumerate()
+            .map(|(id, v)| Point {
+                kind: Kind::Counter,
+                id: (id + 1) as u32,
+                value: *v,
+            })
             .collect()
     }
 }

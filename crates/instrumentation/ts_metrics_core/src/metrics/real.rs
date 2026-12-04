@@ -1,6 +1,6 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::metrics::Metric;
 use crate::snapshot::{Kind, Point, Snapshot};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A monotonic counter.
 ///
