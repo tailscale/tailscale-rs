@@ -4,10 +4,14 @@ use sha2::{Digest, Sha256};
 use ts_keys::NodeState;
 use zerocopy::IntoBytes;
 
+/// A logtail "private id" is an opaque value that should be unique for each node in a tailnet and
+/// should be stable over the lifetime of a node. It identifies a single log stream in logtail.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Copy, Clone)]
 pub struct LogtailPrivateId(pub(crate) [u8; 32]);
 
 impl LogtailPrivateId {
+    /// Create the "public id" corresponding to a private id. This value is reported to the
+    /// Tailscale control server for read access to logs.
     pub fn public_id(&self) -> String {
         hex::encode(Sha256::digest(&self.0))
     }

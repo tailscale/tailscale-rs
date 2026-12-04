@@ -1,6 +1,8 @@
 use crate::{registry::MetricIdRegistry, snapshot::Snapshot};
 
-/// A group of metrics owned by one actor instance. Implemented by [`metric_set!`].
+/// A group of metrics owned by one actor instance.
+///
+/// Note: Implemented by [`metric_set!`]. It should never be implemented by hand.
 pub trait MetricSet: Send + Sync + Sized + 'static {
     /// Constructs a zeroed set. Use [`MetricsRegistry::register`] instead.
     #[doc(hidden)]

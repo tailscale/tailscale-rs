@@ -11,9 +11,9 @@ use chrono::{DateTime, Utc};
 use serde::Serializer;
 use ts_metrics::{
     registry::MetricsRegistry,
-    snapshot::{Point, Snapshot},
+    snapshot::Point,
 };
-
+use ts_metrics::snapshot::FullSnapshot;
 use crate::{
     counter_diff::{Change, CounterDiffIterator},
     enc, id,
@@ -25,10 +25,13 @@ const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION"
     ""
 };
 
+/// Logtail expects each log message in a stream to have a monotonically increasing proc_seq field.
 static PROC_SEQ: AtomicUsize = AtomicUsize::new(1); // 0 is "not present"
 
 static METRICS_EXPORT_TEXT: OnceLock<String> = OnceLock::new();
 
+/// Set up the message sent to logtail with metrics exports. `features_str` should be the cargo
+/// features enabled for the `tailscale` crate.
 pub(crate) fn init_metrics_export_text(features_str: &str) {
     METRICS_EXPORT_TEXT.get_or_init(|| {
         format!(
@@ -38,12 +41,17 @@ pub(crate) fn init_metrics_export_text(features_str: &str) {
     });
 }
 
+/// The type of logtail export to perform. Logtail metrics deltas are significantly more compact
+/// than a full export, so deltas should be preferred.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum MetricsExportType {
+    /// Delta export: only changed metric ids and the delta from the previous export are reported
     DELTA,
+    /// Full export: all metric names, ids, and current values are reported
     FULL,
 }
 
+/// Model struct for the log entry format expected by logtail
 #[derive(serde::Serialize)]
 pub struct LogEntry<'a> {
     logtail: Logtail,
@@ -52,6 +60,7 @@ pub struct LogEntry<'a> {
 }
 
 impl<'a> LogEntry<'a> {
+    /// Create a "message" log entry, for sending log lines to logtail
     pub fn with_message(text: &'a str) -> LogEntry<'a> {
         LogEntry {
             logtail: Logtail::new(),
@@ -62,11 +71,16 @@ impl<'a> LogEntry<'a> {
 }
 
 impl LogEntry<'static> {
+    /// Create a "metrics" log entry, for sending a metrics export to logtail. When sending a delta
+    /// export, `prev` should be the snapshot most recently sent successfully. 
+    /// 
+    /// Note: `prev` and `cur` must both be obtained from the given `metrics_registry` for metric 
+    /// names to be reported correctly.
     pub fn with_metrics(
         export_type: MetricsExportType,
         metrics_registry: MetricsRegistry,
-        prev: &impl Snapshot,
-        cur: &impl Snapshot,
+        prev: &FullSnapshot,
+        cur: &FullSnapshot,
     ) -> Option<LogEntry<'static>> {
         let points_prev = if export_type == MetricsExportType::FULL {
             vec![]
@@ -179,8 +193,8 @@ mod tests {
 
     fn encode(
         metrics_registry: MetricsRegistry,
-        prev: &impl Snapshot,
-        cur: &impl Snapshot,
+        prev: &FullSnapshot,
+        cur: &FullSnapshot,
     ) -> String {
         LogtailMetricsSerializer {
             metrics_registry,

@@ -5,12 +5,15 @@ use std::{
 
 use reqwest::header::InvalidHeaderValue;
 
+/// Errors that may occur while interacting with logtail
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    /// An internal error. Callers aren't expected to handle these errors.
     #[error("{0}")]
     Internal(InternalErrorKind),
 }
 
+/// What kind of internal error has occurred.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum InternalErrorKind {

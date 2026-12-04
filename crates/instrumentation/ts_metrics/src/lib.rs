@@ -1,8 +1,12 @@
 #![doc = include_str!("../README.md")]
 
+/// [`metric_set::MetricSet`] and the metric_set! macro
 pub mod metric_set;
+/// [`metrics::Metric`] and its implementations.
 pub mod metrics;
+/// [`registry::MetricsRegistry`] and supporting types.
 pub mod registry;
+/// snapshot types, used both for bookkeeping by the registry and for exporting metrics
 pub mod snapshot;
 
 #[cfg(all(test, feature = "metrics"))]

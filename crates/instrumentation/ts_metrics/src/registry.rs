@@ -7,10 +7,7 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 
-use crate::{
-    metric_set::MetricSet,
-    snapshot::{FullSnapshot, PartialSnapshot, Snapshot},
-};
+use crate::{metric_set::MetricSet, snapshot::{FullSnapshot, PartialSnapshot}};
 
 /// Type-erased view of a registered shard, used by the registry.
 trait ErasedShard: Send + Sync {
@@ -44,6 +41,7 @@ struct SetEntry {
     shards: Vec<Arc<dyn ErasedShard>>,
 }
 
+/// A bidirectional map from metric ids to names. Assigns ids for newly-seen metrics.
 pub struct MetricIdRegistry {
     next_id: u32,
     id_map: HashMap<&'static str, u32>,
@@ -51,6 +49,7 @@ pub struct MetricIdRegistry {
 }
 
 impl MetricIdRegistry {
+    /// Given a metric name, retrieve its id or allocate a new id.
     pub fn id_for(&mut self, metric_name: &'static str) -> u32 {
         *self.id_map.entry(metric_name).or_insert_with(|| {
             let id = self.next_id;
@@ -60,6 +59,7 @@ impl MetricIdRegistry {
         })
     }
 
+    /// Given a metric id, retrieves its name (if known).
     pub fn name_for(&self, metric_id: u32) -> Option<&'static str> {
         self.name_map.get(&metric_id).copied()
     }
@@ -85,10 +85,10 @@ struct Inner {
 
 /// Per-Device registry of metric shards.
 ///
-/// Actors call [`register`](Self::register) to get a [`Registered`] shard. The exporter calls
-/// [`snapshot`](Self::snapshot) to read the aggregate for each metric: retired values plus the
-/// sum over live shards. The lock is only taken when a shard is registered or dropped and when
-/// a snapshot is taken, never when a metric is updated.
+/// Creates and tracks [`MetricSet`] instances. Actors call [`register`](Self::register) to get a
+/// [`Registered`] shard and record metrics. The exporter calls [`snapshot`](Self::snapshot) to read
+/// the cumulative aggregate for each metric, which includes all currently registered shards and the
+/// aggregated value from all dropped shards.
 #[derive(Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<Mutex<Inner>>,
@@ -134,7 +134,7 @@ impl MetricsRegistry {
 
         let mut values = FullSnapshot::new(inner.metric_ids.next_id as usize);
         for set in &inner.sets {
-            values.add_snapshot(&set.retired);
+            values.add_partial(&set.retired);
 
             for shard in &set.shards {
                 shard.accumulate_full(&mut values);
@@ -157,6 +157,8 @@ impl MetricsRegistry {
         shard.accumulate_partial(&mut entry.retired);
     }
 
+    /// Retrieve the name of a metric given its id, if known. Will never return `None` for metric
+    /// ids obtained from snapshots created by this registry.
     pub fn get_metric_name(&self, metric_id: u32) -> Option<&'static str> {
         let inner = self.lock();
         inner.metric_ids.name_for(metric_id)

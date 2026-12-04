@@ -6,6 +6,10 @@ use crate::{
     model::LogEntry,
 };
 
+/// A logtail client. The write-side logtail API is simple, and so is this struct. Create a client
+/// with [`LogtailClient::new()`] and then send entries with [`LogtailClient::post_log_entry()`].
+/// When control sends a log auth token, this should be passed to
+/// [`LogtailClient::update_auth_token()`].
 pub struct LogtailClient {
     client: reqwest::Client,
     logtail_url: String,
@@ -13,6 +17,9 @@ pub struct LogtailClient {
 }
 
 impl LogtailClient {
+    /// Create a new logtail client sending to the given [`LogtailPrivateId`]. The first time this
+    /// method is called, `features_str` will be used to initialize the message sent with metrics
+    /// exports (see [`crate::model::init_metrics_export_text`]).
     pub fn new(collection: &str, logtail_privateid: LogtailPrivateId, features_str: &str) -> Self {
         crate::model::init_metrics_export_text(features_str);
 
@@ -27,10 +34,14 @@ impl LogtailClient {
         }
     }
 
+    /// Store a new logtail auth token sent by control. Future requests to logtail will use this
+    /// token.
     pub fn update_auth_token(&mut self, new_token: &String) {
         self.auth_token = new_token.to_owned();
     }
 
+    /// POST a single log entry to logtail. `Ok` means we received a 2xx response. In `Err` cases
+    /// it is recommended to back off and retry.
     #[tracing::instrument(skip_all, err)]
     pub async fn post_log_entry(&self, log_entry: &LogEntry<'_>) -> Result<(), Error> {
         let mut req = self

@@ -8,6 +8,9 @@ pub trait Metric: Send + Sync + 'static {
     #[doc(hidden)]
     fn __zeroed(metric_id: u32) -> Self;
 
+    /// Accumulate the current value of this metric into a snapshot. The meaning of this operation
+    /// varies by metric type. All instances of a counter are summed together, but future metric
+    /// types may have different behavior.
     fn accumulate(&self, snapshot: &mut impl Snapshot);
 }
 
