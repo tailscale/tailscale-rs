@@ -5,7 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::env::Env;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
@@ -18,6 +17,8 @@ use ts_logtail::{
     model::{LogEntry, MetricsExportType},
 };
 use ts_metrics_core::{registry::MetricsRegistry, snapshot::FullSnapshot};
+
+use crate::env::Env;
 
 const NAME_REPORT_INTERVAL: Duration = Duration::from_hours(1);
 

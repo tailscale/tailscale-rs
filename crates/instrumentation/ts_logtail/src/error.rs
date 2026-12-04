@@ -1,6 +1,9 @@
+use std::{
+    fmt,
+    fmt::{Display, Formatter},
+};
+
 use reqwest::header::InvalidHeaderValue;
-use std::fmt;
-use std::fmt::{Display, Formatter};
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {

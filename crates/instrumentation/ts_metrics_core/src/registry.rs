@@ -1,10 +1,16 @@
-use crate::metric_set::MetricSet;
-use crate::snapshot::{FullSnapshot, PartialSnapshot, Snapshot};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    ops::Deref,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
 use crossbeam_utils::CachePadded;
-use std::any::TypeId;
-use std::collections::HashMap;
-use std::ops::Deref;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::{
+    metric_set::MetricSet,
+    snapshot::{FullSnapshot, PartialSnapshot, Snapshot},
+};
 
 /// Type-erased view of a registered shard, used by the registry.
 trait ErasedShard: Send + Sync {

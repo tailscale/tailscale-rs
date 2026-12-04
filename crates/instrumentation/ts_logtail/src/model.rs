@@ -7,14 +7,17 @@ use std::{
     },
 };
 
+use chrono::{DateTime, Utc};
+use serde::Serializer;
+use ts_metrics_core::{
+    registry::MetricsRegistry,
+    snapshot::{Point, Snapshot},
+};
+
 use crate::{
     counter_diff::{Change, CounterDiffIterator},
     enc, id,
 };
-use chrono::{DateTime, Utc};
-use serde::Serializer;
-use ts_metrics_core::registry::MetricsRegistry;
-use ts_metrics_core::snapshot::{Point, Snapshot};
 
 const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version

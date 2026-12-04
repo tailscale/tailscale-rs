@@ -1,6 +1,6 @@
-use crate::metrics::Metric;
-use crate::snapshot::Snapshot;
 use std::sync::atomic::Ordering;
+
+use crate::{metrics::Metric, snapshot::Snapshot};
 
 pub struct Counter;
 

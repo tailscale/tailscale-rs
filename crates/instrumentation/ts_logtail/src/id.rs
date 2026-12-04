@@ -1,5 +1,6 @@
-use sha2::{Digest, Sha256};
 use std::sync::LazyLock;
+
+use sha2::{Digest, Sha256};
 use ts_keys::NodeState;
 use zerocopy::IntoBytes;
 

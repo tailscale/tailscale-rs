@@ -1,13 +1,6 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use crate::{
-    Task,
-    derp_latency::{self, DerpLatencyMeasurer},
-    direct,
-    env::Env,
-    kv,
-};
 use futures::StreamExt;
 use kameo::{
     actor::{ActorRef, Spawn},
@@ -21,6 +14,14 @@ use ts_control::{
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
 use ts_metrics_core::{metric_set, registry::Registered};
+
+use crate::{
+    Task,
+    derp_latency::{self, DerpLatencyMeasurer},
+    direct,
+    env::Env,
+    kv,
+};
 
 /// Actor responsible for maintaining the connection to control.
 ///

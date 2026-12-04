@@ -128,9 +128,10 @@ pub async fn register(
     let network_lock_public_key = node_keystate.network_lock_keys.public;
 
     #[cfg(feature = "metrics")]
-    let logtail_private_id: ts_logtail::id::LogtailPrivateId = node_keystate.into();
-    #[cfg(feature = "metrics")]
-    let logtail_public_id = logtail_private_id.public_id();
+    let logtail_public_id = {
+        let logtail_private_id: ts_logtail::id::LogtailPrivateId = node_keystate.into();
+        logtail_private_id.public_id()
+    };
 
     let register_req = RegisterRequest {
         version: CapabilityVersion::CURRENT,

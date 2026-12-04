@@ -1,7 +1,10 @@
-use crate::error::{Error, InternalErrorKind};
-use crate::id::LogtailPrivateId;
-use crate::model::LogEntry;
 use reqwest::header::{AUTHORIZATION, HeaderMap};
+
+use crate::{
+    error::{Error, InternalErrorKind},
+    id::LogtailPrivateId,
+    model::LogEntry,
+};
 
 pub struct LogtailClient {
     client: reqwest::Client,
