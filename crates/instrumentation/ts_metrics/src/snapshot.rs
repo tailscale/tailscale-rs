@@ -55,11 +55,13 @@ impl FullSnapshot {
     }
 
     pub(crate) fn add_partial(&mut self, other: &PartialSnapshot) {
-        other.0.iter().for_each(|(id, v)| self.add_point(Point {
-            kind: Kind::Counter,
-            id: *id,
-            value: *v,
-        }))
+        other.0.iter().for_each(|(id, v)| {
+            self.add_point(Point {
+                kind: Kind::Counter,
+                id: *id,
+                value: *v,
+            })
+        })
     }
 
     /// Create a copy of the points stored in this snapshot.

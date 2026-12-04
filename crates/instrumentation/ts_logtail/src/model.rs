@@ -11,9 +11,9 @@ use chrono::{DateTime, Utc};
 use serde::Serializer;
 use ts_metrics::{
     registry::MetricsRegistry,
-    snapshot::Point,
+    snapshot::{FullSnapshot, Point},
 };
-use ts_metrics::snapshot::FullSnapshot;
+
 use crate::{
     counter_diff::{Change, CounterDiffIterator},
     enc, id,
@@ -72,9 +72,9 @@ impl<'a> LogEntry<'a> {
 
 impl LogEntry<'static> {
     /// Create a "metrics" log entry, for sending a metrics export to logtail. When sending a delta
-    /// export, `prev` should be the snapshot most recently sent successfully. 
-    /// 
-    /// Note: `prev` and `cur` must both be obtained from the given `metrics_registry` for metric 
+    /// export, `prev` should be the snapshot most recently sent successfully.
+    ///
+    /// Note: `prev` and `cur` must both be obtained from the given `metrics_registry` for metric
     /// names to be reported correctly.
     pub fn with_metrics(
         export_type: MetricsExportType,

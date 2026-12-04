@@ -7,7 +7,10 @@ use std::{
 
 use crossbeam_utils::CachePadded;
 
-use crate::{metric_set::MetricSet, snapshot::{FullSnapshot, PartialSnapshot}};
+use crate::{
+    metric_set::MetricSet,
+    snapshot::{FullSnapshot, PartialSnapshot},
+};
 
 /// Type-erased view of a registered shard, used by the registry.
 trait ErasedShard: Send + Sync {
