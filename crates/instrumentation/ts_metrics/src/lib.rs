@@ -12,7 +12,7 @@ pub mod snapshot;
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
-    use crate::{registry::MetricsRegistry, snapshot::Snapshot};
+    use crate::registry::MetricsRegistry;
 
     metric_set! {
         /// Test metrics A.

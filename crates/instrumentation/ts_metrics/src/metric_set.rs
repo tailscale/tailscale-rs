@@ -2,21 +2,20 @@ use crate::{registry::MetricIdRegistry, snapshot::Snapshot};
 
 /// A group of metrics owned by one actor instance.
 ///
-/// Note: Implemented by [`metric_set!`]. It should never be implemented by hand.
+/// Note: Implemented by `metric_set!`. It should never be implemented by hand.
 pub trait MetricSet: Send + Sync + Sized + 'static {
     /// Constructs a zeroed set. Use [`MetricsRegistry::register`] instead.
     #[doc(hidden)]
     fn __zeroed(metric_ids: &mut MetricIdRegistry) -> Self;
 
-    /// Adds the current value of each metric to the corresponding element of `out`, which has the
-    /// same length as [`MetricSet::METRICS`].
+    /// Adds the current value of each metric to `out`.
     fn accumulate(&self, out: &mut impl Snapshot);
 }
 
 /// Defines a [`MetricSet`]: a struct of metrics owned by one actor.
 ///
 /// Each field is exported as `tsrs_<prefix>_<field>`. Get an instance with
-/// [`MetricsRegistry::register`].
+/// [`MetricsRegistry::register`](crate::registry::MetricsRegistry::register).
 ///
 /// ```
 /// ts_metrics::metric_set! {

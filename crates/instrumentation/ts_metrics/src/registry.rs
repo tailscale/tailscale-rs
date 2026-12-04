@@ -114,11 +114,15 @@ impl MetricsRegistry {
         let type_id = TypeId::of::<T>();
         let entry = match inner.sets.iter().position(|s| s.type_id == type_id) {
             Some(idx) => &mut inner.sets[idx],
-            None => inner.sets.push_mut(SetEntry {
-                type_id,
-                retired: PartialSnapshot::new(),
-                shards: Vec::new(),
-            }),
+            None => {
+                inner.sets.push(SetEntry {
+                    type_id,
+                    retired: PartialSnapshot::new(),
+                    shards: Vec::new(),
+                });
+                // unwrap: we _just_ pushed
+                inner.sets.last_mut().unwrap()
+            }
         };
         entry.shards.push(shard.clone());
         drop(inner);

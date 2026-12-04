@@ -5,9 +5,7 @@ pub struct VarintBuf {
     len: u8,
 }
 
-const HEX_CHARS: [u8; 16] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
-];
+const HEX_CHARS: [u8; 16] = *b"0123456789abcdef";
 
 impl VarintBuf {
     pub fn new() -> Self {
@@ -20,7 +18,7 @@ impl VarintBuf {
     pub fn encode(&mut self, mut value: u64) {
         self.len = 0;
 
-        value = value << 1;
+        value <<= 1;
         while value >= 0x80 {
             self.append_byte_as_hex((value & 0xFF | 0x80) as u8);
             value >>= 7;

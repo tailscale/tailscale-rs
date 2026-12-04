@@ -13,7 +13,7 @@ impl LogtailPrivateId {
     /// Create the "public id" corresponding to a private id. This value is reported to the
     /// Tailscale control server for read access to logs.
     pub fn public_id(&self) -> String {
-        hex::encode(Sha256::digest(&self.0))
+        hex::encode(Sha256::digest(self.0))
     }
 }
 
@@ -34,4 +34,4 @@ impl LogtailProcId {
 
 /// The proc_id field is used in the backend to disambiguate multiple client instances sharing a
 /// privateid, e.g. to detect restarts. It should be fixed for all clients in a single process.
-pub(crate) static PROC_ID: LazyLock<LogtailProcId> = LazyLock::new(|| LogtailProcId::new());
+pub(crate) static PROC_ID: LazyLock<LogtailProcId> = LazyLock::new(LogtailProcId::new);

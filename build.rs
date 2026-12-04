@@ -5,7 +5,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let mut features: Vec<String> = std::env::vars()
-        .into_iter()
         .filter_map(|(k, _)| {
             k.strip_prefix("CARGO_FEATURE_")
                 .map(|tail| tail.to_lowercase().replace('_', "-"))

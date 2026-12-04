@@ -19,7 +19,7 @@ pub struct LogtailClient {
 impl LogtailClient {
     /// Create a new logtail client sending to the given [`LogtailPrivateId`]. The first time this
     /// method is called, `features_str` will be used to initialize the message sent with metrics
-    /// exports (see [`crate::model::init_metrics_export_text`]).
+    /// exports. It should contain the cargo features used to compile the `tailscale` crate.
     pub fn new(collection: &str, logtail_privateid: LogtailPrivateId, features_str: &str) -> Self {
         crate::model::init_metrics_export_text(features_str);
 
@@ -48,7 +48,7 @@ impl LogtailClient {
             .client
             .post(&self.logtail_url)
             .body(serde_json::to_vec(log_entry)?);
-        if self.auth_token != "" {
+        if !self.auth_token.is_empty() {
             let mut headers = HeaderMap::new();
             headers.insert(
                 AUTHORIZATION,

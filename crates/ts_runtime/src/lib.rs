@@ -56,10 +56,10 @@ pub struct Config {
     /// The keys to use.
     pub keys: ts_keys::NodeState,
 
-    /// Whether to export metrics. See [`tailscale::Config`] for more information.
+    /// Whether to export metrics. See `tailscale::Config` for more information.
     #[cfg(feature = "metrics")]
     pub export_metrics: bool,
-    /// Enabled cargo features. See [`tailscale::Config`] for more information.
+    /// Enabled cargo features. See `tailscale::Config` for more information.
     #[cfg(feature = "metrics")]
     pub crate_features: String,
 }
