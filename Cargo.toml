@@ -111,7 +111,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
 # local workspace deps
-tailscale = { path = ".", version = "0.8.0", default-features = false }
+tailscale = { path = ".", version = "0.8.0" }
 ts_runtime = { path = "crates/ts_runtime", version = "0.8.0" }
 
 ts_array256 = { path = "crates/data_structures/ts_array256", version = "0.8.0" }
