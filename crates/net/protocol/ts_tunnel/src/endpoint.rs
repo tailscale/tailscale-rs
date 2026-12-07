@@ -14,6 +14,7 @@ use crate::{
     messages::{HandshakeResponse, Message, MessageMut, SessionId},
     queue::Queue,
     session::Session,
+    stats::EndpointStats,
     time::TAI64NClock,
 };
 
@@ -70,9 +71,11 @@ impl Peer {
         match self.session.send(&mut packets, now) {
             Ok(_) => {
                 tracing::trace!("enqueueing packets to peer");
+                endpoint.stats.record_encrypted(&packets);
                 out.queue_to_peer(self.config.id, packets);
             }
             Err(_) => {
+                endpoint.stats.queued_no_session += packets.len() as u64;
                 self.queue.append(packets);
             }
         }
@@ -91,7 +94,7 @@ impl Peer {
     ) {
         self.check_invariants(now);
 
-        let mut dropped = 0;
+        let mut dropped = 0u64;
         packets.retain_mut(|packet| match MessageMut::try_from(packet.as_mut()) {
             Err(()) => {
                 tracing::trace!("dropping invalid packet");
@@ -119,6 +122,7 @@ impl Peer {
 
         if dropped > 0 {
             tracing::trace!(n_dropped = dropped, "dropped packets");
+            endpoint.stats.malformed += dropped;
         }
 
         self.recv_transport_data(endpoint, session_id, packets, now, out);
@@ -139,13 +143,17 @@ impl Peer {
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
-        if packets.is_empty() {
+        let keepalive = packets.is_empty();
+        if keepalive {
             // Initiator must transmit one packet to confirm session. If there are none queued,
             // send a keepalive.
             packets.push(PacketMut::new(0));
         }
         // Session was just activated, so can always send.
         self.session.send(&mut packets, now).unwrap();
+        if !keepalive {
+            endpoint.stats.record_encrypted(&packets);
+        }
         out.queue_to_peer(self.config.id, packets);
     }
 
@@ -158,7 +166,7 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         if let Some(recv) = self.session.get_recv(session_id, now) {
-            let packets = recv.decrypt(packets);
+            let packets = recv.decrypt(packets, &mut endpoint.stats);
             if !packets.is_empty() {
                 out.queue_to_local(self.config.id, packets);
                 self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -168,12 +176,14 @@ impl Peer {
         }
 
         let Some(tentative_id) = self.handshake.session_id() else {
+            endpoint.stats.unknown_session += packets.len() as u64;
             return;
         };
         if tentative_id != session_id {
+            endpoint.stats.unknown_session += packets.len() as u64;
             return;
         }
-        let Some((session, packets)) = self.handshake.confirm(packets) else {
+        let Some((session, packets)) = self.handshake.confirm(packets, &mut endpoint.stats) else {
             return;
         };
 
@@ -186,6 +196,7 @@ impl Peer {
         if !packets.is_empty() {
             // Session was just activated, so can always send.
             self.session.send(&mut packets, now).unwrap();
+            endpoint.stats.record_encrypted(&packets);
             out.queue_to_peer(self.config.id, packets);
         }
     }
@@ -315,6 +326,7 @@ pub struct EndpointState {
     pub ids: IdMap,
     pub timestamps: TAI64NClock,
     pub scheduler: Scheduler<Event>,
+    pub stats: EndpointStats,
 }
 
 impl From<NodeKeyPair> for EndpointState {
@@ -326,6 +338,7 @@ impl From<NodeKeyPair> for EndpointState {
             ids: IdMap::default(),
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
+            stats: EndpointStats::default(),
         }
     }
 }
@@ -394,6 +407,7 @@ impl Endpoint {
         for (peer_id, packets) in packets {
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 tracing::warn!(?peer_id, "no peer stored for id");
+                self.state.stats.unknown_peer += packets.len() as u64;
                 continue;
             };
 
@@ -441,10 +455,12 @@ impl Endpoint {
 
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
                 tracing::warn!(?session_id, "session not found");
+                self.state.stats.unknown_session += packets.len() as u64;
                 continue;
             };
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 tracing::warn!(?peer_id, "no peer found");
+                self.state.stats.unknown_session += packets.len() as u64;
                 continue;
             };
 
@@ -514,6 +530,14 @@ impl Endpoint {
     /// See [`Scheduler::next_dispatch_range`] for additional details.
     pub fn next_event(&self) -> Option<TimeRange> {
         self.state.scheduler.next_dispatch_range()
+    }
+
+    /// Return the packet counts accumulated since the last call, and reset them to zero.
+    ///
+    /// Callers that export metrics should call this once per batch, after
+    /// [`Endpoint::send`] or [`Endpoint::recv`].
+    pub fn take_stats(&mut self) -> EndpointStats {
+        core::mem::take(&mut self.state.stats)
     }
 
     /// Return the node key for the selected peer.

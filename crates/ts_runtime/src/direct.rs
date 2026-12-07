@@ -40,6 +40,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
+use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
@@ -60,12 +61,46 @@ pub struct DirectActor {
     reachable: ts_bart::Table<()>,
 
     env: Env,
+
+    metrics: Registered<DirectMetrics>,
+}
+
+metric_set! {
+    /// Metrics written by the [`DirectActor`].
+    ///
+    /// Packets per syscall in each direction is `_pkts` divided by `_syscalls`.
+    struct DirectMetrics: "direct" {
+        /// Receive syscalls (`recvfrom`), including the final one of each batch that would block.
+        rx_syscalls: Counter,
+        /// Datagrams received.
+        rx_pkts: Counter,
+        /// Bytes received.
+        rx_bytes: Counter,
+        /// Receive errors, other than would-block.
+        rx_errors: Counter,
+        /// Send syscalls (`sendto`), including failed ones.
+        tx_syscalls: Counter,
+        /// Datagrams sent.
+        tx_pkts: Counter,
+        /// Bytes sent.
+        tx_bytes: Counter,
+        /// Send errors.
+        tx_errors: Counter,
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
 
-struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
+struct UdpRx(io::Result<RxBatch>);
+
+/// Datagrams from one receive wakeup, grouped by sender, plus the counts needed for metrics.
+struct RxBatch {
+    by_sender: HashMap<SocketAddr, Vec<PacketMut>>,
+    syscalls: usize,
+    pkts: usize,
+    bytes: usize,
+}
 struct UdpTx(ToUnderlay);
 
 impl DirectActor {
@@ -83,6 +118,20 @@ impl DirectActor {
                     .collect(),
             ))
             .await
+    }
+
+    /// Sends one datagram, recording metrics.
+    async fn send_to(&self, sock: &UdpSocket, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
+        self.metrics.tx_syscalls.inc();
+        let res = sock.send_to(buf, addr).await;
+        match &res {
+            Ok(n) => {
+                self.metrics.tx_pkts.inc();
+                self.metrics.tx_bytes.add(*n);
+            }
+            Err(_) => self.metrics.tx_errors.inc(),
+        }
+        res
     }
 
     fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
@@ -127,6 +176,7 @@ impl kameo::Actor for DirectActor {
 
         Ok(Self {
             transport_id: id,
+            metrics: env.metrics.register(),
             sock4,
             sock6,
             env,
@@ -151,7 +201,7 @@ impl DirectActor {
             }
         };
 
-        sock.send_to(&buf, ep).await.map(|_| ())
+        self.send_to(sock, &buf, ep).await.map(|_| ())
     }
 }
 
@@ -165,6 +215,8 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
 
     futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
         let mut v = vec![];
+        let mut syscalls = 0;
+        let mut bytes = 0;
 
         // Batch receive: wait until any packets are available from the socket, then try
         // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
@@ -173,6 +225,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
             sock.readable().await?;
 
             loop {
+                syscalls += 1;
                 let (n, who) = match sock.try_recv_from(&mut buf) {
                     Ok((n, who)) => (n, who),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -181,13 +234,21 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
                     Err(e) => return Err(e),
                 };
 
+                bytes += n;
                 v.push((who, PacketMut::from(&buf[..n])));
             }
         };
 
         tracing::trace!(n_pkts = v.len(), "udp rx batch");
 
-        Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
+        let batch = RxBatch {
+            pkts: v.len(),
+            by_sender: v.into_iter().into_group_map(),
+            syscalls,
+            bytes,
+        };
+
+        Ok(Some((batch, (sock, buf))))
     })
     .map(UdpRx)
 }
@@ -209,7 +270,7 @@ impl Message<SendDisco> for DirectActor {
             return;
         };
 
-        if let Err(e) = sock.send_to(&buf, ep).await {
+        if let Err(e) = self.send_to(sock, &buf, ep).await {
             tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
         } else {
             tracing::trace!(?ep, "sent disco msg");
@@ -352,7 +413,7 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
         for pkt in pkts {
-            if let Err(e) = sock.send_to(&pkt, addr).await {
+            if let Err(e) = self.send_to(sock, &pkt, addr).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }
@@ -382,8 +443,17 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
         };
 
         match msg {
-            Ok(mp) => {
-                for (ep, pkts) in mp {
+            Ok(RxBatch {
+                by_sender,
+                syscalls,
+                pkts,
+                bytes,
+            }) => {
+                self.metrics.rx_syscalls.add(syscalls);
+                self.metrics.rx_pkts.add(pkts);
+                self.metrics.rx_bytes.add(bytes);
+
+                for (ep, pkts) in by_sender {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
 
                     self.tx
@@ -392,9 +462,11 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 }
             }
             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
+                self.metrics.rx_errors.inc();
                 tracing::error!(error = %e, "udp receive error");
             }
             Err(e) => {
+                self.metrics.rx_errors.inc();
                 tracing::error!(error = %e, "unrecoverable error, die");
                 panic!()
             }

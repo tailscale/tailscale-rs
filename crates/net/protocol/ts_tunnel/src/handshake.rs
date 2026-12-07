@@ -17,6 +17,7 @@ use crate::{
     macs::{MACReceiver, MACSender, Mac},
     messages::*,
     session::BidiSession,
+    stats::EndpointStats,
     time::TAI64N,
 };
 
@@ -380,10 +381,14 @@ impl Handshake {
     pub fn confirm(
         &mut self,
         mut packets: Vec<PacketMut>,
+        stats: &mut EndpointStats,
     ) -> Option<(BidiSession, Vec<PacketMut>)> {
-        let tentative = self.state.as_responded_mut()?;
+        let Some(tentative) = self.state.as_responded_mut() else {
+            stats.unknown_session += packets.len() as u64;
+            return None;
+        };
 
-        packets = tentative.decrypt(packets);
+        packets = tentative.decrypt(packets, stats);
         if packets.is_empty() {
             return None;
         }
@@ -460,13 +465,15 @@ mod tests {
         a_session.encrypt(packets.iter_mut());
 
         // Peer B confirms and decrypts packet
-        let (b_session, mut packets) = b_handshake.confirm(packets).expect("B should confirm");
+        let (b_session, mut packets) = b_handshake
+            .confirm(packets, &mut EndpointStats::default())
+            .expect("B should confirm");
         assert_eq!(packets, a_plaintext);
 
         let b_plaintext = vec![PacketMut::from("plover".as_bytes())];
         packets = b_plaintext.clone();
         b_session.encrypt(&mut packets);
-        let a_received = a_session.decrypt(packets);
+        let a_received = a_session.decrypt(packets, &mut EndpointStats::default());
         assert_eq!(a_received, b_plaintext);
     }
 

@@ -303,7 +303,7 @@ impl DataPlane {
                     to_peers,
                     disco,
                     stun,
-                } = core.sync.process_inbound(pkts);
+                } = core.sync.process_inbound_from(&ep, pkts);
 
                 if !disco.is_empty()
                     && core

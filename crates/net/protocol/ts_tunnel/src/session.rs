@@ -19,6 +19,7 @@ use crate::{
     ids::SessionHandle,
     messages::{SessionId, TransportDataHeader},
     replay::ReplayWindow,
+    stats::{DecryptError, EndpointStats},
 };
 
 type SessionKey = chacha20poly1305::Key;
@@ -177,18 +178,29 @@ impl ReceiveSession {
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted.
-    pub fn decrypt(&mut self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
-        packets.retain_mut(|packet| self.decrypt_one(packet));
+    ///
+    /// Packets that fail to decrypt are dropped and counted in `stats`.
+    pub fn decrypt(
+        &mut self,
+        mut packets: Vec<PacketMut>,
+        stats: &mut EndpointStats,
+    ) -> Vec<PacketMut> {
+        packets.retain_mut(|packet| match self.decrypt_one(packet) {
+            Ok(()) => true,
+            Err(e) => {
+                stats.record_decrypt_error(e);
+                false
+            }
+        });
         packets
     }
 
     /// Decrypt a wireguard transport data message in place.
     #[tracing::instrument(skip_all, fields(session_id = ?self.session_handle))]
-    #[must_use]
-    fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
+    fn decrypt_one(&mut self, pkt: &mut PacketMut) -> Result<(), DecryptError> {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
             tracing::warn!("decode as transport packet failed");
-            return false;
+            return Err(DecryptError::Malformed);
         };
 
         let _guard = tracing::trace_span!("header_parsed", ?header).entered();
@@ -209,13 +221,13 @@ impl ReceiveSession {
                 "decrypt_in_place given packet with wrong receiver ID"
             );
 
-            return false;
+            return Err(DecryptError::WrongSession);
         }
 
         let counter = header.nonce.into();
         if !self.window.check(counter) {
             tracing::trace!("reject old/replayed packet");
-            return false;
+            return Err(DecryptError::Replay);
         }
 
         let nonce = Nonce::from(header.nonce);
@@ -224,11 +236,11 @@ impl ReceiveSession {
         match self.cipher.decrypt_in_place(nonce.as_ref(), &[], pkt) {
             Ok(_) => {
                 self.window.set(counter);
-                true
+                Ok(())
             }
             Err(e) => {
                 tracing::error!(err = %e, "decryption failed");
-                false
+                Err(DecryptError::Aead)
             }
         }
     }
@@ -332,8 +344,12 @@ impl BidiSession {
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted.
-    pub fn decrypt(&mut self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
-        self.recv.decrypt(packets)
+    pub fn decrypt(
+        &mut self,
+        packets: Vec<PacketMut>,
+        stats: &mut EndpointStats,
+    ) -> Vec<PacketMut> {
+        self.recv.decrypt(packets, stats)
     }
 
     /// Return the session ID that will appear on received packets meant for this session.
@@ -552,7 +568,7 @@ mod tests {
         assert_eq!(msg.receiver_id, responder_session_id);
         assert_eq!(u64::from(msg.nonce), 0);
 
-        assert!(recv.decrypt_one(&mut pkt[0]));
+        assert_eq!(recv.decrypt_one(&mut pkt[0]), Ok(()));
         assert_eq!(pkt[0].as_ref(), CLEARTEXT);
 
         send.encrypt(&mut pkt);
@@ -563,8 +579,32 @@ mod tests {
         assert_eq!(msg.receiver_id, responder_session_id);
         assert_eq!(u64::from(msg.nonce), 1);
 
-        assert!(recv.decrypt_one(&mut pkt[0]));
+        assert_eq!(recv.decrypt_one(&mut pkt[0]), Ok(()));
         assert_eq!(pkt[0].as_ref(), CLEARTEXT);
+
+        // Drop reasons are counted per packet: a replayed copy, a corrupted ciphertext and a
+        // truncated packet each land in their own bucket.
+        let mut pkts = vec![PacketMut::from(CLEARTEXT)];
+        send.encrypt(&mut pkts);
+        let replayed = pkts[0].clone();
+        let mut corrupted = PacketMut::from(CLEARTEXT);
+        send.encrypt([&mut corrupted]);
+        let last = corrupted.len() - 1;
+        corrupted.as_mut()[last] ^= 0xff;
+        pkts.extend([replayed, corrupted, PacketMut::from(&b"abc"[..])]);
+
+        let mut stats = EndpointStats::default();
+        let out = recv.decrypt(pkts, &mut stats);
+        assert_eq!(out, [PacketMut::from(CLEARTEXT)]);
+        assert_eq!(
+            stats,
+            EndpointStats {
+                replay: 1,
+                decrypt_failed: 1,
+                malformed: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

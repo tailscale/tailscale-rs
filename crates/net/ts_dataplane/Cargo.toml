@@ -41,6 +41,7 @@ ipnet.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+ts_metrics = { workspace = true, features = ["metrics"] }
 
 [lints]
 workspace = true

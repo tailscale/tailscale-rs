@@ -13,7 +13,7 @@ use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::PeerId;
+use ts_transport::{DerpEndpoint, DynEndpoint, PeerId};
 use ts_tunnel::{Endpoint, NodeKeyPair};
 
 pub mod async_tokio;
@@ -25,6 +25,9 @@ pub use packet_ident::{PacketIdent, PacketType};
 
 metric_set! {
     /// Metrics written by the [`DataPlane`].
+    ///
+    /// Counters are updated once per batch. Mean batch size at a stage is its `_pkts` counter
+    /// divided by the matching `_batches` counter.
     pub struct DataplaneMetrics: "network" {
         /// WireGuard packets received.
         pub rx_pkts_wg: Counter,
@@ -32,7 +35,180 @@ metric_set! {
         pub rx_pkts_disco: Counter,
         /// STUN packets received.
         pub rx_pkts_stun: Counter,
+
+        /// Non-empty batches received from overlay transports.
+        pub from_overlay_batches: Counter,
+        /// Packets received from overlay transports.
+        pub from_overlay_pkts: Counter,
+        /// Bytes received from overlay transports.
+        pub from_overlay_bytes: Counter,
+
+        /// Batches delivered to overlay transports, one per transport per processing step.
+        pub to_overlay_batches: Counter,
+        /// Packets delivered to overlay transports, including loopback.
+        pub to_overlay_pkts: Counter,
+        /// Bytes delivered to overlay transports, including loopback.
+        pub to_overlay_bytes: Counter,
+
+        /// Data packets encrypted by WireGuard, including queued packets flushed after a
+        /// handshake. Excludes handshake messages and keepalives.
+        pub encrypted_pkts: Counter,
+        /// Bytes (ciphertext, including WireGuard headers) of [`Self::encrypted_pkts`].
+        pub encrypted_bytes: Counter,
+        /// Packets successfully decrypted by WireGuard, excluding keepalives.
+        pub decrypted_pkts: Counter,
+        /// Bytes (plaintext, including padding) of [`Self::decrypted_pkts`].
+        pub decrypted_bytes: Counter,
+
+        /// Batches handed to direct (non-DERP) underlay transports.
+        pub underlay_tx_direct_batches: Counter,
+        /// Packets handed to direct (non-DERP) underlay transports.
+        pub underlay_tx_direct_pkts: Counter,
+        /// Bytes handed to direct (non-DERP) underlay transports.
+        pub underlay_tx_direct_bytes: Counter,
+        /// Batches handed to DERP underlay transports.
+        pub underlay_tx_derp_batches: Counter,
+        /// Packets handed to DERP underlay transports.
+        pub underlay_tx_derp_pkts: Counter,
+        /// Bytes handed to DERP underlay transports.
+        pub underlay_tx_derp_bytes: Counter,
+
+        /// Non-empty batches received from direct (non-DERP) underlay transports.
+        pub underlay_rx_direct_batches: Counter,
+        /// Packets received from direct (non-DERP) underlay transports, of any type.
+        pub underlay_rx_direct_pkts: Counter,
+        /// Bytes received from direct (non-DERP) underlay transports, of any type.
+        pub underlay_rx_direct_bytes: Counter,
+        /// Non-empty batches received from DERP underlay transports.
+        pub underlay_rx_derp_batches: Counter,
+        /// Packets received from DERP underlay transports, of any type.
+        pub underlay_rx_derp_pkts: Counter,
+        /// Bytes received from DERP underlay transports, of any type.
+        pub underlay_rx_derp_bytes: Counter,
+
+        /// Outbound packets queued in WireGuard because the peer has no session yet.
+        ///
+        /// Queued packets are sent if the handshake completes, so these aren't necessarily lost.
+        pub drop_queued_no_session: Counter,
+        /// Inbound packets rejected by the WireGuard replay window.
+        pub drop_replay: Counter,
+        /// Inbound packets that failed WireGuard decryption.
+        pub drop_decrypt: Counter,
+        /// Inbound packets whose receiver id matched no WireGuard session.
+        pub drop_unknown_session: Counter,
+        /// Inbound packets whose source address isn't allowed for the sending peer.
+        pub drop_src_filter: Counter,
+        /// Inbound packets rejected by the packet filter.
+        pub drop_packet_filter: Counter,
+        /// Packets with no route: at the outbound overlay router (including explicit drop routes
+        /// and packets with no parseable destination), to an unknown WireGuard peer, at the
+        /// outbound underlay router, or at the inbound overlay router.
+        pub drop_no_route: Counter,
+        /// Packets that couldn't be parsed: invalid WireGuard messages, and decrypted packets
+        /// that aren't valid IP.
+        pub drop_malformed: Counter,
     }
+}
+
+/// Sums the lengths of `packets`.
+fn total_len(packets: &[PacketMut]) -> usize {
+    packets.iter().map(PacketMut::len).sum()
+}
+
+/// Packet and byte totals for one stage of a batch, accumulated locally and added to the
+/// metrics once.
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    batches: usize,
+    pkts: usize,
+    bytes: usize,
+}
+
+impl Tally {
+    fn add(&mut self, packets: &[PacketMut]) {
+        if packets.is_empty() {
+            return;
+        }
+        self.batches += 1;
+        self.pkts += packets.len();
+        self.bytes += total_len(packets);
+    }
+}
+
+/// Whether an underlay endpoint goes through DERP. Anything else counts as direct.
+fn is_derp(ep: &DynEndpoint) -> bool {
+    ep.downcast_ref::<DerpEndpoint>().is_some()
+}
+
+impl DataplaneMetrics {
+    /// Records packets the outbound underlay router produced, by transport.
+    fn record_underlay_tx(&self, out: &underlay_router::outbound::Result) -> usize {
+        let mut direct = Tally::default();
+        let mut derp = Tally::default();
+        for ((_, ep), packets) in out {
+            if is_derp(ep) {
+                derp.add(packets);
+            } else {
+                direct.add(packets);
+            }
+        }
+
+        self.underlay_tx_direct_batches.add(direct.batches);
+        self.underlay_tx_direct_pkts.add(direct.pkts);
+        self.underlay_tx_direct_bytes.add(direct.bytes);
+        self.underlay_tx_derp_batches.add(derp.batches);
+        self.underlay_tx_derp_pkts.add(derp.pkts);
+        self.underlay_tx_derp_bytes.add(derp.bytes);
+
+        direct.pkts + derp.pkts
+    }
+
+    /// Records packets delivered to overlay transports.
+    fn record_to_overlay(&self, out: &overlay_router::inbound::Result) -> usize {
+        let mut t = Tally::default();
+        for packets in out.values() {
+            t.add(packets);
+        }
+        self.to_overlay_batches.add(t.batches);
+        self.to_overlay_pkts.add(t.pkts);
+        self.to_overlay_bytes.add(t.bytes);
+        t.pkts
+    }
+
+    /// Records the WireGuard endpoint's drop counts for the last batch.
+    fn record_tunnel_stats(&self, stats: ts_tunnel::EndpointStats) {
+        let ts_tunnel::EndpointStats {
+            encrypted_pkts,
+            encrypted_bytes,
+            queued_no_session,
+            unknown_peer,
+            unknown_session,
+            replay,
+            decrypt_failed,
+            malformed,
+        } = stats;
+        self.encrypted_pkts.add(encrypted_pkts as _);
+        self.encrypted_bytes.add(encrypted_bytes as _);
+        self.drop_queued_no_session.add(queued_no_session as _);
+        self.drop_no_route.add(unknown_peer as _);
+        self.drop_unknown_session.add(unknown_session as _);
+        self.drop_replay.add(replay as _);
+        self.drop_decrypt.add(decrypt_failed as _);
+        self.drop_malformed.add(malformed as _);
+    }
+}
+
+/// Routes `batches` through the outbound underlay router, recording tx and no-route metrics.
+fn route_to_underlay(
+    router: &underlay_router::outbound::Router,
+    metrics: &DataplaneMetrics,
+    batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+) -> underlay_router::outbound::Result {
+    let mut n_in = 0;
+    let out = router.route(batches.into_iter().inspect(|(_, v)| n_in += v.len()));
+    let n_out = metrics.record_underlay_tx(&out);
+    metrics.drop_no_route.add(n_in - n_out);
+    out
 }
 
 /// Duration without traffic after which to remove a peer from the active map.
@@ -114,44 +290,69 @@ impl DataPlane {
     /// Remove padding from `packets`.
     ///
     /// Packets which do not superficially match the structure of an IPv4 or IPv6 packet are
-    /// removed from `packets`.
-    fn unpad_packets(packets: &mut Vec<PacketMut>) {
+    /// removed from `packets` and counted in `malformed`. Returns the total length of `packets`
+    /// before unpadding.
+    fn unpad_packets(packets: &mut Vec<PacketMut>, malformed: &mut usize) -> usize {
+        let mut bytes = 0;
         packets.retain_mut(|packet| {
+            bytes += packet.len();
             if let Some(sz) = packet.get_ip_len() {
                 packet.resize(sz);
                 true
             } else {
+                *malformed += 1;
                 false
             }
         });
+        bytes
     }
 
     /// Processes packets originating from the local device.
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        let n_in = packets.len();
+        if n_in > 0 {
+            self.metrics.from_overlay_batches.inc();
+            self.metrics.from_overlay_pkts.add(n_in);
+            self.metrics.from_overlay_bytes.add(total_len(&packets));
+        }
+
         let overlay_router::outbound::Result {
             to_wireguard,
             loopback,
         } = self.or_out.route(packets);
 
+        let n_loopback = self.metrics.record_to_overlay(&loopback);
+
         let now = Instant::now();
 
+        let mut n_to_wireguard = 0;
         let to_wireguard = to_wireguard
             .into_iter()
             .map(|(id, mut packets)| {
                 self.active_peers.insert(id, now);
+                n_to_wireguard += packets.len();
                 Self::pad_packets(&mut packets);
                 (ts_tunnel::PeerId(id.0), packets)
             })
             .collect::<Vec<_>>();
 
+        self.metrics
+            .drop_no_route
+            .add(n_in - n_to_wireguard - n_loopback);
+
         let ts_tunnel::SendResult {
             to_peers: encrypted,
         } = self.wireguard.send(Instant::now(), to_wireguard);
 
-        let to_peers = self
-            .ur_out
-            .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+        self.metrics
+            .record_tunnel_stats(self.wireguard.take_stats());
+
+        let to_peers = route_to_underlay(
+            &self.ur_out,
+            &self.metrics,
+            encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)),
+        );
 
         self.ensure_events(now);
 
@@ -159,13 +360,38 @@ impl DataPlane {
     }
 
     /// Processes packets received from elsewhere.
+    ///
+    /// Underlay metrics count these packets as received over a direct (non-DERP) transport. Use
+    /// [`DataPlane::process_inbound_from`] to attribute them to the transport they came from.
     pub fn process_inbound(
         &mut self,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
+        self.process_inbound_inner(false, packets)
+    }
+
+    /// Processes packets received from elsewhere via the underlay endpoint `from`.
+    ///
+    /// Identical to [`DataPlane::process_inbound`], except that underlay metrics are attributed
+    /// to `from`'s transport type (direct or DERP).
+    pub fn process_inbound_from(
+        &mut self,
+        from: &DynEndpoint,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundResult {
+        self.process_inbound_inner(is_derp(from), packets)
+    }
+
+    fn process_inbound_inner(
+        &mut self,
+        derp: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundResult {
+        let mut rx_bytes = 0;
         let (wireguard, disco, stun) = packets.into_iter().fold(
             (vec![], vec![], vec![]),
             |(mut wg, mut disco, mut stun), pkt| {
+                rx_bytes += pkt.len();
                 let ident = PacketIdent::identify(pkt.as_ref());
 
                 match ident.ty {
@@ -182,6 +408,26 @@ impl DataPlane {
             },
         );
 
+        let rx_pkts = wireguard.len() + disco.len() + stun.len();
+        if rx_pkts > 0 {
+            let (batches, pkts, bytes) = if derp {
+                (
+                    &self.metrics.underlay_rx_derp_batches,
+                    &self.metrics.underlay_rx_derp_pkts,
+                    &self.metrics.underlay_rx_derp_bytes,
+                )
+            } else {
+                (
+                    &self.metrics.underlay_rx_direct_batches,
+                    &self.metrics.underlay_rx_direct_pkts,
+                    &self.metrics.underlay_rx_direct_bytes,
+                )
+            };
+            batches.inc();
+            pkts.add(rx_pkts);
+            bytes.add(rx_bytes);
+        }
+
         self.metrics.rx_pkts_wg.add(wireguard.len());
         self.metrics.rx_pkts_disco.add(disco.len());
         self.metrics.rx_pkts_stun.add(stun.len());
@@ -189,11 +435,25 @@ impl DataPlane {
         let ts_tunnel::RecvResult { to_local, to_peers } =
             self.wireguard.recv(Instant::now(), wireguard);
 
+        self.metrics
+            .record_tunnel_stats(self.wireguard.take_stats());
+
+        let mut n_decrypted = 0;
+        let mut decrypted_bytes = 0;
+        // Separate counters, since each closure below needs its own mutable borrow.
+        let mut n_malformed_unpad = 0;
+        let mut n_malformed_src = 0;
+        let mut n_malformed_pf = 0;
+        let mut n_src_filtered = 0;
+        let mut n_packet_filtered = 0;
+        let mut n_filter_passed = 0;
+
         let to_local = to_local
             .into_iter()
             .filter_map(
                 |(peer_id, mut packets)| -> Option<(ts_tunnel::PeerId, Vec<PacketMut>)> {
-                    Self::unpad_packets(&mut packets);
+                    n_decrypted += packets.len();
+                    decrypted_bytes += Self::unpad_packets(&mut packets, &mut n_malformed_unpad);
                     if packets.is_empty() {
                         None
                     } else {
@@ -212,6 +472,7 @@ impl DataPlane {
                 packets.retain(|packet| {
                     let Some(src) = packet.get_src_addr() else {
                         tracing::trace!("does not look like ip packet");
+                        n_malformed_src += 1;
                         return false;
                     };
                     let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
@@ -221,6 +482,9 @@ impl DataPlane {
                         false
                     };
                     tracing::trace!(?src, verdict);
+                    if !verdict {
+                        n_src_filtered += 1;
+                    }
                     verdict
                 });
 
@@ -233,6 +497,7 @@ impl DataPlane {
                 v.retain(|pkt| {
                     let Ok(pkt) = etherparse::SlicedPacket::from_ip(pkt.as_ref()) else {
                         tracing::trace!("does not look like ip packet");
+                        n_malformed_pf += 1;
                         return false;
                     };
 
@@ -275,9 +540,13 @@ impl DataPlane {
 
                     tracing::trace!(?info, ?caps, verdict);
 
+                    if !verdict {
+                        n_packet_filtered += 1;
+                    }
                     verdict
                 });
 
+                n_filter_passed += v.len();
                 v
             });
 
@@ -291,7 +560,19 @@ impl DataPlane {
             });
 
         let to_local = self.or_in.route(to_local.flatten());
-        let to_peers = self.ur_out.route(to_peers);
+        let to_peers = route_to_underlay(&self.ur_out, &self.metrics, to_peers);
+
+        let n_to_overlay = self.metrics.record_to_overlay(&to_local);
+        self.metrics.decrypted_pkts.add(n_decrypted);
+        self.metrics.decrypted_bytes.add(decrypted_bytes);
+        self.metrics
+            .drop_malformed
+            .add(n_malformed_unpad + n_malformed_src + n_malformed_pf);
+        self.metrics.drop_src_filter.add(n_src_filtered);
+        self.metrics.drop_packet_filter.add(n_packet_filtered);
+        self.metrics
+            .drop_no_route
+            .add(n_filter_passed - n_to_overlay);
 
         self.ensure_events(now);
 
@@ -361,7 +642,7 @@ impl DataPlane {
             self.peer_gc_next = None;
         }
 
-        let to_peers = self.ur_out.route(to_peers);
+        let to_peers = route_to_underlay(&self.ur_out, &self.metrics, to_peers);
         self.ensure_events(now);
 
         to_peers
@@ -412,4 +693,212 @@ pub struct InboundResult {
 
     /// STUN packets to be handled externally.
     pub stun: Vec<PacketMut>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use ts_metrics::registry::MetricsRegistry;
+    use ts_packetfilter::{PacketInfo, filter::CapIter};
+    use ts_transport::{OverlayTransportId, UnderlayTransportId};
+    use ts_tunnel::PeerConfig;
+
+    use super::*;
+
+    const A_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const B_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+    /// Each node knows the other as peer 1.
+    const PEER: PeerId = PeerId(1);
+    const OVERLAY: OverlayTransportId = OverlayTransportId(0);
+
+    struct AllowAll;
+
+    impl ts_packetfilter::Filter for AllowAll {
+        fn match_for(&self, _: &PacketInfo, _: CapIter) -> Option<&str> {
+            Some("allow")
+        }
+    }
+
+    struct Node {
+        dp: DataPlane,
+        registry: MetricsRegistry,
+    }
+
+    impl Node {
+        fn new(key: NodeKeyPair, peer_key: ts_tunnel::NodePublicKey, peer_ip: Ipv4Addr) -> Self {
+            let registry = MetricsRegistry::default();
+            let mut dp = DataPlane::new(key, registry.register());
+
+            dp.wireguard.upsert_peer(PeerConfig::new(
+                ts_tunnel::PeerId(PEER.0),
+                peer_key,
+                [0; 32],
+            ));
+
+            let mut routes = ts_bart::Table::default();
+            routes.insert(
+                ipnet::IpNet::from(ipnet::Ipv4Net::new(peer_ip, 32).unwrap()),
+                overlay_router::outbound::RouteAction::Wireguard(PEER),
+            );
+            dp.or_out.swap(routes);
+            dp.ur_out.table.insert(
+                PEER,
+                (
+                    UnderlayTransportId(0),
+                    DynEndpoint::udp((peer_ip, 41641).into()),
+                ),
+            );
+
+            Node { dp, registry }
+        }
+
+        fn metric(&self, name: &str) -> u64 {
+            let name = format!("tsrs_network_{name}");
+            self.registry
+                .snapshot()
+                .points()
+                .iter()
+                .find(|p| self.registry.get_metric_name(p.id) == Some(name.as_str()))
+                .map(|p| p.value)
+                .unwrap_or_else(|| panic!("no metric {name}"))
+        }
+
+        /// Delivers everything in `batches` to this node, as if received over a direct path.
+        fn recv(&mut self, batches: underlay_router::outbound::Result) -> InboundResult {
+            let ep = DynEndpoint::udp((B_IP, 41641).into());
+            self.dp
+                .process_inbound_from(&ep, batches.into_values().flatten())
+        }
+    }
+
+    fn udp_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> PacketMut {
+        let builder =
+            etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64).udp(1234, 5678);
+        let mut buf = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut buf, payload).unwrap();
+        PacketMut::from(buf.as_slice())
+    }
+
+    fn pair() -> (Node, Node) {
+        let (a_key, b_key) = (NodeKeyPair::random(), NodeKeyPair::random());
+        let a = Node::new(a_key.clone(), b_key.public, B_IP);
+        let b = Node::new(b_key, a_key.public, A_IP);
+        (a, b)
+    }
+
+    /// Sends one packet from `a` to `b` over an established session. Returns the encrypted batch
+    /// addressed to `b`, undelivered.
+    fn encrypt_a_to_b(a: &mut Node, payload: &[u8]) -> underlay_router::outbound::Result {
+        let out = a.dp.process_outbound(vec![udp_packet(A_IP, B_IP, payload)]);
+        assert_eq!(
+            a.metric("drop_queued_no_session"),
+            1,
+            "session should be up"
+        );
+        out.to_peers
+    }
+
+    #[test]
+    fn outbound_no_route_and_batches() {
+        let (mut a, _b) = pair();
+
+        let pkts = vec![
+            udp_packet(A_IP, Ipv4Addr::new(8, 8, 8, 8), b"x"),
+            udp_packet(A_IP, Ipv4Addr::new(8, 8, 4, 4), b"y"),
+        ];
+        let bytes = total_len(&pkts) as u64;
+        let out = a.dp.process_outbound(pkts);
+        assert!(out.to_peers.is_empty());
+
+        assert_eq!(a.metric("from_overlay_batches"), 1);
+        assert_eq!(a.metric("from_overlay_pkts"), 2);
+        assert_eq!(a.metric("from_overlay_bytes"), bytes);
+        assert_eq!(a.metric("drop_no_route"), 2);
+        assert_eq!(a.metric("encrypted_pkts"), 0);
+    }
+
+    #[test]
+    fn handshake_queue_and_inbound_drops() {
+        let (mut a, mut b) = pair();
+
+        // No session yet: the packet is queued and a handshake initiation goes out.
+        let out =
+            a.dp.process_outbound(vec![udp_packet(A_IP, B_IP, b"first")]);
+        assert_eq!(a.metric("drop_queued_no_session"), 1);
+        assert_eq!(a.metric("underlay_tx_direct_batches"), 1);
+        assert_eq!(a.metric("underlay_tx_direct_pkts"), 1);
+        assert_eq!(a.metric("underlay_tx_derp_pkts"), 0);
+
+        // Finish the handshake; a flushes its queue. b has no source filter entry for a.
+        let resp = b.recv(out.to_peers);
+        let data = a.recv(resp.to_peers).to_peers;
+        assert_eq!(a.metric("encrypted_pkts"), 1);
+        let res = b.recv(data);
+        assert!(res.to_local.is_empty());
+        assert_eq!(b.metric("underlay_rx_direct_batches"), 2);
+        assert_eq!(b.metric("underlay_rx_direct_pkts"), 2);
+        assert_eq!(b.metric("decrypted_pkts"), 1);
+        assert_eq!(b.metric("drop_src_filter"), 1);
+
+        // Allow a's address from a: now the packet filter (drop all by default) rejects it.
+        let mut src = ts_bart::Table::default();
+        src.insert(
+            ipnet::IpNet::from(ipnet::Ipv4Net::new(A_IP, 32).unwrap()),
+            PEER,
+        );
+        b.dp.src_filter_in = Arc::new(src);
+        let data = encrypt_a_to_b(&mut a, b"second");
+        assert_eq!(a.metric("encrypted_pkts"), 2);
+        b.recv(data);
+        assert_eq!(b.metric("drop_packet_filter"), 1);
+
+        // Allow everything through the filter: no inbound overlay route yet.
+        b.dp.packet_filter = Arc::new(AllowAll);
+        let data = encrypt_a_to_b(&mut a, b"third");
+        b.recv(data);
+        assert_eq!(b.metric("drop_no_route"), 1);
+
+        // Add the route: the packet is delivered, and a replayed copy is rejected.
+        let mut routes = ts_bart::Table::default();
+        routes.insert(
+            ipnet::IpNet::from(ipnet::Ipv4Net::new(B_IP, 32).unwrap()),
+            overlay_router::inbound::RouteAction::ToOverlay(OVERLAY),
+        );
+        b.dp.or_in.swap(routes);
+        let data = encrypt_a_to_b(&mut a, b"fourth");
+        let res = b.recv(data.clone());
+        assert_eq!(res.to_local[&OVERLAY].len(), 1);
+        assert_eq!(b.metric("to_overlay_batches"), 1);
+        assert_eq!(b.metric("to_overlay_pkts"), 1);
+        assert_eq!(
+            b.metric("to_overlay_bytes"),
+            total_len(&res.to_local[&OVERLAY]) as u64
+        );
+
+        b.recv(data.clone());
+        assert_eq!(b.metric("drop_replay"), 1);
+
+        // Corrupt the ciphertext of a fresh packet.
+        let mut data = encrypt_a_to_b(&mut a, b"fifth");
+        for pkts in data.values_mut() {
+            for p in pkts {
+                let last = p.len() - 1;
+                p.as_mut()[last] ^= 0xff;
+            }
+        }
+        b.recv(data);
+        assert_eq!(b.metric("drop_decrypt"), 1);
+
+        // A transport data message for a session b doesn't have.
+        let mut bogus = PacketMut::new(32);
+        bogus.as_mut()[0] = 4;
+        bogus.as_mut()[4..8].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        b.dp.process_inbound([bogus]);
+        assert_eq!(b.metric("drop_unknown_session"), 1);
+
+        assert_eq!(b.metric("drop_malformed"), 0);
+        assert_eq!(b.metric("decrypted_pkts"), 4);
+        assert_eq!(a.metric("encrypted_pkts"), 5);
+    }
 }
