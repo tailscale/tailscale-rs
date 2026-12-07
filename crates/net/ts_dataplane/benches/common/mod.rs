@@ -6,6 +6,8 @@
 //!
 //! - [`Case`] / [`cases`]: the benchmark parameter matrix (payload, batch, filter, peers).
 //! - [`Pair::new`]: two connected dataplanes with `n_peers` peers configured on each side.
+//! - [`configure_a`] / [`configure_b`]: the per-side configuration [`Pair::new`] applies, for
+//!   benches that construct the dataplanes some other way (e.g. inside `async_tokio::DataPlane`).
 //! - [`Pair::packets`]: a batch of cleartext IPv4/UDP packets from A to B.
 //! - [`Pair::step`]: `process_outbound` on A, then `process_inbound` on B (the timed work).
 //!
@@ -298,46 +300,8 @@ impl Pair {
         let mut a = DataPlane::new(key_a.clone(), metrics.register::<DataplaneMetrics>());
         let mut b = DataPlane::new(key_b.clone(), metrics.register::<DataplaneMetrics>());
 
-        let psk = [0; 32];
-        configure_peer(&mut a, LIVE_PEER, key_b.public, psk);
-        configure_peer(&mut b, LIVE_PEER, key_a.public, psk);
-        for id in 2..=n_peers as u32 {
-            for dp in [&mut a, &mut b] {
-                let key = NodeKeyPair::random().public;
-                configure_peer(dp, PeerId(id), key, psk);
-            }
-        }
-
-        let mut or_out = ts_bart::Table::default();
-        let mut src_filter = ts_bart::Table::default();
-        for id in 1..=n_peers as u32 {
-            let ip = if id == LIVE_PEER.0 {
-                B_IP
-            } else {
-                extra_peer_ip(id)
-            };
-            or_out.insert(
-                host(ip),
-                overlay_router::outbound::RouteAction::Wireguard(PeerId(id)),
-            );
-            let ip = if id == LIVE_PEER.0 {
-                A_IP
-            } else {
-                extra_peer_ip(id)
-            };
-            src_filter.insert(host(ip), PeerId(id));
-        }
-        a.or_out.swap(or_out);
-        b.src_filter_in = Arc::new(src_filter);
-
-        let mut or_in = ts_bart::Table::default();
-        or_in.insert(
-            host(B_IP),
-            overlay_router::inbound::RouteAction::ToOverlay(OVERLAY),
-        );
-        b.or_in.swap(or_in);
-
-        b.packet_filter = make_filter(filter, n_peers);
+        configure_a(&mut a, key_b.public, n_peers, UNDERLAY);
+        configure_b(&mut b, key_a.public, n_peers, filter, OVERLAY, UNDERLAY);
 
         let mut pair = Pair { a, b, metrics };
         pair.handshake();
@@ -393,15 +357,101 @@ impl Pair {
     }
 }
 
+/// Configure `a` as the sending side: the live peer (`b_key`, routed via `underlay`), plus
+/// `n_peers - 1` extra peers, and overlay routes to all of them.
+///
+/// Shared by the sans-io [`Pair`] and benches that wrap the dataplane (e.g. `async_tokio`),
+/// which pass in the transport ids they allocated.
+pub fn configure_a(
+    a: &mut DataPlane,
+    b_key: ts_tunnel::NodePublicKey,
+    n_peers: usize,
+    underlay: UnderlayTransportId,
+) {
+    configure_peers(a, b_key, n_peers, underlay);
+
+    let mut or_out = ts_bart::Table::default();
+    for id in 1..=n_peers as u32 {
+        let ip = if id == LIVE_PEER.0 {
+            B_IP
+        } else {
+            extra_peer_ip(id)
+        };
+        or_out.insert(
+            host(ip),
+            overlay_router::outbound::RouteAction::Wireguard(PeerId(id)),
+        );
+    }
+    a.or_out.swap(or_out);
+}
+
+/// Configure `b` as the receiving side: the live peer (`a_key`, routed via `underlay`), plus
+/// `n_peers - 1` extra peers, the source filter for all of them, an inbound route delivering
+/// [`B_IP`] to `overlay`, and the packet filter for `filter`.
+///
+/// See [`configure_a`].
+pub fn configure_b(
+    b: &mut DataPlane,
+    a_key: ts_tunnel::NodePublicKey,
+    n_peers: usize,
+    filter: FilterKind,
+    overlay: OverlayTransportId,
+    underlay: UnderlayTransportId,
+) {
+    configure_peers(b, a_key, n_peers, underlay);
+
+    let mut src_filter = ts_bart::Table::default();
+    for id in 1..=n_peers as u32 {
+        let ip = if id == LIVE_PEER.0 {
+            A_IP
+        } else {
+            extra_peer_ip(id)
+        };
+        src_filter.insert(host(ip), PeerId(id));
+    }
+    b.src_filter_in = Arc::new(src_filter);
+
+    let mut or_in = ts_bart::Table::default();
+    or_in.insert(
+        host(B_IP),
+        overlay_router::inbound::RouteAction::ToOverlay(overlay),
+    );
+    b.or_in.swap(or_in);
+
+    b.packet_filter = make_filter(filter, n_peers);
+}
+
+/// Add the live peer (`live_key`) and `n_peers - 1` extra peers with random keys to `dp`.
+fn configure_peers(
+    dp: &mut DataPlane,
+    live_key: ts_tunnel::NodePublicKey,
+    n_peers: usize,
+    underlay: UnderlayTransportId,
+) {
+    assert!(n_peers >= 1, "need at least the live peer");
+
+    let psk = [0; 32];
+    configure_peer(dp, LIVE_PEER, live_key, psk, underlay);
+    for id in 2..=n_peers as u32 {
+        configure_peer(dp, PeerId(id), NodeKeyPair::random().public, psk, underlay);
+    }
+}
+
 /// Add a peer to `dp`: its WireGuard config and underlay route.
 ///
 /// Overlay routes and the source filter are set separately, since they're replaced wholesale.
-fn configure_peer(dp: &mut DataPlane, id: PeerId, key: ts_tunnel::NodePublicKey, psk: [u8; 32]) {
+fn configure_peer(
+    dp: &mut DataPlane,
+    id: PeerId,
+    key: ts_tunnel::NodePublicKey,
+    psk: [u8; 32],
+    underlay: UnderlayTransportId,
+) {
     let prev = dp
         .wireguard
         .upsert_peer(PeerConfig::new(ts_tunnel::PeerId(id.0), key, psk));
     assert!(prev.is_none());
     dp.ur_out
         .table
-        .insert(id, (UNDERLAY, underlay_endpoint(id.0)));
+        .insert(id, (underlay, underlay_endpoint(id.0)));
 }

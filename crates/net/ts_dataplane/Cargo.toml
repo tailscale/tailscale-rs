@@ -40,6 +40,7 @@ divan.workspace = true
 ipnet.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
@@ -47,3 +48,8 @@ workspace = true
 [[bench]]
 name = "sans_io"
 harness = false
+
+[[bench]]
+name = "async_tokio"
+harness = false
+required-features = ["async_tokio"]
