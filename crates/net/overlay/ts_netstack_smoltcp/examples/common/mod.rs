@@ -134,13 +134,13 @@ pub fn piped_netstacks(
 
     let p1 = WakingPipeDev {
         pipe: p1,
-        mtu: 1500,
+        mtu: config.mtu,
         medium: smoltcp::phy::Medium::Ip,
     };
 
     let p2 = WakingPipeDev {
         pipe: p2,
-        mtu: 1500,
+        mtu: config.mtu,
         medium: smoltcp::phy::Medium::Ip,
     };
 

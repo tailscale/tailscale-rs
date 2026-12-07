@@ -1,94 +1,168 @@
 //! Throughput test over TCP between two network stacks connected by an in-memory pipe.
+//!
+//! Each connection has its own sender and receiver task; the reported throughput is total
+//! payload received across all connections. CPU time covers the whole process (both
+//! netstacks, all senders and receivers).
+//!
+//! ```sh
+//! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_tcp -- --help
+//! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_tcp -- --mtu 8900 -c 8
+//!
+//! # MTU 1280 / 8900 with 1 and 8 connections:
+//! for mtu in 1280 8900; do for c in 1 8; do
+//!   cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_tcp -- --mtu $mtu -c $c
+//! done; done
+//! ```
 
-use std::time::Instant;
+use std::net::SocketAddr;
 
-use bytes::BytesMut;
 use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ts_netstack_smoltcp::{netcore, netsock::CreateSocket};
 
 #[path = "../examples/common/mod.rs"]
 mod common;
+mod support;
 
-const KB: usize = 1024;
+use support::{CommonArgs, KIB, Measurement, Report, pipe_bound};
 
-const SEND_BUF_SIZE: usize = 32 * KB;
-const RECV_BUF_SIZE: usize = 32 * KB;
-
-const TCP_SOCKET_BUF_SIZE: usize = 256 * KB;
-
-#[derive(clap::Parser)]
-#[clap(ignore_errors(true))]
+/// TCP throughput between two netstacks over an in-memory pipe.
+#[derive(clap::Parser, Debug)]
+#[command(name = "throughput_tcp")]
 struct Args {
-    /// Number of seconds to run the throughput test for.
-    #[clap(short, long, default_value = "5.0")]
-    run_seconds: f64,
+    #[command(flatten)]
+    common: CommonArgs,
+
+    /// Capacity of each direction of the in-memory pipe between the netstacks, in packets; 0
+    /// means unbounded.
+    ///
+    /// Unbounded by default: the pipe's transmit side blocks the netstack task when full, and
+    /// with ACKs flowing back the two netstacks can each block sending to the other and
+    /// deadlock (reliably with `--workers 1`, intermittently with several connections). The
+    /// TCP windows bound how much data is in flight anyway.
+    #[arg(long, default_value_t = 0)]
+    pipe_capacity: usize,
+
+    /// Size of each application write, in bytes.
+    #[arg(long, default_value_t = 32 * KIB)]
+    write_size: usize,
+
+    /// Size of each application read buffer, in bytes.
+    #[arg(long, default_value_t = 32 * KIB)]
+    read_size: usize,
+
+    /// Size of each TCP socket's send and receive buffers, in bytes.
+    #[arg(long, default_value_t = 256 * KIB)]
+    tcp_buffer_size: usize,
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> common::Result<()> {
+fn main() -> common::Result<()> {
     common::init();
     let args = Args::parse();
+    args.common.validate()?;
+    if args.write_size == 0 || args.read_size == 0 || args.tcp_buffer_size == 0 {
+        return Err("--write-size, --read-size and --tcp-buffer-size must be > 0".into());
+    }
 
+    args.common.runtime()?.block_on(run(args))
+}
+
+async fn run(args: Args) -> common::Result<()> {
     let (ch1, ch2) = common::spawn_piped_netstacks(
         netcore::Config {
-            tcp_buffer_size: TCP_SOCKET_BUF_SIZE,
-            command_channel_capacity: Some(128),
-            mtu: usize::MAX,
-            ..Default::default()
+            tcp_buffer_size: args.tcp_buffer_size,
+            ..args.common.netstack_config()
         },
-        Some(32),
+        pipe_bound(args.pipe_capacity),
     )
     .await?;
 
-    let recv_listener = ch1.tcp_listen(common::netstack_endpoint()).await?;
+    let n_conns = args.common.connections;
 
-    let accept_task = tokio::task::spawn(async move { recv_listener.accept().await });
-
-    let mut send_sock = ch2
-        .tcp_connect(common::netstack2_endpoint(), common::netstack_endpoint())
-        .await?;
-
-    let mut recv_sock = accept_task.await??;
-    tracing::trace!("ready");
-
-    let jh = tokio::spawn(async move {
-        let mut n = 0;
-
-        let mut buf = vec![0u8; RECV_BUF_SIZE];
-        while let Ok(bytes_read) = recv_sock.read(&mut buf).await
-            && bytes_read != 0
-        {
-            n += bytes_read;
-            tracing::trace!(bytes_read, n);
+    let listener = ch1.tcp_listen(common::netstack_endpoint()).await?;
+    let accept_task = tokio::spawn(async move {
+        let mut socks = Vec::with_capacity(n_conns);
+        for _ in 0..n_conns {
+            socks.push(listener.accept().await?);
         }
-
-        tracing::info!(read_bytes = n, "receiver completed");
+        common::Result::Ok(socks)
     });
 
-    let mut buf = BytesMut::zeroed(SEND_BUF_SIZE);
-    rand::fill(buf.as_mut());
-
-    tracing::info!("sending");
-    let start = Instant::now();
-    let mut sent_bytes = 0;
-
-    while start.elapsed().as_secs_f64() < args.run_seconds {
-        send_sock.write_all(&buf).await?;
-        sent_bytes += buf.len();
+    let mut send_socks = Vec::with_capacity(n_conns);
+    for i in 0..n_conns {
+        let local = SocketAddr::from((common::NETSTACK_IP2, common::PORT + 1 + i as u16));
+        send_socks.push(ch2.tcp_connect(local, common::netstack_endpoint()).await?);
     }
-    tracing::info!("sending done");
-    drop(send_sock);
+    let recv_socks = accept_task.await??;
+    tracing::trace!("ready");
 
-    jh.await?;
-    let dur = start.elapsed();
+    let mut payload = vec![0u8; args.write_size];
+    rand::fill(payload.as_mut_slice());
 
-    let data_rate = sent_bytes as f64 / dur.as_secs_f64() / 1_000_000.;
+    let measurement = Measurement::start();
+    let deadline = args.common.deadline();
 
-    tracing::info!(duration = ?dur, data_rate_mbps = data_rate);
-    if !tracing::enabled!(tracing::Level::INFO) {
-        eprintln!("duration = {dur:?}, data_rate_mbps = {data_rate}");
+    let receivers = recv_socks
+        .into_iter()
+        .map(|mut sock| {
+            let read_size = args.read_size;
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; read_size];
+                let mut n = 0u64;
+                while let Ok(bytes_read) = sock.read(&mut buf).await
+                    && bytes_read != 0
+                {
+                    n += bytes_read as u64;
+                }
+                n
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let senders = send_socks
+        .into_iter()
+        .map(|mut sock| {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let mut n = 0u64;
+                while std::time::Instant::now() < deadline {
+                    sock.write_all(&payload).await?;
+                    n += payload.len() as u64;
+                }
+                // Dropping the socket closes it, so the receiver sees EOF.
+                common::Result::Ok(n)
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let (sent_bytes, recv_bytes) = args
+        .common
+        .stall_guard("TCP senders and receivers", async {
+            let mut sent_bytes = 0;
+            for sender in senders {
+                sent_bytes += sender.await??;
+            }
+            let mut recv_bytes = 0;
+            for receiver in receivers {
+                recv_bytes += receiver.await?;
+            }
+            common::Result::Ok((sent_bytes, recv_bytes))
+        })
+        .await??;
+
+    let interval = measurement.finish(None);
+
+    if sent_bytes != recv_bytes {
+        eprintln!("warning: sent {sent_bytes} bytes but received {recv_bytes}");
     }
+
+    Report::new("throughput_tcp", &args.common, interval, recv_bytes)
+        .param("pipe_capacity", args.pipe_capacity)
+        .param("write_size", args.write_size)
+        .param("read_size", args.read_size)
+        .param("tcp_buffer_size", args.tcp_buffer_size)
+        .result("sent_bytes", sent_bytes)
+        .print();
 
     Ok(())
 }
