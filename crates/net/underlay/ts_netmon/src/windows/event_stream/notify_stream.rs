@@ -66,7 +66,7 @@ macro_rules! notify_stream {
                         family.into(),
                         Some(notify),
                         ($helper)(tx.as_ref() as *const _ as *const _),
-                        true,
+                        1u8,
                         &mut handle as *mut _,
                     )
                 }

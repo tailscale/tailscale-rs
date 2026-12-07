@@ -59,7 +59,7 @@ rust-version = "1.92.0"
 
 [workspace.dependencies]
 aead = { version = "0.5", features = ["std"] }
-base64 = "0.22"
+base64 = "0.23"
 blake2 = "0.10"
 bytes = "1"
 cfg-if = "1.0"
@@ -87,7 +87,7 @@ kameo = "0.21"
 lazy_static = "1.5"
 pin-project-lite = "0.2"
 proptest = "1"
-itertools = "0.14"
+itertools = "0.15"
 rand = "0.10"
 reqwest = "0.13"
 serde = { version = "1", features = ["derive"] }
@@ -103,7 +103,7 @@ tokio-stream = { version = "0.1", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }
 tracing-test = "0.2"
 url = { version = "2", default-features = false }
-x25519-dalek = { version = "3.0.0-pre.6", features = ["getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["getrandom", "reusable_secrets", "static_secrets", "zeroize"] }
 yoke = { version = "0.8", default-features = false }
 zerocopy = { version = "0.8", features = ["derive"] }
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
