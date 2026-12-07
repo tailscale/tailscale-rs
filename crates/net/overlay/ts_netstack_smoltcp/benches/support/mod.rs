@@ -1,8 +1,13 @@
-//! Shared flags, CPU accounting and result reporting for the netstack throughput benches.
+//! Shared flags, CPU and allocation accounting, and result reporting for the netstack
+//! throughput benches.
 
 use std::time::{Duration, Instant};
 
 use ts_netstack_smoltcp::netcore;
+
+pub mod alloc;
+
+use alloc::AllocCounts;
 
 /// One kibibyte.
 pub const KIB: usize = 1024;
@@ -175,10 +180,11 @@ impl CpuTime {
     }
 }
 
-/// Start of a measured interval: wall-clock time plus process CPU time.
+/// Start of a measured interval: wall-clock time, process CPU time and allocation counts.
 pub struct Measurement {
     start: Instant,
     cpu: Option<CpuTime>,
+    allocs: Option<AllocCounts>,
 }
 
 impl Measurement {
@@ -187,12 +193,16 @@ impl Measurement {
         Self {
             cpu: CpuTime::now(),
             start: Instant::now(),
+            allocs: AllocCounts::now(),
         }
     }
 
     /// Stop measuring now. Wall time ends at `wall_end` if given (e.g. the last packet
     /// received), otherwise now.
+    ///
+    /// Allocations are counted up to now regardless of `wall_end`.
     pub fn finish(self, wall_end: Option<Instant>) -> Interval {
+        let allocs_end = AllocCounts::now();
         let cpu_end = CpuTime::now();
         let now = Instant::now();
 
@@ -201,6 +211,10 @@ impl Measurement {
                 .unwrap_or(now)
                 .saturating_duration_since(self.start),
             cpu: self.cpu.zip(cpu_end).map(|(start, end)| end.since(&start)),
+            allocs: self
+                .allocs
+                .zip(allocs_end)
+                .map(|(start, end)| end.since(&start)),
         }
     }
 }
@@ -211,16 +225,20 @@ pub struct Interval {
     pub wall: Duration,
     /// Process CPU time used, if available.
     pub cpu: Option<CpuTime>,
+    /// Allocations made by the whole process, if counting is on.
+    pub allocs: Option<AllocCounts>,
 }
 
 /// Results of one bench run, printed by [`Report::print`].
 ///
 /// The headline numbers (Gbit/s, cores, Gbit/s per core) come from the payload bytes and the
-/// interval; benches add their own parameters and extra results.
+/// interval; benches add their own parameters and extra results, and set the packet count
+/// that allocations are divided by with [`Report::packets`].
 pub struct Report {
     bench: &'static str,
     interval: Interval,
     payload_bytes: u64,
+    packets: u64,
     params: Vec<(&'static str, String)>,
     results: Vec<(&'static str, String)>,
 }
@@ -237,6 +255,7 @@ impl Report {
             bench,
             interval,
             payload_bytes,
+            packets: 0,
             params: vec![],
             results: vec![],
         };
@@ -247,6 +266,12 @@ impl Report {
     /// Record a bench parameter.
     pub fn param(&mut self, key: &'static str, value: impl ToString) -> &mut Self {
         self.params.push((key, value.to_string()));
+        self
+    }
+
+    /// Set the number of packets the per-packet allocation counts are divided by.
+    pub fn packets(&mut self, packets: u64) -> &mut Self {
+        self.packets = packets;
         self
     }
 
@@ -281,6 +306,21 @@ impl Report {
         self.cores().map(|cores| self.gbit_per_sec() / cores)
     }
 
+    /// Allocations (including reallocations) per packet, if counted.
+    pub fn allocs_per_pkt(&self) -> Option<f64> {
+        self.per_packet(|a| a.allocs + a.reallocs)
+    }
+
+    /// Bytes allocated per packet, if counted.
+    pub fn alloc_bytes_per_pkt(&self) -> Option<f64> {
+        self.per_packet(|a| a.bytes)
+    }
+
+    fn per_packet(&self, f: impl Fn(&AllocCounts) -> u64) -> Option<f64> {
+        let allocs = self.interval.allocs.as_ref()?;
+        (self.packets > 0).then(|| f(allocs) as f64 / self.packets as f64)
+    }
+
     /// Print the report to stdout: a human-readable headline, then all parameters and results
     /// as `key=value` pairs on one line for scripts.
     pub fn print(&self) {
@@ -290,14 +330,20 @@ impl Report {
         };
 
         println!(
-            "{}: {:.3} Gbit/s payload, {} cores busy, {} Gbit/s per core",
+            "{}: {:.3} Gbit/s payload, {} cores busy, {} Gbit/s per core, {} allocs and {} bytes \
+             allocated per packet",
             self.bench,
             self.gbit_per_sec(),
             opt(self.cores(), 2),
             opt(self.gbit_per_sec_per_core(), 3),
+            opt(self.allocs_per_pkt(), 2),
+            opt(self.alloc_bytes_per_pkt(), 0),
         );
 
         let cpu = self.interval.cpu;
+        let allocs = self.interval.allocs;
+        let count =
+            |f: fn(&AllocCounts) -> u64| allocs.map_or("n/a".to_owned(), |a| f(&a).to_string());
         let fields = self.params.iter().cloned().chain([
             ("wall_s", format!("{:.6}", self.wall_secs())),
             ("payload_bytes", self.payload_bytes.to_string()),
@@ -310,6 +356,12 @@ impl Report {
             ("cpu_sys_s", opt(cpu.map(|c| c.sys.as_secs_f64()), 6)),
             ("cores", opt(self.cores(), 3)),
             ("gbit_per_s_per_core", opt(self.gbit_per_sec_per_core(), 4)),
+            ("alloc_packets", self.packets.to_string()),
+            ("allocs", count(|a| a.allocs + a.reallocs)),
+            ("reallocs", count(|a| a.reallocs)),
+            ("alloc_bytes", count(|a| a.bytes)),
+            ("allocs_per_pkt", opt(self.allocs_per_pkt(), 3)),
+            ("alloc_bytes_per_pkt", opt(self.alloc_bytes_per_pkt(), 1)),
         ]);
         let fields = fields
             .chain(self.results.iter().cloned())

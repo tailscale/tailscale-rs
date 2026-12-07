@@ -4,6 +4,14 @@
 //! payload received across all connections. CPU time covers the whole process (both
 //! netstacks, all senders and receivers).
 //!
+//! Allocations (C6) are counted process-wide over the measured interval and divided by an
+//! estimate of the data segments sent: received payload bytes / MSS, rounded up, with
+//! MSS = MTU - 40 (IPv4 and TCP headers without options; smoltcp sends no TCP timestamps by
+//! default). Pure ACKs and segments smaller than the MSS aren't counted separately, so this is
+//! a lower bound on packets and an upper bound on allocations per packet. See
+//! `benches/support/alloc.rs` for how allocations are counted; `TS_BENCH_COUNT_ALLOCS=0` turns
+//! counting off.
+//!
 //! ```sh
 //! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_tcp -- --help
 //! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_tcp -- --mtu 8900 -c 8
@@ -24,7 +32,13 @@ use ts_netstack_smoltcp::{netcore, netsock::CreateSocket};
 mod common;
 mod support;
 
-use support::{CommonArgs, KIB, Measurement, Report, pipe_bound};
+use support::{CommonArgs, KIB, Measurement, Report, alloc::CountingAlloc, pipe_bound};
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Bytes of IPv4 + TCP header without options, subtracted from the MTU to get the MSS.
+const IPV4_TCP_HEADER_LEN: u64 = 20 + 20;
 
 /// TCP throughput between two netstacks over an in-memory pipe.
 #[derive(clap::Parser, Debug)]
@@ -57,6 +71,7 @@ struct Args {
 }
 
 fn main() -> common::Result<()> {
+    support::alloc::init();
     common::init();
     let args = Args::parse();
     args.common.validate()?;
@@ -156,7 +171,11 @@ async fn run(args: Args) -> common::Result<()> {
         eprintln!("warning: sent {sent_bytes} bytes but received {recv_bytes}");
     }
 
+    let mss = args.common.mtu as u64 - IPV4_TCP_HEADER_LEN;
+    let est_segments = recv_bytes.div_ceil(mss);
+
     Report::new("throughput_tcp", &args.common, interval, recv_bytes)
+        .packets(est_segments)
         .param("pipe_capacity", args.pipe_capacity)
         .param("write_size", args.write_size)
         .param("read_size", args.read_size)

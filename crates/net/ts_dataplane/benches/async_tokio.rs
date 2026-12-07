@@ -40,6 +40,11 @@
 //!
 //! Divan reports the same counters as C2: time per batch, `ItemsCount` (packets per second) and
 //! `BytesCount` (cleartext IP bytes per second; with `--bytes-format decimal`, x8 gives Gbit/s).
+//!
+//! After divan's output, a table gives allocations, reallocations and bytes allocated per packet
+//! for each case, counted over the timed region (`block_on(step)`) only, on every thread (C6; see
+//! `benches/common/alloc.rs`). The counting allocator adds a little overhead to every
+//! allocation, included in the timings; run with `TS_BENCH_COUNT_ALLOCS=0` to turn it off.
 
 use std::{sync::Arc, time::Duration};
 
@@ -65,7 +70,14 @@ use ts_tunnel::NodeKeyPair;
 
 mod common;
 
-use common::{A_IP, B_IP, Case, FilterKind, cases, configure_a, configure_b, udp_packet};
+use common::{
+    A_IP, B_IP, Case, FilterKind,
+    alloc::{self, CountingAlloc, Tally},
+    cases, configure_a, configure_b, udp_packet,
+};
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 /// Worker threads for the `multi_thread` runtime: enough for A and B to run in parallel, and few
 /// enough not to oversubscribe a shared machine (plus the bench thread itself).
@@ -75,14 +87,16 @@ const WORKERS: usize = 2;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() {
+    alloc::init();
     divan::main();
+    alloc::print_summary();
 }
 
 /// Overlay in on A to overlay out on B, per batch, on a `current_thread` runtime.
 #[divan::bench(args = cases())]
 fn current_thread(bencher: Bencher, case: &Case) {
     let rt = Builder::new_current_thread().enable_time().build().unwrap();
-    run_case(bencher, case, &rt);
+    run_case(bencher, "current_thread", case, &rt);
 }
 
 /// Overlay in on A to overlay out on B, per batch, on a `multi_thread` runtime with [`WORKERS`]
@@ -94,10 +108,10 @@ fn multi_thread(bencher: Bencher, case: &Case) {
         .enable_time()
         .build()
         .unwrap();
-    run_case(bencher, case, &rt);
+    run_case(bencher, "multi_thread", case, &rt);
 }
 
-fn run_case(bencher: Bencher, case: &Case, rt: &Runtime) {
+fn run_case(bencher: Bencher, name: &str, case: &Case, rt: &Runtime) {
     let mut pair = rt.block_on(AsyncPair::new(case.peers, case.filter));
     let pkt = udp_packet(A_IP, B_IP, case.payload);
     let template = vec![pkt; case.batch];
@@ -109,11 +123,15 @@ fn run_case(bencher: Bencher, case: &Case, rt: &Runtime) {
             .expect("sanity-check batch not delivered")
     });
 
+    let mut tally = Tally::default();
     bencher
         .counter(ItemsCount::new(case.batch))
         .counter(BytesCount::new(case.bytes_per_batch()))
         .with_inputs(|| template.clone())
-        .bench_local_values(|packets| rt.block_on(pair.step(packets)));
+        .bench_local_values(|packets| {
+            tally.measure(case.batch, || rt.block_on(pair.step(packets)))
+        });
+    tally.record(format!("{name}/{case}"));
 
     drop(pair);
 }

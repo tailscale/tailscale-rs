@@ -11,6 +11,11 @@
 //! - `BytesCount`: cleartext IP bytes per second; multiply by 8 for bits. Pass
 //!   `--bytes-format decimal` to get GB/s instead of GiB/s, so that x8 gives Gbit/s.
 //!
+//! After divan's output, a table gives allocations, reallocations and bytes allocated per packet
+//! for each case, counted over the timed region only (C6; see `benches/common/alloc.rs`). The
+//! counting allocator adds a little overhead to every allocation, included in the timings; run
+//! with `TS_BENCH_COUNT_ALLOCS=0` to turn it off.
+//!
 //! Run with `cargo bench -p ts_dataplane --bench sans_io`.
 
 use divan::{
@@ -20,10 +25,19 @@ use divan::{
 
 mod common;
 
-use common::{Case, Pair, cases, delivered};
+use common::{
+    Case, Pair,
+    alloc::{self, CountingAlloc, Tally},
+    cases, delivered,
+};
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn main() {
+    alloc::init();
     divan::main();
+    alloc::print_summary();
 }
 
 /// `process_outbound` on A plus `process_inbound` on B, per batch.
@@ -36,13 +50,18 @@ fn a_to_b(bencher: Bencher, case: &Case) {
     let res = pair.step(template.clone());
     assert_eq!(delivered(&res.to_local), case.batch);
 
+    let mut tally = Tally::default();
     bencher
         .counter(ItemsCount::new(case.batch))
         .counter(BytesCount::new(case.bytes_per_batch()))
         .with_inputs(|| template.clone())
         .bench_local_values(|packets| {
-            let res = pair.step(packets);
-            // Drop inside the timed region: freeing the delivered packets is part of the cost.
-            drop(divan::black_box(res));
+            tally.measure(case.batch, || {
+                let res = pair.step(packets);
+                // Drop inside the timed region: freeing the delivered packets is part of the
+                // cost.
+                drop(divan::black_box(res));
+            })
         });
+    tally.record(format!("a_to_b/{case}"));
 }

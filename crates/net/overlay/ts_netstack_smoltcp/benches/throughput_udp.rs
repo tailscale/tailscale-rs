@@ -4,6 +4,11 @@
 //! reported throughput is payload received across all pairs (UDP may drop packets when a
 //! receive buffer is full; the loss is reported too). CPU time covers the whole process.
 //!
+//! Allocations (C6) are counted process-wide over the measured interval and divided by the
+//! data packets sent, since dropped packets cost allocations too. See
+//! `benches/support/alloc.rs` for how allocations are counted; `TS_BENCH_COUNT_ALLOCS=0` turns
+//! counting off.
+//!
 //! ```sh
 //! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_udp -- --help
 //! cargo bench -p ts_netstack_smoltcp --features tokio --bench throughput_udp -- --mtu 8900 -c 8
@@ -30,7 +35,10 @@ use ts_netstack_smoltcp::{CreateSocket, netcore};
 mod common;
 mod support;
 
-use support::{CommonArgs, KIB, Measurement, Report, pipe_bound};
+use support::{CommonArgs, KIB, Measurement, Report, alloc::CountingAlloc, pipe_bound};
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
 
 /// Bytes of IPv4 + UDP header, used to size the default payload to fit the MTU.
 const IPV4_UDP_HEADER_LEN: usize = 20 + 8;
@@ -77,6 +85,7 @@ struct Received {
 }
 
 fn main() -> common::Result<()> {
+    support::alloc::init();
     common::init();
     let args = Args::parse();
     args.common.validate()?;
@@ -216,6 +225,7 @@ async fn run(args: Args, payload_size: usize) -> common::Result<()> {
     };
 
     report
+        .packets(sent_packets)
         .param("pipe_capacity", args.pipe_capacity)
         .param("payload_size", payload_size)
         .param("udp_buffer_size", args.udp_buffer_size)

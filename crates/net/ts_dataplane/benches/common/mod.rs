@@ -10,12 +10,15 @@
 //!   benches that construct the dataplanes some other way (e.g. inside `async_tokio::DataPlane`).
 //! - [`Pair::packets`]: a batch of cleartext IPv4/UDP packets from A to B.
 //! - [`Pair::step`]: `process_outbound` on A, then `process_inbound` on B (the timed work).
+//! - [`alloc`]: allocation counting around the timed work (C6).
 //!
 //! Only one peer on each side is real; the rest are configured (WireGuard peer, routes, source
 //! filter, underlay endpoint) but never handshake, so the 1000-peer cases measure the cost of
 //! larger per-peer tables, not of spreading traffic across peers.
 
 #![allow(dead_code)]
+
+pub mod alloc;
 
 use std::{
     fmt,
