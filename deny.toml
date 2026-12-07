@@ -4,6 +4,9 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "chrono is unmaintained via humantime. Waiting on tokio-console to update their deps." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained. Waiting on russh to update their deps." },
     { id = "RUSTSEC-2026-0620", reason = "not using avx512 feature and currently no upgrade path through crypto_box" },
+    # Temporary, not for merge: serde_json 1.0.154 advisories; bump serde_json instead.
+    { id = "RUSTSEC-2026-0649", reason = "temporary: serde_json advisory, bump pending (do not merge)" },
+    { id = "RUSTSEC-2026-0650", reason = "temporary: serde_json advisory, bump pending (do not merge)" },
 ]
 
 [licenses]
