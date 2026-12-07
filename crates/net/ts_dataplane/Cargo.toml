@@ -35,5 +35,15 @@ itertools.workspace = true
 # Required dependencies for the async_tokio feature.
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 
+[dev-dependencies]
+divan.workspace = true
+ipnet.workspace = true
+ts_bart_packetfilter.workspace = true
+ts_packetfilter = { workspace = true, features = ["checking-filter"] }
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "sans_io"
+harness = false
