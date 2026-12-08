@@ -61,9 +61,6 @@ pub struct device(tailscale::Device);
 static TRACING_ONCE: Once = Once::new();
 
 /// Initialize the Rust tailscale tracing subsystem.
-///
-/// This is automatically called during `ts_init`, but you may want to call this first to log any
-/// errors if initialization needs to be done before `ts_init`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ts_init_tracing() {
     TRACING_ONCE.call_once(|| {
@@ -101,8 +98,6 @@ pub unsafe extern "C" fn ts_init(
     config: Option<&config::config>,
     auth_token: *const c_char,
 ) -> Option<Box<device>> {
-    ts_init_tracing();
-
     let config = match config {
         Some(cfg) => unsafe { cfg.to_ts_config() },
         None => Default::default(),

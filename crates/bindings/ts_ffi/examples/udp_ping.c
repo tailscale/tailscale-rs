@@ -26,6 +26,8 @@ int main(int argc, char** argv) {
         exit(EXIT_FAILURE);
     }
 
+    ts_init_tracing();
+
     /*
      * This example explicitly loads the key state from a file using `ts_load_key_file` for
      * illustrative purposes. This enables explicit setup for the `ts_config`, though all we do

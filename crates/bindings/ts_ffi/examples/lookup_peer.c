@@ -27,6 +27,8 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
+    ts_init_tracing();
+
     const struct ts_device* dev = ts_init_from_key_file(
         argv[1],
         argv[2]

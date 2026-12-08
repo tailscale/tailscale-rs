@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
         exit(EXIT_FAILURE);
     }
 
+    ts_init_tracing();
+
     /*
      * This example uses `ts_init_from_key_file`, which uses a `ts_config` set to defaults,  other
      * than the key state loaded from the given file.
