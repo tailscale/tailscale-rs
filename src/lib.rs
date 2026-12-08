@@ -361,6 +361,17 @@ impl Device {
             }
         }
     }
+
+    #[cfg(feature = "metrics")]
+    #[doc(hidden)]
+    /// Experimental interface for internal use. It will change in the future.
+    pub async fn metrics_snapshot(&self) -> Result<std::collections::BTreeMap<String, u64>, Error> {
+        self.runtime
+            .ask(ts_runtime::MetricsSnapshot)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
 }
 
 /// Command-channel-driven userspace network stack.

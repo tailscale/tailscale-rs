@@ -175,6 +175,27 @@ impl kameo::Actor for Runtime {
     }
 }
 
+#[kameo::messages]
+impl Runtime {
+    /// Returns a name->value snapshot of all metrics tracked by the runtime
+    #[message]
+    #[cfg(feature = "metrics")]
+    pub fn metrics_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+        self.env
+            .metrics
+            .snapshot()
+            .points()
+            .into_iter()
+            .map(|p| {
+                (
+                    self.env.metrics.get_metric_name(p.id).unwrap().to_owned(),
+                    p.value,
+                )
+            })
+            .collect()
+    }
+}
+
 macro_rules! forward {
     ($actor:ty, $($msg:ty),* $(,)?) => {
         $(
