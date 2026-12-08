@@ -13,6 +13,7 @@ Put changes for the upcoming release here!
 - Added (Rust API): an unstable `bench-hooks` feature with a hidden `Device::raw_overlay` hook, used
   by the `tsperf` benchmark tool to inject packets into the dataplane without the netstack. It isn't
   a supported API and may change or go away.
+- Added (Rust API): `Device::peers` lists all peers in the netmap.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

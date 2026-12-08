@@ -310,7 +310,14 @@ async fn resolve(net: &Net, server: &str, port: u16) -> Result<SocketAddr> {
             ));
         }
         if Instant::now() > give_up {
-            return Err(format!("no peer named {server:?} in the netmap").into());
+            let mut names: Vec<_> = dev.peers().await?.into_iter().map(|p| p.hostname).collect();
+            names.sort();
+            let seen = if names.is_empty() {
+                "it has no peers".to_string()
+            } else {
+                format!("its peers are: {}", names.join(", "))
+            };
+            return Err(format!("no peer named {server:?} in the netmap; {seen}").into());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

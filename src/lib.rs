@@ -312,6 +312,17 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// List all peers in the netmap.
+    ///
+    /// Waits until the first netmap has arrived from control.
+    pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
+        self.runtime
+            .ask(ts_runtime::peer_tracker::Peers)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Look up a peer by ip.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime

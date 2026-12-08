@@ -42,6 +42,11 @@ impl PeerTracker {
             .map(|(_, node)| node)
     }
 
+    fn all_peers(&self) -> Vec<Node> {
+        let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
+        txn.Peers.values().cloned().collect()
+    }
+
     fn peer_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<Node> {
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
 
@@ -81,6 +86,7 @@ enum Pending {
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
+    Peers(ReplySender<Vec<Node>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -179,6 +185,30 @@ mod msg_impl {
             }
 
             sender.send(self.peer_by_tailnet_ip_opt(ip));
+
+            deleg
+        }
+
+        /// List all peers in the netmap.
+        ///
+        /// Waits until we've received at least one peer update from control.
+        #[message(ctx)]
+        pub fn peers(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Vec<Node>>>,
+        ) -> DelegatedReply<Vec<Node>> {
+            let (deleg, sender) = ctx.reply_sender();
+            let Some(sender) = sender else { return deleg };
+
+            if !self.seen_state_update {
+                tracing::debug!("no peer state seen yet, queueing peer list request");
+
+                self.pending_requests.push(Pending::Peers(sender));
+
+                return deleg;
+            }
+
+            sender.send(self.all_peers());
 
             deleg
         }
@@ -343,6 +373,9 @@ impl PeerTracker {
                 }
                 Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
                     reply.send(self.get_route(ip.into()));
+                }
+                Pending::Peers(reply) => {
+                    reply.send(self.all_peers());
                 }
             }
         }
