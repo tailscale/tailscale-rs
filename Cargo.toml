@@ -58,12 +58,12 @@ repository = "https://github.com/tailscale/tailscale-rs"
 rust-version = "1.92.0"
 
 [workspace.dependencies]
-aead = { version = "0.5", features = ["std"] }
+aead = "0.6"
 base64 = "0.23"
-blake2 = "0.10"
+blake2 = "0.11"
 bytes = "1"
 cfg-if = "1.0"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 clap = { version = "4", features = ["derive"] }
 crypto_box = "0.9"
 divan = "0.1"
@@ -75,7 +75,7 @@ gethostname = "1.1"
 hashbrown = "0.17"
 heapless = "0.9"
 hex = "0.4"
-hkdf = { version = "0.12", features = ["std"] }
+hkdf = "0.13"
 http = "1.4"
 httparse = "1"
 http-body-util = "0.1"

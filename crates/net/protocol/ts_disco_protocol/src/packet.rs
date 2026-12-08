@@ -3,8 +3,10 @@ use core::{
     marker::PhantomData,
 };
 
-use aead::{AeadInPlace, generic_array::GenericArray};
-use crypto_box::Tag;
+use crypto_box::{
+    Tag,
+    aead::{AeadInPlace, generic_array::GenericArray},
+};
 use ts_keys::{DiscoPrivateKey, DiscoPublicKey};
 use zerocopy::{FromBytes, IntoBytes, KnownLayout, TryFromBytes};
 

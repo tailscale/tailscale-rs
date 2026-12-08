@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aead.workspace = true
 bytes.workspace = true
 crypto_box.workspace = true
 stable_deref_trait = "1.2"
