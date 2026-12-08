@@ -4,7 +4,10 @@ use std::{
 };
 
 use aead::{Aead, Payload, consts::U16};
-use blake2::{Blake2s256, Blake2sMac, Digest, digest::FixedOutput};
+use blake2::{
+    Blake2s256, Blake2sMac, Digest,
+    digest::{FixedOutput, array::SliceExt},
+};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use ts_keys::NodePublicKey;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
@@ -76,9 +79,9 @@ impl MACSender {
     /// If pkt is smaller than 32 bytes.
     pub fn write_macs(&self, pkt: &mut [u8]) -> Mac {
         let (data, trailer) = Mac1Trailer::try_mut_from_suffix(pkt).unwrap();
-        let mut m: CookieMac = blake2::digest::Mac::new(&self.mac1_key.into());
+        let mut m = CookieMac::new(&self.mac1_key.into());
         blake2::digest::Mac::update(&mut m, data);
-        m.finalize_into(trailer.mac1.as_mut_bytes().into());
+        m.finalize_into(trailer.mac1.as_mut_hybrid_array().unwrap());
         let ret = trailer.mac1;
 
         if let Some(mac2) = &self.cookie
@@ -88,9 +91,9 @@ impl MACSender {
             // Have to use new_from_slice, because new only accepts keys exactly 32 bytes long,
             // whereas new_from_slice accepts keys <32 bytes and pads them in the correct way
             // internally.
-            let mut m: CookieMac = blake2::digest::Mac::new_from_slice(&mac2.key).unwrap();
+            let mut m = CookieMac::new_from_slice(&mac2.key).unwrap();
             blake2::digest::Mac::update(&mut m, data);
-            m.finalize_into(trailer.mac2.as_mut_bytes().into());
+            m.finalize_into(trailer.mac2.as_mut_hybrid_array().unwrap());
         } else {
             trailer.mac2 = Default::default();
         }
@@ -136,7 +139,7 @@ impl MACReceiver {
         let Ok((data, trailer)) = Mac1Trailer::try_ref_from_suffix(pkt) else {
             return false;
         };
-        let mut m: CookieMac = blake2::digest::Mac::new(&self.mac1_key.into());
+        let mut m = CookieMac::new(&self.mac1_key.into());
         blake2::digest::Mac::update(&mut m, data);
         if blake2::digest::Mac::verify(m, &trailer.mac1.into()).is_err() {
             return false;

@@ -12,8 +12,8 @@
 //! cover all possible invalid sequences, it is still the caller's responsibility to ensure
 //! that their sequence correctly reflects the desired handshake pattern.
 
-use aead::AeadInPlace;
-use blake2::{Blake2s256, Digest};
+use aead::AeadInOut;
+use blake2::{Blake2s256, Digest, digest::array::SliceExt};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::SimpleHkdf;
 use zerocopy::IntoBytes;
@@ -88,7 +88,7 @@ impl State {
         for d in data {
             h.update(d);
         }
-        h.finalize_into(self.hash.as_mut_bytes().into());
+        h.finalize_into(self.hash.as_mut_hybrid_array().unwrap());
         self
     }
 
@@ -203,7 +203,7 @@ impl StateWithAead {
         let nonce = [0; 12];
         let res = self
             .aead
-            .encrypt_in_place_detached(&nonce.into(), &self.state.hash, cleartext)
+            .encrypt_inout_detached(&nonce.into(), &self.state.hash, cleartext.into())
             .unwrap();
         res.write_to(tag).unwrap();
 
@@ -227,7 +227,7 @@ impl StateWithAead {
 
         let nonce = [0; 12];
         self.aead
-            .decrypt_in_place_detached(&nonce.into(), &hash, ciphertext, tag.into())
+            .decrypt_inout_detached(&nonce.into(), &hash, ciphertext.into(), tag.into())
             .ok()?;
 
         Some(state)
@@ -240,19 +240,11 @@ mod tests {
 
     #[test]
     fn test_zeroize() {
-        // This is a regression test which checks that the crypto primitives we use zeroize
-        // their key material properly.
-        //
-        // As of 2026-06, the rustcrypto chacha20poly1305 crate (version 0.10.0) implements zeroize
-        // unconditionally. The upcoming 0.11.0 release makes zeroization conditional on a new
-        // crate feature, so if we're not careful at dependency update time we could silently
-        // disable zeroization of Noise session keys and weaken the forward secrecy properties
-        // of ts_tunnel and ts_control_noise.
-        //
-        // This regression test was motivated by that problem: it will fail to compile if our
-        // x25519 and chacha20poly1305 primitives don't implement zeroize as we expect. If you're
-        // here because you updated our dependencies and this test no longer compiles, you may need
-        // to turn on the `zeroize` feature on the chacha20poly1305 crate.
+        // This is a regression test which checks that the crypto primitives we use zeroize their
+        // key material properly. It will fail to compile if our x25519 and chacha20poly1305
+        // primitives don't implement zeroize as we expect. Zeroization of Noise session keys and
+        // other key material is necessary to uphold the forward secrecy properties of ts_tunnel
+        // and ts_control_noise.
         fn assert_implements<T: ZeroizeOnDrop>() {}
 
         // Crypto primitives

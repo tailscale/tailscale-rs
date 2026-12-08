@@ -1,7 +1,10 @@
 use std::{io::ErrorKind, marker::PhantomData};
 
 use bytes::{Buf, BufMut, BytesMut};
-use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use chacha20poly1305::{
+    AeadInOut, ChaCha20Poly1305, Key, KeyInit, Nonce,
+    aead::{array::SliceExt, inout::InOutBuf},
+};
 use tokio_util::codec::{Decoder, Encoder};
 use ts_noise::core::{Role, Session};
 use zerocopy::{IntoBytes, TryCastError, TryFromBytes, network_endian::U16};
@@ -128,7 +131,7 @@ where
             let nonce = self.next_nonce();
             let tag = self
                 .cipher
-                .encrypt_in_place_detached(&nonce, &[], &mut dst[data_start..])
+                .encrypt_inout_detached(&nonce, &[], InOutBuf::from(&mut dst[data_start..]))
                 .unwrap();
             dst.put(tag.as_ref());
         }
@@ -165,7 +168,12 @@ impl Decoder for Codec<Rx> {
                 let tag = body.split_off(body.len() - AEAD_OVERHEAD);
                 if self
                     .cipher
-                    .decrypt_in_place_detached(&nonce, &[], body.as_mut(), tag.as_ref().into())
+                    .decrypt_inout_detached(
+                        &nonce,
+                        &[],
+                        InOutBuf::from(body.as_mut()),
+                        tag.as_ref().as_hybrid_array().unwrap(),
+                    )
                     .is_err()
                 {
                     tracing::error!("decryption failed");

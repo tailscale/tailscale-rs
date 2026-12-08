@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aead::AeadInPlace;
+use aead::{AeadInOut, array::SliceExt};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use ts_packet::PacketMut;
 use ts_time::{Handle, TimeRange};
@@ -107,8 +107,7 @@ impl From<u64> for Nonce {
 
 impl AsRef<chacha20poly1305::Nonce> for Nonce {
     fn as_ref(&self) -> &chacha20poly1305::Nonce {
-        let array: &[u8] = self.as_bytes();
-        array.into()
+        self.as_bytes().as_hybrid_array().unwrap()
     }
 }
 
