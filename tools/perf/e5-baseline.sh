@@ -92,7 +92,8 @@ for ((rep = 1; rep <= repeat; rep++)); do
         ((repeat > 1)) && label=$label-r$rep
 
         # shellcheck disable=SC2206 # client_args is a list of words by design
-        cmd=("$SCRIPT_DIR/run-matrix.sh" -l "$label" -m "$mtu" "${passthrough[@]}" -- $client_args)
+        # ${a[@]+"${a[@]}"}: bash < 4.4 treats an empty array as unbound under set -u.
+        cmd=("$SCRIPT_DIR/run-matrix.sh" -l "$label" -m "$mtu" ${passthrough[@]+"${passthrough[@]}"} -- $client_args)
         run_env="$base_env TS_RS_BENCH_MTU=$mtu"
         if [[ $dry_run == 1 ]]; then
             printf 'TSPERF_ENV=%q ' "$run_env"

@@ -59,7 +59,8 @@ perf=0
 perf_delay=5
 perf_secs=20
 
-# Shell fragments, expanded by the shell on each host.
+# Shell fragments, expanded by the shell on each host. The tsperf commands run under `env` so
+# $remote_env's assignments still apply behind nohup and timeout.
 repo=${TSPERF_REPO:-'$HOME/src/tailscale/tailscale-rs.git'}
 profile=${TSPERF_PROFILE:-faststrip}
 bin=${TSPERF_BIN:-"$repo/target/$profile/tsperf"}
@@ -139,8 +140,8 @@ log "run $label -> $out"
 if [[ $tool == tsperf ]]; then
     kflag=
     [[ $kernel == 1 ]] && kflag=--kernel
-    server_cmd="$remote_env $bin $kflag -p $port server -1 $server_args"
-    client_cmd="$remote_env $bin $kflag -p $port client $target -t $duration -J $client_args $extra"
+    server_cmd="env $remote_env $bin $kflag -p $port server -1 $server_args"
+    client_cmd="env $remote_env $bin $kflag -p $port client $target -t $duration -J $client_args $extra"
     ready_pattern='tsperf server listening'
 else
     server_cmd="iperf3 -s -1 -p $port --forceflush"
