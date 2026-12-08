@@ -213,7 +213,7 @@ async fn shutdown(net: Net) {
     if let Net::Ts(dev) = net
         && let Ok(dev) = std::sync::Arc::try_unwrap(dev)
     {
-        dev.shutdown(Some(std::time::Duration::from_secs(2))).await;
+        dev.shutdown(Some(std::time::Duration::from_secs(30))).await;
     }
 }
 
