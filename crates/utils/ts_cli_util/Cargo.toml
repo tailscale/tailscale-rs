@@ -27,14 +27,5 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "tracing-log"] }
 url.workspace = true
 
-
-[target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
-# Required dependencies for the "tracy" feature.
-tracy-client = { version = "0.18", optional = true }
-tracing-tracy = { version = "0.11", optional = true }
-
-[features]
-tracy = ["dep:tracing-tracy", "dep:tracy-client"]
-
 [lints]
 workspace = true

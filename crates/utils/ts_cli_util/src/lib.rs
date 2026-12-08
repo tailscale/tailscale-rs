@@ -12,12 +12,6 @@ use ts_netcheck::RegionResult;
 /// Result with a boxed [`core::error::Error`] trait object.
 pub type Result<T> = core::result::Result<T, Box<dyn core::error::Error + Send + Sync + 'static>>;
 
-#[cfg(not(all(target_os = "windows", target_env = "gnu")))]
-#[cfg(feature = "tracy")]
-#[global_allocator]
-static GLOBAL_ALLOC: tracy_client::ProfiledAllocator<std::alloc::System> =
-    tracy_client::ProfiledAllocator::new(std::alloc::System, 128);
-
 /// Shared args for a tailscale cli program.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Parser)]
 pub struct CommonArgs {
@@ -101,8 +95,7 @@ impl CommonArgs {
     }
 }
 
-/// Init [`tracing`] with a [`tracing_subscriber::Registry`] and a set of default layers,
-/// including a stdout layer and a `tracy` layer if the `tracy` feature is enabled.
+/// Init [`tracing`] with a [`tracing_subscriber::Registry`] and a stdout fmt layer.
 ///
 /// The stdout layer makes use of [`tracing_subscriber::EnvFilter`]: default level is
 /// `INFO`, overrideable via `env_logger`-style `RUST_LOG` env var.
@@ -124,17 +117,6 @@ pub fn init_tracing() {
         };
 
         layers.push(fmt_layer.with_filter(log_env).boxed())
-    }
-
-    #[cfg(feature = "tracy")]
-    {
-        cfg_if::cfg_if! {
-            if #[cfg(not(all(target_os = "windows", target_env = "gnu")))] {
-                layers.push(tracing_tracy::TracyLayer::default().boxed());
-            } else {
-                eprintln!("warning: ts_cli_util/tracy feature enabled but this is a noop on *-windows-gnu");
-            }
-        }
     }
 
     tracing_subscriber::registry().with(layers).init();
