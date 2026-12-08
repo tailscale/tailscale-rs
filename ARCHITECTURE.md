@@ -41,6 +41,7 @@ Crates/libraries that applications will program against.
 - [`ts_elixir`](crates/bindings/ts_elixir/README.md): Elixir language bindings built on top of the Rust API.
 - [`ts_ffi`:](crates/bindings/ts_ffi/README.md) C language bindings built on top of the Rust API. This is also commonly referred to as a Foreign Function Interface (FFI).
 - [`ts_python`](crates/bindings/ts_python/README.md): Python language bindings built on top of the Rust API.
+- [`ts_haskell`](crates/bindings/ts_haskell/README.md): Experimental Haskell language bindings built on `ts_ffi`.
 
 ### Runtime
 

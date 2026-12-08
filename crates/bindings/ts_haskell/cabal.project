@@ -1,0 +1,18 @@
+packages:
+    ./
+    -- Holds ts-haskell-dev-watch.cabal (the workspace root).
+    ../../../
+
+-- Dev mode: build ts_ffi from this Cargo workspace instead of crates.io.
+package tailscale
+    flags:
+        +rust-workspace
+        +unstable-warp
+    tests: True
+
+-- With pkg-config on PATH (e.g. from msys2), zlib (via http-client) defaults to
+-- the system library, and its include dir (all of msys2's mingw headers)
+-- propagates to our C stubs, shadowing GHC's own. Use the bundled C sources.
+if os(windows)
+    package zlib
+        flags: -pkg-config +bundled-c-zlib
