@@ -470,5 +470,9 @@ target/faststrip/tsperf --kernel client <host-b-ip> -P 32 --bidir -t 30 -J
   `tsrs_direct_tx_pkts` (or a drop counter). The limit is approximate because other traffic is
   counted too. If senders spend time waiting here, the dataplane or UDP actor is the bottleneck,
   not the generator.
+- The netstack MTU, socket buffer sizes and command channel capacity come from the runtime's
+  hidden `TS_RS_BENCH_*` environment variables (E2; see `tools/perf/README.md`). Set the same MTU
+  on both nodes. `-J` records each side's values, and its tokio worker count, under
+  `.start.tsperf.settings`.
 - Senders write from one preallocated buffer, so they don't spend CPU generating data. Raw packets
   are copied from a template, with the checksum updated incrementally.

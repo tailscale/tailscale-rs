@@ -279,6 +279,8 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         remote_cpu: results.cpu,
         local_metrics: metrics,
         remote_metrics: results.metrics,
+        local_settings: crate::settings(),
+        remote_settings: results.settings,
     })
 }
 

@@ -8,14 +8,17 @@
 # | raw-8900           | raw injection | (bidir)   | 8900 |
 # | tcp1-1280          | TCP           | 1         | 1280 |
 # | tcp32-bidir-1280   | TCP           | 32, bidir | 1280 |
-# | tcp32-bidir-8900   | TCP           | 32, bidir | 8900 | needs E2 (--jumbo)
+# | tcp32-bidir-8900   | TCP           | 32, bidir | 8900 |
 # | udp8-1280          | UDP flood     | 8         | 1280 |
-# | udp8-8900          | UDP flood     | 8         | 8900 | needs E2 (--jumbo)
+# | udp8-8900          | UDP flood     | 8         | 8900 |
 #
-# "MTU" is the tailnet MTU: the size of the IP packets the dataplane carries. Raw injection builds
-# its own packets, so it can run at 8900 today (payload = MTU - 48 for IPv6 + UDP). The netstack's
-# MTU is fixed at 1280 until E2 lands, so the netstack points at 8900 only run with --jumbo, with
-# TSPERF_ENV set to whatever E2 uses to raise it on both hosts.
+# "MTU" is the tailnet MTU: the size of the IP packets the dataplane carries. Each point sets the
+# netstack MTU on both hosts with the runtime's hidden E2 setting (TS_RS_BENCH_MTU, added to
+# TSPERF_ENV). Raw injection builds its own packets at that size (payload = MTU - 48 for IPv6 +
+# UDP); UDP payloads are MTU - 28 (IPv4 + UDP).
+#
+# The 8900 points need an underlay MTU of at least 8980 on both hosts (WireGuard and outer UDP/IP
+# headers); AWS's 9001 fits. Pass --no-jumbo to skip them.
 #
 # The client host, server host and target come from the same environment variables as
 # run-matrix.sh (TSPERF_CLIENT, TSPERF_SERVER, TSPERF_TARGET, ...). See tools/perf/README.md.
@@ -29,7 +32,7 @@ usage() {
 Usage: e5-baseline.sh [options] [-- RUN_MATRIX_ARGS...]
 
   -r, --repeat N       Run every point N times (default 1; use 5 to measure noise, as in B7).
-      --jumbo          Include the netstack points at MTU 8900 (needs E2; see the header).
+      --no-jumbo       Skip the MTU 8900 points (for an underlay without jumbo frames).
       --only REGEX     Only run points whose name matches REGEX (e.g. '^raw-').
       --raw-streams N  Sender streams per direction for raw injection (default 4).
   -n, --dry-run        Print the run-matrix.sh commands without running them.
@@ -40,7 +43,7 @@ EOF
 }
 
 repeat=1
-jumbo=0
+jumbo=1
 only=
 raw_streams=4
 dry_run=0
@@ -48,7 +51,7 @@ dry_run=0
 while [[ $# -gt 0 ]]; do
     case $1 in
         -r|--repeat) repeat=$2; shift 2 ;;
-        --jumbo) jumbo=1; shift ;;
+        --no-jumbo) jumbo=0; shift ;;
         --only) only=$2; shift 2 ;;
         --raw-streams) raw_streams=$2; shift 2 ;;
         -n|--dry-run) dry_run=1; shift ;;
@@ -59,27 +62,29 @@ while [[ $# -gt 0 ]]; do
 done
 passthrough=("$@")
 
-# name | needs E2 | MTU | tsperf client args
+# name | MTU | tsperf client args
 points=(
-    "raw-1280|0|1280|-m raw -P $raw_streams --bidir -l 1232"
-    "raw-8900|0|8900|-m raw -P $raw_streams --bidir -l 8852"
-    "tcp1-1280|0|1280|-m tcp -P 1"
-    "tcp32-bidir-1280|0|1280|-m tcp -P 32 --bidir"
-    "tcp32-bidir-8900|1|8900|-m tcp -P 32 --bidir"
-    "udp8-1280|0|1280|-m udp -P 8 -b 0 -l 1252"
-    "udp8-8900|1|8900|-m udp -P 8 -b 0 -l 8872"
+    "raw-1280|1280|-m raw -P $raw_streams --bidir -l 1232"
+    "raw-8900|8900|-m raw -P $raw_streams --bidir -l 8852"
+    "tcp1-1280|1280|-m tcp -P 1"
+    "tcp32-bidir-1280|1280|-m tcp -P 32 --bidir"
+    "tcp32-bidir-8900|8900|-m tcp -P 32 --bidir"
+    "udp8-1280|1280|-m udp -P 8 -b 0 -l 1252"
+    "udp8-8900|8900|-m udp -P 8 -b 0 -l 8872"
 )
+
+base_env=${TSPERF_ENV:-}
 
 failed=()
 ran=0
 
 for ((rep = 1; rep <= repeat; rep++)); do
     for point in "${points[@]}"; do
-        IFS='|' read -r name needs_e2 mtu client_args <<<"$point"
+        IFS='|' read -r name mtu client_args <<<"$point"
 
         [[ -n $only && ! $name =~ $only ]] && continue
-        if [[ $needs_e2 == 1 && $jumbo == 0 ]]; then
-            ((rep == 1)) && echo "skipping $name: needs E2 (pass --jumbo once it's available)" >&2
+        if ((mtu > 1280 && jumbo == 0)); then
+            ((rep == 1)) && echo "skipping $name (--no-jumbo)" >&2
             continue
         fi
 
@@ -88,7 +93,9 @@ for ((rep = 1; rep <= repeat; rep++)); do
 
         # shellcheck disable=SC2206 # client_args is a list of words by design
         cmd=("$SCRIPT_DIR/run-matrix.sh" -l "$label" -m "$mtu" "${passthrough[@]}" -- $client_args)
+        run_env="$base_env TS_RS_BENCH_MTU=$mtu"
         if [[ $dry_run == 1 ]]; then
+            printf 'TSPERF_ENV=%q ' "$run_env"
             printf '%q ' "${cmd[@]}"
             echo
             continue
@@ -96,7 +103,7 @@ for ((rep = 1; rep <= repeat; rep++)); do
 
         echo "=== $label ===" >&2
         ran=$((ran + 1))
-        if ! "${cmd[@]}"; then
+        if ! TSPERF_ENV=$run_env "${cmd[@]}"; then
             failed+=("$label")
         fi
     done

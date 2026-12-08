@@ -38,12 +38,29 @@ On the orchestrator: `bash`, `ssh` and `python3`.
 | `TSPERF_BIN` | `tsperf` binary on the hosts | `$TSPERF_REPO/target/$TSPERF_PROFILE/tsperf` |
 | `TSPERF_SERVER_ARGS` | Extra `tsperf server` arguments (key file, hostname, auth key) | — |
 | `TSPERF_CLIENT_ARGS` | Extra `tsperf client` arguments | — |
-| `TSPERF_ENV` | `VAR=value` words prefixed to both `tsperf` commands (e.g. E2 settings) | — |
+| `TSPERF_ENV` | `VAR=value` words prefixed to both `tsperf` commands, e.g. the [benchmark settings](#benchmark-settings-e2) | — |
 | `TSPERF_PORT` | Control port | 5201 |
 | `TSPERF_RESULTS` | Results root on the orchestrator | `./results` |
 | `TSPERF_RIG_ID` | Rig ID in summary rows | instance types from `rig.txt` |
 | `DURATION` | Test seconds | 30 |
 | `PERF_CMD` | How to run perf on the hosts | `sudo perf` |
+
+## Benchmark settings (E2)
+
+The runtime reads these hidden, unsupported settings from the environment
+(`crates/ts_runtime/src/bench_settings.rs`). Pass them to both hosts through `TSPERF_ENV`:
+
+| Variable | Setting | Default |
+|---|---|---|
+| `TS_RS_BENCH_MTU` | Netstack MTU (1280–65535); set the same on both nodes | 1280 |
+| `TS_RS_BENCH_TCP_BUFFER_SIZE` | Per-socket TCP buffer, bytes | 65536 |
+| `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel (0 = unbounded) | 128 |
+| `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
+| `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length | 32 |
+| `TOKIO_WORKER_THREADS` | Tokio worker threads (tokio's own variable; `tsperf --workers` overrides it) | one per CPU |
+
+`tsperf -J` records the values each side ran with under `.start.tsperf.settings`.
+`e5-baseline.sh` sets `TS_RS_BENCH_MTU` for each point and keeps anything else in `TSPERF_ENV`.
 
 ## Examples
 
@@ -54,6 +71,10 @@ export TSPERF_CLIENT_ARGS='-c $HOME/tsperf_a_keys.json -H tsperf-a'
 
 # One tailscale-rs point, with perf profiles on both hosts.
 tools/perf/run-matrix.sh -l raw-1280 -m 1280 --perf -- -m raw -P 4 --bidir -l 1232
+
+# TCP with a jumbo netstack MTU and bigger socket buffers.
+TSPERF_ENV='TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=1048576' \
+    tools/perf/run-matrix.sh -l tcp32-8900-1m -m 8900 -- -P 32 --bidir
 
 # The same tool over the bare network (E6), and iperf3 for comparison.
 TSPERF_TARGET=10.0.0.2 tools/perf/run-matrix.sh -l kernel-tcp32 -k -m 9001 -- -P 32 --bidir

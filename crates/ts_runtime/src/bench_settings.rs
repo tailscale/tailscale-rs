@@ -1,0 +1,130 @@
+//! Hidden benchmark settings, read from environment variables.
+//!
+//! These override values the runtime otherwise hard-codes, so benchmarks can explore them (Phase 0
+//! task E2 in `docs/perf/100g-phase-0.md`). They are not a supported API and may change or go
+//! away; Phase 5 turns the MTU into a supported option.
+//!
+//! | Variable | Setting | Default |
+//! |---|---|---|
+//! | `TS_RS_BENCH_MTU` | Netstack MTU (1280–65535) | 1280 |
+//! | `TS_RS_BENCH_TCP_BUFFER_SIZE` | Per-socket TCP buffer, bytes | 65536 |
+//! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
+//! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
+//! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
+//!
+//! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
+//! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
+//!
+//! The tokio worker count isn't the runtime's to set, since it runs on the caller's runtime;
+//! tokio's own `TOKIO_WORKER_THREADS` variable covers it.
+
+use ts_netstack_smoltcp::netcore::Config;
+
+const MTU: &str = "TS_RS_BENCH_MTU";
+const TCP_BUFFER_SIZE: &str = "TS_RS_BENCH_TCP_BUFFER_SIZE";
+const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
+const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
+const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
+
+/// The netstack configuration the runtime uses when nothing is overridden.
+fn default_config() -> Config {
+    Config {
+        tcp_buffer_size: 64 * 1024,
+        command_channel_capacity: Some(128),
+        ..Default::default()
+    }
+}
+
+/// The netstack configuration, with any overrides from the environment applied.
+pub(crate) fn netstack_config() -> Config {
+    netstack_config_from(|name| std::env::var(name).ok())
+}
+
+fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
+    let mut config = default_config();
+
+    // Parse a variable, warning about (and ignoring) values outside `range`.
+    let parse = |name: &str, range: core::ops::RangeInclusive<usize>| -> Option<usize> {
+        let raw = get(name)?;
+        match raw.trim().parse::<usize>() {
+            Ok(v) if range.contains(&v) => {
+                tracing::warn!(name, value = v, "using benchmark setting");
+                Some(v)
+            }
+            _ => {
+                tracing::error!(name, value = %raw, ?range, "ignoring invalid benchmark setting");
+                None
+            }
+        }
+    };
+
+    if let Some(mtu) = parse(MTU, 1280..=65535) {
+        config.mtu = mtu;
+    }
+    if let Some(size) = parse(TCP_BUFFER_SIZE, 1024..=1 << 30) {
+        config.tcp_buffer_size = size;
+    }
+    if let Some(cap) = parse(COMMAND_CHANNEL_CAPACITY, 0..=1 << 20) {
+        config.command_channel_capacity = (cap > 0).then_some(cap);
+    }
+    // A UDP socket buffer smaller than the MTU can't hold a full-size datagram.
+    config.udp_buffer_size = parse(UDP_BUFFER_SIZE, 1024..=1 << 30)
+        .unwrap_or_else(|| config.udp_buffer_size.max(config.mtu));
+    if let Some(count) = parse(UDP_MESSAGE_COUNT, 1..=1 << 20) {
+        config.udp_message_count = count;
+    }
+
+    config
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn config(vars: &[(&str, &str)]) -> Config {
+        let vars: HashMap<_, _> = vars.iter().copied().collect();
+        netstack_config_from(|name| vars.get(name).map(|v| v.to_string()))
+    }
+
+    #[test]
+    fn defaults_unchanged_without_variables() {
+        assert_eq!(config(&[]), default_config());
+    }
+
+    #[test]
+    fn overrides_apply() {
+        let c = config(&[
+            (MTU, "8900"),
+            (TCP_BUFFER_SIZE, "1048576"),
+            (COMMAND_CHANNEL_CAPACITY, "0"),
+            (UDP_MESSAGE_COUNT, "256"),
+        ]);
+
+        assert_eq!(c.mtu, 8900);
+        assert_eq!(c.tcp_buffer_size, 1 << 20);
+        assert_eq!(c.command_channel_capacity, None);
+        assert_eq!(c.udp_message_count, 256);
+        // Raised to fit a full-size datagram.
+        assert_eq!(c.udp_buffer_size, 8900);
+    }
+
+    #[test]
+    fn explicit_udp_buffer_wins() {
+        assert_eq!(
+            config(&[(MTU, "8900"), (UDP_BUFFER_SIZE, "1048576")]).udp_buffer_size,
+            1 << 20
+        );
+    }
+
+    #[test]
+    fn invalid_values_ignored() {
+        let c = config(&[
+            (MTU, "576"),
+            (TCP_BUFFER_SIZE, "lots"),
+            (UDP_MESSAGE_COUNT, "0"),
+        ]);
+        assert_eq!(c, default_config());
+    }
+}

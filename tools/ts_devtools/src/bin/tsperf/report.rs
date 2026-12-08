@@ -25,6 +25,8 @@ pub struct Report {
     pub remote_cpu: Option<CpuUsage>,
     pub local_metrics: Option<BTreeMap<String, u64>>,
     pub remote_metrics: Option<BTreeMap<String, u64>>,
+    pub local_settings: BTreeMap<String, String>,
+    pub remote_settings: BTreeMap<String, String>,
 }
 
 /// Totals for one side of one direction.
@@ -202,6 +204,7 @@ impl Report {
                     "batch": p.batch,
                     "max_inflight": p.max_inflight,
                     "direct_path_checked": self.direct,
+                    "settings": { "local": self.local_settings, "remote": self.remote_settings },
                 },
             },
             "end": end,

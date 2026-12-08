@@ -164,6 +164,22 @@ impl core::str::FromStr for Bitrate {
     }
 }
 
+/// Settings that change what's measured: the runtime's hidden `TS_RS_BENCH_*` variables, tokio's
+/// worker count, and whether this is a tailscale-rs or kernel run.
+pub fn settings() -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("TS_RS_BENCH_") || k == "TOKIO_WORKER_THREADS")
+        .collect();
+    out.insert(
+        "tokio_workers".into(),
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .to_string(),
+    );
+    out
+}
+
 /// `after - before` for every metric that changed.
 pub fn metrics_delta(
     before: &BTreeMap<String, u64>,

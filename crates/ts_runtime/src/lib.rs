@@ -12,6 +12,7 @@ use crate::{
     multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
 };
 
+mod bench_settings;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -139,11 +140,7 @@ impl kameo::Actor for Runtime {
             &slf,
             (
                 env.clone(),
-                netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
-                    command_channel_capacity: Some(128),
-                    ..Default::default()
-                },
+                bench_settings::netstack_config(),
                 netstack_id,
                 netstack_up,
                 Arc::new(Mutex::new(netstack_down)),

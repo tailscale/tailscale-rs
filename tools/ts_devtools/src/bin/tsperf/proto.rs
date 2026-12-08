@@ -108,6 +108,9 @@ pub struct Results {
     /// Server metrics delta over the test (tailscale-rs mode only).
     pub metrics: Option<BTreeMap<String, u64>>,
     pub cpu: Option<CpuUsage>,
+    /// The server's benchmark settings; see [`crate::settings`].
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
 }
 
 /// Messages on the control connection, after the [`Hello`].

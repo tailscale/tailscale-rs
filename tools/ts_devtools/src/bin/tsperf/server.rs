@@ -325,6 +325,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             sent,
             metrics,
             cpu,
+            settings: crate::settings(),
         }),
     )
     .await?;
