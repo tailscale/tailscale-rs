@@ -249,10 +249,6 @@ criteria = "safe-to-deploy"
 version = "0.10.1"
 criteria = "safe-to-deploy"
 
-[[exemptions.chrono]]
-version = "0.4.44"
-criteria = "safe-to-deploy"
-
 [[exemptions.cipher]]
 version = "0.4.4"
 criteria = "safe-to-deploy"

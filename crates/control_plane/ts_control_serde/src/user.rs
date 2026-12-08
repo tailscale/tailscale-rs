@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use url::Url;
 
@@ -66,7 +66,7 @@ pub struct User<'a> {
     pub profile_pic_url: Option<Url>,
     /// The date and time that this Tailscale user was created, in the UTC timezone.
     #[serde(default)]
-    pub created: Option<DateTime<Utc>>,
+    pub created: Option<Timestamp>,
 }
 
 /// Display-friendly data for a [`User`]. Includes the [`Login::login_name`] for display purposes.

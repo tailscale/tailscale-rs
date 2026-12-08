@@ -3,9 +3,9 @@
 
 use std::{collections::VecDeque, net::IpAddr, path::PathBuf, sync::Arc};
 
-use chrono::Datelike;
 use clap::Parser;
 use itertools::Itertools;
+use jiff::tz::TimeZone;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout},
@@ -156,7 +156,8 @@ fn render_node<'a>(query: &'a str, node: Option<&'a Node>) -> Text<'a> {
             node.node_key.to_span().yellow(),
             " (expires ".into(),
             if let Some(nk) = &node.node_key_expiry {
-                span!("{}/{}/{}", nk.year(), nk.month(), nk.day())
+                let zdt = nk.to_zoned_datetime(TimeZone::UTC);
+                span!("{}/{}/{}", zdt.year(), zdt.month(), zdt.day())
             } else {
                 "never".red()
             },

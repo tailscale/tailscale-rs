@@ -4,7 +4,7 @@ use core::{
     net::{IpAddr, SocketAddr},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
 
@@ -40,7 +40,7 @@ pub struct NodeLastSeen {
     /// much more than 5 minutes in the past/future when compared to the `estimated` timestamp/local
     /// device clock. Do not directly compare `NodeLastSeen::control` timestamps with
     /// `NodeLastSeen::estimated` timestamps.
-    pub control: Option<DateTime<Utc>>,
+    pub control: Option<Timestamp>,
     /// The last time the node was connected to the control plane, as estimated by this device. The
     /// timestamp is roughly the time this device was notified the node was offline by the control
     /// plane, using the local device clock.
@@ -49,7 +49,7 @@ pub struct NodeLastSeen {
     /// "clock" isn't synchronized with the local device's clock, so the timestamp value may differ
     /// greatly from the `control` timestamp/control plane clock. Do not directly compare
     /// `NodeLastSeen::control` timestamps with `NodeLastSeen::estimated` timestamps.
-    pub estimated: DateTime<Utc>,
+    pub estimated: Timestamp,
 }
 
 impl Default for NodeLastSeen {
@@ -59,7 +59,7 @@ impl Default for NodeLastSeen {
             // We intentionally don't fuzz the estimated timestamp value because the Go client code
             // doesn't either.
             // See: https://github.com/tailscale/tailscale/blob/ee0a03b140021541495b25bdb6642b589431758b/control/controlclient/map.go#L753-L764
-            estimated: Utc::now(),
+            estimated: Timestamp::now(),
         }
     }
 }
@@ -69,11 +69,11 @@ impl fmt::Display for NodeLastSeen {
         write!(
             f,
             "last seen: {} (by control: ",
-            self.estimated.format(LAST_SEEN_FORMAT)
+            self.estimated.strftime(LAST_SEEN_FORMAT)
         )?;
-        match self.control {
+        match &self.control {
             None => write!(f, "unknown)"),
-            Some(dt) => write!(f, "{})", dt.format(LAST_SEEN_FORMAT)),
+            Some(dt) => write!(f, "{})", dt.strftime(LAST_SEEN_FORMAT)),
         }
     }
 }
@@ -81,7 +81,7 @@ impl fmt::Display for NodeLastSeen {
 impl NodeLastSeen {
     /// Construct a new `NodeLastSeen` with an optional "last seen by control" timestamp. The
     /// `estimated` timestamp is always set to the current UTC date/time.
-    pub fn new(control: Option<DateTime<Utc>>) -> Self {
+    pub fn new(control: Option<Timestamp>) -> Self {
         Self {
             control,
             ..Default::default()
@@ -119,7 +119,7 @@ impl NodeStatus {
     /// online and/or the timestamp the peer was last connected to the control plane. This method
     /// wraps the sometimes-painful logic of creating a `NodeStatus` from the various combinations
     /// of netmap field values.
-    pub fn new(online: Option<bool>, last_seen: Option<DateTime<Utc>>) -> Self {
+    pub fn new(online: Option<bool>, last_seen: Option<Timestamp>) -> Self {
         match (online, last_seen) {
             (Some(true), None) => Self::Online,
             (Some(false), None) => Self::Offline(NodeLastSeen::new(None)),
@@ -173,7 +173,7 @@ pub struct Node {
     /// The node's [`NodePublicKey`].
     pub node_key: NodePublicKey,
     /// The node key's expiration.
-    pub node_key_expiry: Option<DateTime<Utc>>,
+    pub node_key_expiry: Option<Timestamp>,
 
     /// The node's [`MachinePublicKey`], if known.
     pub machine_key: Option<MachinePublicKey>,
@@ -403,7 +403,7 @@ pub struct NodeUpdate {
     /// The node's [`NodePublicKey`]. If `None`, has not changed.
     pub node_key: Option<NodePublicKey>,
     /// The node key's expiration. If `None`, has not changed.
-    pub node_key_expiry: Option<DateTime<Utc>>,
+    pub node_key_expiry: Option<Timestamp>,
 
     /// The node's [`DiscoPublicKey`]. If `None`, has not changed.
     pub disco_key: Option<DiscoPublicKey>,

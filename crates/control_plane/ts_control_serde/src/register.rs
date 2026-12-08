@@ -1,6 +1,6 @@
 use core::fmt::Debug;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use ts_keys::{NetworkLockPublicKey, NodePublicKey};
 use url::Url;
@@ -94,7 +94,7 @@ pub struct RegisterRequest<'a> {
     ///
     /// If [`RegisterRequest::expiry`] is in the past and [`RegisterRequest::node_key`] is the
     /// current node key for this Tailscale node, the node key is expired immediately.
-    pub expiry: Option<DateTime<Utc>>,
+    pub expiry: Option<Timestamp>,
     /// If populated, indicates that this is a followup request, and the Tailscale node has
     /// presented this URL to the user for interactive authentication. The control server will
     /// not send a [`RegisterResponse`] until this followup URL has been visited and the user
@@ -112,7 +112,7 @@ pub struct RegisterRequest<'a> {
     #[serde(skip_serializing_if = "crate::util::is_default")]
     pub signature_type: SignatureType,
     /// Historical; part of old request signing mechanism. Should always be `None`.
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
     /// Historical; part of old request signing mechanism. Should always be `None`.
     #[serde(borrow)]
     pub device_cert: Option<&'a [u8]>,

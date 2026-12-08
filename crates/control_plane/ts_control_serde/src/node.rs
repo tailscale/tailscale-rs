@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPublicKey, MachinePublicKey, NodePublicKey};
@@ -66,7 +66,7 @@ pub struct Node<'a> {
     /// If populated, the public key of the Tailscale node's [`NodeKeyPair`][ts_keys::NodeKeyPair].
     pub key: NodePublicKey,
     /// The date and time that the Tailscale node's [`NodeKeyPair`][ts_keys::NodeKeyPair] will expire.
-    pub key_expiry: Option<DateTime<Utc>>,
+    pub key_expiry: Option<Timestamp>,
     /// If populated, a signature of the Tailnet Key Authority (TKA) key authorizing the Tailscale
     /// node to join the Tailnet.
     #[serde(borrow)]
@@ -123,7 +123,7 @@ pub struct Node<'a> {
     #[serde(borrow)]
     pub host_info: HostInfo<'a>,
     /// The date/time this Tailscale node was created (added to the Tailnet for the first time).
-    pub created: DateTime<Utc>,
+    pub created: Timestamp,
     /// The node's [`CapabilityVersion`]; old servers may not send this value across the wire.
     pub cap: CapabilityVersion,
 
@@ -145,7 +145,7 @@ pub struct Node<'a> {
     /// When the node was last online. Only updated when [`Node::online`] is `false`. It is
     /// `None` if the current node doesn't have permission to know, or the node has never been
     /// online.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
 
     /// Whether the node is currently connected to the control plane. A value of `None` means:
     /// 1. The online status of the node is unknown
