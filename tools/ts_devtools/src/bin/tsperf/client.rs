@@ -1,0 +1,376 @@
+//! `tsperf client`: runs one test against a server and reports the results.
+
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use tokio::{sync::watch, task::JoinSet, time::Instant};
+
+use crate::{
+    ClientArgs, Result,
+    cpu::CpuMark,
+    load::{self, DatagramSend, Inflight, RecvCounters},
+    metrics_delta,
+    net::{BoxConn, Net},
+    proto::{self, Hello, Mode, Msg, Params, StreamStats},
+    raw,
+    report::Report,
+};
+
+/// After the deadline, how long datagram receivers keep counting stragglers.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// How long after the deadline to keep waiting for TCP streams or the server's results.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to keep retrying the peer lookup while the netmap arrives.
+const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Consecutive clean ping rounds needed before the path counts as direct.
+const DIRECT_ROUNDS: u32 = 3;
+
+const METRIC_TX_DIRECT: &str = "tsrs_network_underlay_tx_direct_pkts";
+const METRIC_RX_DIRECT: &str = "tsrs_network_underlay_rx_direct_pkts";
+const METRIC_TX_DERP: &str = "tsrs_network_underlay_tx_derp_pkts";
+
+pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
+    if args.mode == Mode::Raw && net.is_kernel() {
+        return Err("raw mode needs tailscale-rs; it can't run with --kernel".into());
+    }
+
+    let server = resolve(&net, &args.server, args.port).await?;
+    tracing::info!(%server, "connecting");
+
+    let mut ctrl = net.connect(server).await?;
+    proto::write_frame(&mut ctrl, &Hello::Control).await?;
+
+    let direct = match &net {
+        Net::Ts(_) if !args.allow_derp => {
+            wait_direct(
+                &net,
+                &mut ctrl,
+                Duration::from_secs_f64(args.direct_timeout),
+            )
+            .await?;
+            Some(true)
+        }
+        _ => None,
+    };
+
+    let mode = args.mode;
+    let (forward, reverse) = match (args.bidir, args.reverse) {
+        (true, _) => (true, true),
+        (false, true) => (false, true),
+        (false, false) => (true, false),
+    };
+    let len = args.len.unwrap_or(match mode {
+        Mode::Tcp => 128 << 10,
+        Mode::Udp | Mode::Raw => 1200,
+    });
+    if mode.is_datagram() && len < load::HEADER_LEN {
+        return Err(format!("-l must be at least {} for {mode:?}", load::HEADER_LEN).into());
+    }
+
+    let cookie: u64 = rand::random();
+    let magic = cookie as u32;
+
+    let raw = match mode {
+        Mode::Raw => Some(raw::attach(&net).await?),
+        _ => None,
+    };
+
+    let mut rev_udp = vec![];
+    if mode == Mode::Udp && reverse {
+        for _ in 0..args.streams {
+            rev_udp.push(net.bind_udp(server.ip(), 0).await?);
+        }
+    }
+
+    let params = Params {
+        cookie,
+        mode,
+        streams: args.streams,
+        duration_secs: args.time,
+        len,
+        rate_bps: args.bitrate.0,
+        forward,
+        reverse,
+        batch: args.batch,
+        max_inflight: args.max_inflight,
+        client_udp_ports: rev_udp
+            .iter()
+            .map(|s| s.local_port())
+            .collect::<std::io::Result<_>>()?,
+        client_raw_addr: raw.as_ref().map(|r| r.addr.into()),
+    };
+    proto::write_frame(&mut ctrl, &Msg::Params(params.clone())).await?;
+
+    let (server_udp_ports, server_raw_addr) = match proto::read_msg(&mut ctrl).await? {
+        Msg::Ready {
+            server_udp_ports,
+            server_raw_addr,
+        } => (server_udp_ports, server_raw_addr),
+        other => return Err(proto::unexpected(&other, "ready").into()),
+    };
+
+    // Open TCP data streams before starting, so connection setup isn't timed.
+    let mut fwd_tcp = vec![];
+    let mut rev_tcp = vec![];
+    if mode == Mode::Tcp {
+        for (dir_reverse, enabled) in [(false, forward), (true, reverse)] {
+            if !enabled {
+                continue;
+            }
+            for stream in 0..args.streams {
+                let mut conn = net.connect(server).await?;
+                proto::write_frame(
+                    &mut conn,
+                    &Hello::Data {
+                        cookie,
+                        stream,
+                        reverse: dir_reverse,
+                    },
+                )
+                .await?;
+                if dir_reverse {
+                    rev_tcp.push((stream, conn));
+                } else {
+                    fwd_tcp.push((stream, conn));
+                }
+            }
+        }
+    }
+
+    let metrics_start = net.metrics().await;
+    let cpu = CpuMark::now();
+    proto::write_frame(&mut ctrl, &Msg::Start).await?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs_f64(args.time);
+    let finish_deadline = deadline + FINISH_TIMEOUT;
+
+    let inflight = match mode {
+        Mode::Tcp => None,
+        _ if forward => Inflight::start(&net, args.max_inflight).await,
+        _ => None,
+    };
+    let dgram = DatagramSend {
+        magic,
+        len,
+        rate_bps: args.bitrate.0 / u64::from(args.streams),
+        start,
+        deadline,
+        inflight: inflight.clone(),
+    };
+
+    let mut senders: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
+    let mut tcp_receivers: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
+    let mut udp_receivers = JoinSet::new();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut counters = None;
+
+    match mode {
+        Mode::Tcp => {
+            for (id, conn) in fwd_tcp {
+                senders.spawn(load::tcp_send(
+                    conn,
+                    id,
+                    len,
+                    dgram.rate_bps,
+                    start,
+                    deadline,
+                ));
+            }
+            for (id, conn) in rev_tcp {
+                tcp_receivers.spawn(load::tcp_recv(conn, id, len, start, finish_deadline));
+            }
+        }
+        Mode::Udp => {
+            if forward {
+                if server_udp_ports.len() != args.streams as usize {
+                    return Err("server sent the wrong number of udp ports".into());
+                }
+                for (id, &port) in server_udp_ports.iter().enumerate() {
+                    let sock = net.bind_udp(server.ip(), 0).await?;
+                    let to = SocketAddr::new(server.ip(), port);
+                    let p = dgram.clone();
+                    senders.spawn(async move { Ok(load::udp_send(sock, to, id as u32, p).await) });
+                }
+            }
+            if reverse {
+                let c = RecvCounters::new(magic, args.streams, start);
+                for sock in rev_udp {
+                    udp_receivers.spawn(load::udp_recv(sock, c.clone(), stop_rx.clone()));
+                }
+                counters = Some(c);
+            }
+        }
+        Mode::Raw => {
+            let raw = raw.as_ref().expect("raw port attached above");
+            if reverse {
+                let c = RecvCounters::new(magic, args.streams, start);
+                raw.set_receiver(c.clone());
+                counters = Some(c);
+            }
+            if forward {
+                let Some(IpAddr::V6(dst)) = server_raw_addr else {
+                    return Err("server sent no IPv6 address for raw mode".into());
+                };
+                for id in 0..args.streams {
+                    let (raw, p, batch) = (raw.clone(), dgram.clone(), args.batch);
+                    senders.spawn(async move { Ok(raw.send(dst, id, batch, p).await) });
+                }
+            }
+        }
+    }
+
+    let mut sent = collect(senders).await?;
+    sent.sort_by_key(|s| s.id);
+    if let Some(inflight) = &inflight {
+        inflight.stop();
+    }
+
+    let mut received = collect(tcp_receivers).await?;
+    if mode.is_datagram() {
+        // Give stragglers time to arrive, on both sides: the server stops counting once it gets
+        // our `Done`.
+        tokio::time::sleep_until(deadline + DRAIN).await;
+    }
+    if let Some(c) = &counters {
+        let _ = stop_tx.send(true);
+        while udp_receivers.join_next().await.is_some() {}
+        if let Some(raw) = &raw {
+            raw.clear_receiver();
+        }
+        received = c.stats();
+    }
+    received.sort_by_key(|s| s.id);
+
+    let cpu = cpu.usage();
+    let metrics = match (metrics_start, net.metrics().await) {
+        (Some(a), Some(b)) => Some(metrics_delta(&a, &b)),
+        _ => None,
+    };
+
+    proto::write_frame(&mut ctrl, &Msg::Done { sent: sent.clone() }).await?;
+    let results = match tokio::time::timeout_at(finish_deadline, proto::read_msg(&mut ctrl))
+        .await
+        .map_err(|_| "timed out waiting for the server's results")??
+    {
+        Msg::Results(r) => r,
+        other => return Err(proto::unexpected(&other, "results").into()),
+    };
+
+    Ok(Report {
+        server,
+        params,
+        kernel: net.is_kernel(),
+        direct,
+        fwd_sent: sent,
+        fwd_received: results.received,
+        rev_sent: results.sent,
+        rev_received: received,
+        local_cpu: cpu,
+        remote_cpu: results.cpu,
+        local_metrics: metrics,
+        remote_metrics: results.metrics,
+    })
+}
+
+/// Find the server's address: a peer name or tailnet IP for tailscale-rs, a host or IP for
+/// `--kernel`.
+async fn resolve(net: &Net, server: &str, port: u16) -> Result<SocketAddr> {
+    if let Ok(addr) = server.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    let Some(dev) = net.device() else {
+        return tokio::net::lookup_host((server, port))
+            .await?
+            .next()
+            .ok_or_else(|| format!("{server}: no addresses").into());
+    };
+
+    let give_up = Instant::now() + PEER_LOOKUP_TIMEOUT;
+    loop {
+        if let Some(peer) = dev.peer_by_name(server).await? {
+            return Ok(SocketAddr::new(
+                peer.tailnet_address.ipv4.addr().into(),
+                port,
+            ));
+        }
+        if Instant::now() > give_up {
+            return Err(format!("no peer named {server:?} in the netmap").into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Wait until traffic to the server goes over a direct path, not DERP.
+///
+/// Pings the server over the control connection and checks the dataplane counters: a round
+/// counts as direct if packets went out and came in directly and none went out over DERP.
+async fn wait_direct(net: &Net, ctrl: &mut BoxConn, timeout: Duration) -> Result<()> {
+    let give_up = Instant::now() + timeout;
+    let mut clean = 0;
+
+    loop {
+        let before = net
+            .metrics()
+            .await
+            .ok_or("no metrics; can't check the path")?;
+        proto::write_frame(ctrl, &Msg::Ping).await?;
+        match proto::read_msg(ctrl).await? {
+            Msg::Pong => {}
+            other => return Err(proto::unexpected(&other, "pong").into()),
+        }
+        let after = net
+            .metrics()
+            .await
+            .ok_or("no metrics; can't check the path")?;
+
+        let delta = |name: &str| {
+            after
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(before.get(name).copied().unwrap_or(0))
+        };
+
+        if delta(METRIC_TX_DIRECT) > 0 && delta(METRIC_RX_DIRECT) > 0 && delta(METRIC_TX_DERP) == 0
+        {
+            clean += 1;
+            if clean >= DIRECT_ROUNDS {
+                tracing::info!("direct path is up");
+                return Ok(());
+            }
+        } else {
+            clean = 0;
+        }
+
+        if Instant::now() > give_up {
+            return Err(format!(
+                "no direct path to the server after {timeout:?} (pass --allow-derp to run anyway)"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn collect(mut set: JoinSet<std::io::Result<StreamStats>>) -> Result<Vec<StreamStats>> {
+    let mut out = vec![];
+    while let Some(res) = set.join_next().await {
+        out.push(res??);
+    }
+    Ok(out)
+}
+
+/// Total packets sent over DERP during the test, from a metrics delta.
+pub fn derp_tx(metrics: &BTreeMap<String, u64>) -> u64 {
+    metrics.get(METRIC_TX_DERP).copied().unwrap_or(0)
+}

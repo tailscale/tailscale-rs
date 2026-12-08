@@ -19,7 +19,7 @@ For the performance project these support, see [docs/perf](perf/100g-overview.md
 | `ts_bart` | `table`, `table_mut` | Routing table lookups and mutations | — |
 | `ts_bitset` | `bitset256` | 256-bit bitset operations | — |
 | `ts_actor` | `actor`, `mailbox` | Actor messaging and mailbox throughput | — |
-| `ts_devtools` | `throughput` (bin) | Informal end-to-end TCP sink over a real tailnet | — |
+| `ts_devtools` | `tsperf` (bin) | End-to-end load generator: raw injection, TCP, UDP, kernel sockets | E1, E3 |
 
 ## General notes
 
@@ -401,21 +401,74 @@ cargo bench -p ts_actor --bench mailbox
 - Time per message = iteration time ÷ N.
 - The results depend on thread scheduling, so expect noise on a loaded machine.
 
-## `ts_devtools`: `throughput` (informal)
+## `ts_devtools`: `tsperf` (E1, E3)
 
-`tools/ts_devtools/src/bin/throughput.rs`
+`tools/ts_devtools/src/bin/tsperf/`
 
-**Purpose.** An informal end-to-end check over a real tailnet. It joins as a `tailscale::Device`,
-listens on TCP port 1234 on its tailnet IPv4 address, discards everything it receives and sends
-random data back as fast as it can. Phase 0 plans to replace it with `tsperf` (E1).
+**Purpose.** An iperf3-style load generator that runs inside the tailscale-rs process, since
+tailscale-rs has no TUN device for iperf3 to use. A client and a server talk over a TCP control
+connection (tailnet IPv4, port 5201 by default). The modes are:
+
+| Mode | Path measured |
+|---|---|
+| `-m raw` | IPv6/UDP packets injected straight into the dataplane, skipping smoltcp. This is the dataplane plus UDP I/O on their own, the main number for Phases 1–5. |
+| `-m tcp` (default) | TCP streams through the netstack |
+| `-m udp` | UDP datagrams through the netstack |
+| `--kernel` (with `tcp` or `udp`) | The same tool over plain OS sockets: the bare network or a kernel WireGuard interface. Used to check the tool against iperf3 (E6). |
+
+Raw mode uses the hidden `Device::raw_overlay` hook, behind the `tailscale` crate's
+`bench-hooks` feature. The hook routes inbound traffic for the node's own tailnet IPv6 address to
+a sink in `tsperf` instead of the netstack, so raw packets go over IPv6 and the control connection
+stays on IPv4. Both nodes need IPv6 tailnet addresses, and the tailnet ACLs must allow UDP between
+them.
 
 **Run.**
 ```sh
-cargo run --profile faststrip -p ts_devtools --bin throughput -- -k <auth-key> -H <hostname>
+cargo build --profile faststrip -p ts_devtools --bin tsperf
+# Host B
+target/faststrip/tsperf server -c b_keys.json -k <auth-key> -H tsperf-b
+# Host A
+target/faststrip/tsperf client -c a_keys.json -k <auth-key> -H tsperf-a tsperf-b -m raw -P 4 -t 30 --bidir -J
+# Kernel sockets, for comparison with iperf3
+target/faststrip/tsperf --kernel server
+target/faststrip/tsperf --kernel client <host-b-ip> -P 32 --bidir -t 30 -J
 ```
-Then connect to `<tailnet-ip>:1234` from another tailnet node with any TCP load tool.
+
+| Flag | Default |
+|---|---|
+| `-m/--mode` | `tcp` |
+| `-P/--streams` (per direction) | 1 |
+| `-t/--time` (seconds) | 10 |
+| `-l/--len` (TCP write size, or UDP payload size) | TCP 131072, otherwise 1200 |
+| `-b/--bitrate` (per direction, with a K/M/G suffix; 0 = unlimited) | 0 |
+| `--bidir`, `-R/--reverse` | off |
+| `--batch` (raw: packets per dataplane batch) | 64 |
+| `--max-inflight` (UDP/raw: packets queued in the runtime before senders wait) | 8192 |
+| `--allow-derp`, `--direct-timeout` | off, 30 s |
+| `-J/--json` | off |
+| `--kernel`, `-p/--port`, `--workers` (global) | off, 5201, one per CPU |
+| `server -1/--one-off` | off |
 
 **Interpret.**
-- The server prints nothing about throughput; measure on the client side.
-- Filling buffers with `rand` costs real CPU at high rates, so this tool can become the
-  bottleneck. Don't use it for rig numbers.
+- Before the test, the client checks that the path is direct. It pings the server over the
+  control connection until `tsrs_network_underlay_tx_direct_pkts` and `_rx_direct_pkts` grow
+  three rounds in a row while `_tx_derp_pkts` doesn't. If that doesn't happen within
+  `--direct-timeout`, the client fails unless `--allow-derp` is set. If packets still go over
+  DERP during the test, the summary prints a warning.
+- Rates count payload bytes, like iperf3. Raw packets are 48 bytes larger on the wire (IPv6 and
+  UDP headers), and UDP packets are 28 or 48 bytes larger. The receiver's rate is bytes received ÷
+  time from the start to the last byte.
+- `-J` output uses iperf3's field names: `.end.sum_sent`, `.end.sum_received`,
+  `.end.sum_sent_bidir_reverse`, `.end.sum_received_bidir_reverse`, plus `.end.sum` (with
+  `lost_packets` and `lost_percent`) for UDP and raw, and `.end.cpu_utilization_percent`
+  (`host_*` and `remote_*`, as percent of one core, plus `*_cores`). `.metrics.local` and
+  `.metrics.remote` hold every runtime metric that changed during the test on each node (D3).
+- Loss is packets sent minus packets received, using the sender's count, so tail loss is
+  included. Receivers keep counting for 1 s after the deadline.
+- The runtime's queues are unbounded. In UDP and raw modes over tailscale-rs, senders therefore
+  stop when more than `--max-inflight` packets have been sent but not yet counted by
+  `tsrs_direct_tx_pkts` (or a drop counter). The limit is approximate because other traffic is
+  counted too. If senders spend time waiting here, the dataplane or UDP actor is the bottleneck,
+  not the generator.
+- Senders write from one preallocated buffer, so they don't spend CPU generating data. Raw packets
+  are copied from a template, with the checksum updated incrementally.

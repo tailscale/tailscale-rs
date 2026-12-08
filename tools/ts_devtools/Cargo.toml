@@ -18,9 +18,11 @@ tokio = { workspace = true, features = ["full"] }
 futures.workspace = true
 tracing.workspace = true
 rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 socket2 = "0.6"
 
-tailscale.workspace = true
+tailscale = { workspace = true, features = ["bench-hooks"] }
 ts_cli_util.workspace = true
 ts_keys.workspace = true
 ts_packetfilter.workspace = true

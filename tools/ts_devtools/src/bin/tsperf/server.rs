@@ -1,0 +1,342 @@
+//! `tsperf server`: accepts tests from clients, one at a time.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    sync::{OnceCell, mpsc, watch},
+    task::JoinSet,
+    time::Instant,
+};
+
+use crate::{
+    Result,
+    cpu::CpuMark,
+    load::{self, DatagramSend, Inflight, RecvCounters},
+    metrics_delta,
+    net::{BoxConn, Net},
+    proto::{self, Hello, Mode, Msg, Params, Results, StreamStats},
+    raw::{self, RawPort},
+};
+
+/// How long to wait for a test's TCP data streams to connect.
+const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long after the deadline to keep waiting for TCP streams or the client's `Done`.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+type DataConn = (u32, bool, BoxConn);
+
+struct State {
+    net: Net,
+    /// Data streams for the running test, by cookie.
+    pending: Mutex<HashMap<u64, mpsc::UnboundedSender<DataConn>>>,
+    /// Held while a test runs.
+    busy: tokio::sync::Mutex<()>,
+    raw: OnceCell<Arc<RawPort>>,
+    one_off: bool,
+    done: tokio::sync::Notify,
+}
+
+pub async fn run(net: Net, port: u16, one_off: bool) -> Result<()> {
+    let listener = net.listen(port).await?;
+    tracing::info!(addr = %listener.local_addr()?, kernel = net.is_kernel(), "tsperf server listening");
+
+    let state = Arc::new(State {
+        net,
+        pending: Default::default(),
+        busy: Default::default(),
+        raw: OnceCell::new(),
+        one_off,
+        done: Default::default(),
+    });
+
+    loop {
+        let (conn, addr) = tokio::select! {
+            res = listener.accept() => match res {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::error!(error = %e, "accept");
+                    continue;
+                }
+            },
+            _ = state.done.notified() => return Ok(()),
+        };
+
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_conn(&state, conn, addr).await {
+                tracing::error!(remote = %addr, error = %e, "connection failed");
+            }
+        });
+    }
+}
+
+async fn handle_conn(state: &Arc<State>, mut conn: BoxConn, addr: SocketAddr) -> Result<()> {
+    match proto::read_frame::<_, Hello>(&mut conn).await? {
+        Hello::Data {
+            cookie,
+            stream,
+            reverse,
+        } => {
+            let tx = state.pending.lock().unwrap().get(&cookie).cloned();
+            match tx {
+                Some(tx) => {
+                    if tx.send((stream, reverse, conn)).is_err() {
+                        tracing::warn!(remote = %addr, cookie, "data stream for a finished test");
+                    }
+                }
+                None => tracing::warn!(remote = %addr, cookie, "data stream for unknown test"),
+            }
+            Ok(())
+        }
+        Hello::Control => {
+            let Ok(_guard) = state.busy.try_lock() else {
+                proto::write_frame(
+                    &mut conn,
+                    &Msg::Error {
+                        message: "server is busy running another test".into(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+
+            tracing::info!(remote = %addr, "control connection");
+            let res = run_test(state, &mut conn, addr).await;
+            if let Err(e) = &res {
+                proto::write_frame(
+                    &mut conn,
+                    &Msg::Error {
+                        message: e.to_string(),
+                    },
+                )
+                .await
+                .ok();
+            }
+            if state.one_off {
+                state.done.notify_one();
+            }
+            res
+        }
+    }
+}
+
+/// Removes the test's entry from `pending` when dropped.
+struct PendingGuard<'a>(&'a State, u64);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Detaches the raw sink from a test's counters when dropped.
+struct RawGuard<'a>(Option<&'a RawPort>);
+
+impl Drop for RawGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(raw) = self.0 {
+            raw.clear_receiver();
+        }
+    }
+}
+
+async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) -> Result<()> {
+    let net = &state.net;
+
+    // Answer pings (the client's direct-path check) until the parameters arrive.
+    let params: Params = loop {
+        match proto::read_msg(ctrl).await? {
+            Msg::Ping => proto::write_frame(ctrl, &Msg::Pong).await?,
+            Msg::Params(p) => break p,
+            other => return Err(proto::unexpected(&other, "params").into()),
+        }
+    };
+    tracing::info!(?params, "starting test");
+
+    let magic = params.cookie as u32;
+    let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+    state.pending.lock().unwrap().insert(params.cookie, data_tx);
+    let _pending = PendingGuard(state, params.cookie);
+
+    let raw = match params.mode {
+        Mode::Raw => Some(
+            state
+                .raw
+                .get_or_try_init(|| raw::attach(net))
+                .await?
+                .clone(),
+        ),
+        _ => None,
+    };
+
+    let mut udp_socks = vec![];
+    if params.mode == Mode::Udp && params.forward {
+        for _ in 0..params.streams {
+            udp_socks.push(net.bind_udp(client.ip(), 0).await?);
+        }
+    }
+
+    proto::write_frame(
+        ctrl,
+        &Msg::Ready {
+            server_udp_ports: udp_socks
+                .iter()
+                .map(|s| s.local_port())
+                .collect::<std::io::Result<_>>()?,
+            server_raw_addr: raw.as_ref().map(|r| r.addr.into()),
+        },
+    )
+    .await?;
+
+    match proto::read_msg(ctrl).await? {
+        Msg::Start => {}
+        other => return Err(proto::unexpected(&other, "start").into()),
+    }
+
+    let metrics_start = net.metrics().await;
+    let cpu = CpuMark::now();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs_f64(params.duration_secs);
+    let finish_deadline = deadline + FINISH_TIMEOUT;
+
+    let mut receivers: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
+    let mut senders: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut counters = None;
+    let _raw_guard = RawGuard(raw.as_deref());
+
+    let inflight = match params.mode {
+        Mode::Tcp => None,
+        _ if params.reverse => Inflight::start(net, params.max_inflight).await,
+        _ => None,
+    };
+    let dgram = DatagramSend {
+        magic,
+        len: params.len,
+        rate_bps: params.rate_bps / u64::from(params.streams),
+        start,
+        deadline,
+        inflight: inflight.clone(),
+    };
+
+    match params.mode {
+        Mode::Tcp => {
+            let expected = params.streams as usize
+                * (usize::from(params.forward) + usize::from(params.reverse));
+            let mut got = 0;
+            while got < expected {
+                let (id, reverse, conn) =
+                    tokio::time::timeout(DATA_CONNECT_TIMEOUT, data_rx.recv())
+                        .await
+                        .map_err(|_| format!("only {got} of {expected} data streams connected"))?
+                        .ok_or("data stream channel closed")?;
+                got += 1;
+
+                let (len, rate) = (params.len, dgram.rate_bps);
+                if reverse {
+                    senders.spawn(load::tcp_send(conn, id, len, rate, start, deadline));
+                } else {
+                    receivers.spawn(load::tcp_recv(conn, id, len, start, finish_deadline));
+                }
+            }
+        }
+        Mode::Udp => {
+            if params.forward {
+                let c = RecvCounters::new(magic, params.streams, start);
+                for sock in udp_socks {
+                    let (c, stop) = (c.clone(), stop_rx.clone());
+                    receivers.spawn(async move {
+                        load::udp_recv(sock, c, stop).await;
+                        Ok(StreamStats::default())
+                    });
+                }
+                counters = Some(c);
+            }
+            if params.reverse {
+                if params.client_udp_ports.len() != params.streams as usize {
+                    return Err("client sent the wrong number of udp ports".into());
+                }
+                for (id, &port) in params.client_udp_ports.iter().enumerate() {
+                    let sock = net.bind_udp(client.ip(), 0).await?;
+                    let to = SocketAddr::new(client.ip(), port);
+                    let p = dgram.clone();
+                    senders.spawn(async move { Ok(load::udp_send(sock, to, id as u32, p).await) });
+                }
+            }
+        }
+        Mode::Raw => {
+            let raw = raw.as_ref().expect("raw port attached above");
+            if params.forward {
+                let c = RecvCounters::new(magic, params.streams, start);
+                raw.set_receiver(c.clone());
+                counters = Some(c);
+            }
+            if params.reverse {
+                let Some(IpAddr::V6(dst)) = params.client_raw_addr else {
+                    return Err("client sent no IPv6 address for raw mode".into());
+                };
+                for id in 0..params.streams {
+                    let (raw, p) = (raw.clone(), dgram.clone());
+                    let batch = params.batch;
+                    senders.spawn(async move { Ok(raw.send(dst, id, batch, p).await) });
+                }
+            }
+        }
+    }
+
+    let mut sent = collect(senders).await?;
+    sent.sort_by_key(|s| s.id);
+    if let Some(inflight) = &inflight {
+        inflight.stop();
+    }
+
+    // The client sends `Done` once it has stopped sending and finished receiving.
+    let client_sent = tokio::time::timeout_at(finish_deadline, proto::read_msg(ctrl))
+        .await
+        .map_err(|_| "timed out waiting for the client to finish")??;
+    let Msg::Done { sent: _ } = client_sent else {
+        return Err(proto::unexpected(&client_sent, "done").into());
+    };
+
+    let _ = stop_tx.send(true);
+    let tcp_received = collect(receivers).await?;
+    let mut received = match counters {
+        Some(c) => c.stats(),
+        None => tcp_received,
+    };
+    received.sort_by_key(|s| s.id);
+
+    let cpu = cpu.usage();
+    let metrics = match (metrics_start, net.metrics().await) {
+        (Some(a), Some(b)) => Some(metrics_delta(&a, &b)),
+        _ => None,
+    };
+
+    proto::write_frame(
+        ctrl,
+        &Msg::Results(Results {
+            received,
+            sent,
+            metrics,
+            cpu,
+        }),
+    )
+    .await?;
+
+    tracing::info!("test finished");
+    Ok(())
+}
+
+async fn collect(mut set: JoinSet<std::io::Result<StreamStats>>) -> Result<Vec<StreamStats>> {
+    let mut out = vec![];
+    while let Some(res) = set.join_next().await {
+        out.push(res??);
+    }
+    Ok(out)
+}

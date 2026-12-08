@@ -28,6 +28,7 @@ mod netstack_actor;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
+pub mod raw_overlay;
 mod registry;
 mod retained_bus;
 mod route_updater;
@@ -175,11 +176,11 @@ impl kameo::Actor for Runtime {
     }
 }
 
+#[cfg(feature = "metrics")]
 #[kameo::messages]
 impl Runtime {
     /// Returns a name->value snapshot of all metrics tracked by the runtime
     #[message]
-    #[cfg(feature = "metrics")]
     pub fn metrics_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
         self.env
             .metrics
@@ -193,6 +194,44 @@ impl Runtime {
                 )
             })
             .collect()
+    }
+}
+
+/// Attach a synthetic overlay transport to the dataplane, for benchmarks.
+///
+/// Inbound traffic for `inbound` (normally some of this node's own addresses) is routed to the new
+/// transport instead of the netstack. The override lasts for the lifetime of the runtime.
+#[derive(Debug, Clone)]
+pub struct AttachRawOverlay {
+    /// Prefixes whose inbound traffic goes to the new transport.
+    pub inbound: Vec<ipnet::IpNet>,
+}
+
+impl kameo::message::Message<AttachRawOverlay> for Runtime {
+    type Reply = Result<raw_overlay::RawOverlay, Error>;
+
+    async fn handle(
+        &mut self,
+        msg: AttachRawOverlay,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let (id, tx, rx) = self
+            .env
+            .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
+            .await?;
+
+        self.env
+            .ask::<route_updater::RouteUpdater, _>(
+                None,
+                route_updater::AddInboundOverride {
+                    prefixes: msg.inbound,
+                    transport: id,
+                },
+                true,
+            )
+            .await?;
+
+        Ok(raw_overlay::RawOverlay { id, tx, rx })
     }
 }
 

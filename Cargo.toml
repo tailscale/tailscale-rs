@@ -226,9 +226,11 @@ ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 ts_keys.workspace = true
 
 ts_logtail = { workspace = true, optional = true }
+ts_packet = { workspace = true, optional = true }
 
 axum = { version = "0.8", optional = true }
 bytes = { workspace = true, optional = true }
+ipnet = { workspace = true, optional = true }
 rand.workspace = true
 ratatui = { version = "0.30", optional = true }
 # exclude rsa to avoid https://rustsec.org/advisories/RUSTSEC-2023-0071
@@ -271,6 +273,8 @@ default = ["metrics"]
 axum = ["dep:axum"]
 ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
 metrics = ["ts_runtime/metrics", "ts_control/metrics", "dep:ts_logtail"]
+# Unstable hooks for in-process benchmarks (`tsperf`). Not a supported API.
+bench-hooks = ["dep:ts_packet", "dep:ipnet"]
 
 [[example]]
 name = "axum"

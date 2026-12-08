@@ -24,6 +24,11 @@ pub struct RouteUpdater {
     /// region.
     derp_transport_map: DerpTransportMap,
     best_paths: Arc<BestPathMap>,
+    /// This node's accepted routes, from the latest control update.
+    self_routes: Vec<ipnet::IpNet>,
+    /// Inbound routes that send traffic to an overlay transport other than the default one.
+    /// Applied after (so they take precedence over) [`Self::self_routes`].
+    inbound_overrides: Vec<(ipnet::IpNet, OverlayTransportId)>,
     env: Env,
 }
 
@@ -86,6 +91,31 @@ impl RouteUpdater {
         routes
     }
 
+    async fn publish_self_routes(&self) {
+        let mut out = ts_bart::Table::default();
+
+        for &accepted_route in &self.self_routes {
+            out.insert(
+                accepted_route,
+                InboundRouteAction::ToOverlay(self.default_overlay_transport),
+            );
+        }
+
+        for &(prefix, transport) in &self.inbound_overrides {
+            out.insert(prefix, InboundRouteAction::ToOverlay(transport));
+        }
+
+        if let Err(e) = self
+            .env
+            .publish(SelfRouteUpdate {
+                overlay_in_routes: Arc::new(out),
+            })
+            .await
+        {
+            tracing::error!(error = %e, "publishing self route update");
+        }
+    }
+
     async fn publish_peer_routes(&mut self) {
         let new_routes = self.build_peer_routes();
 
@@ -120,6 +150,8 @@ impl kameo::Actor for RouteUpdater {
             default_overlay_transport: default_transport,
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
+            self_routes: Default::default(),
+            inbound_overrides: Default::default(),
             env,
         })
     }
@@ -186,26 +218,31 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
             return;
         };
 
-        let mut out = ts_bart::Table::default();
-
         tracing::debug!(accepted_routes = ?node.accepted_routes, "populating accepted routes");
 
-        for &accepted_route in &node.accepted_routes {
-            out.insert(
-                accepted_route,
-                InboundRouteAction::ToOverlay(self.default_overlay_transport),
-            );
-        }
+        self.self_routes = node.accepted_routes.clone();
+        self.publish_self_routes().await;
+    }
+}
 
-        if let Err(e) = self
-            .env
-            .publish(SelfRouteUpdate {
-                overlay_in_routes: Arc::new(out),
-            })
-            .await
-        {
-            tracing::error!(error = %e, "publishing self route update");
-        }
+/// Route inbound traffic for `prefixes` to `transport` instead of the default overlay transport.
+///
+/// Used by benchmark hooks that attach a synthetic overlay transport; see
+/// [`crate::AttachRawOverlay`].
+pub struct AddInboundOverride {
+    pub prefixes: Vec<ipnet::IpNet>,
+    pub transport: OverlayTransportId,
+}
+
+impl Message<AddInboundOverride> for RouteUpdater {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: AddInboundOverride, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(prefixes = ?msg.prefixes, transport = ?msg.transport, "adding inbound route override");
+
+        self.inbound_overrides
+            .extend(msg.prefixes.into_iter().map(|p| (p, msg.transport)));
+        self.publish_self_routes().await;
     }
 }
 

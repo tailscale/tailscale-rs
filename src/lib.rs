@@ -372,6 +372,31 @@ impl Device {
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
     }
+
+    #[cfg(feature = "bench-hooks")]
+    #[doc(hidden)]
+    /// Experimental interface for internal benchmarks. It will change in the future.
+    ///
+    /// Attaches a synthetic overlay transport to the dataplane, bypassing the netstack. Inbound
+    /// traffic for the addresses in `inbound` is routed to it instead of the netstack, for as long
+    /// as the device runs. See [`bench::RawOverlayReceiver`] for how it must be handled.
+    pub async fn raw_overlay(&self, inbound: &[IpAddr]) -> Result<bench::RawOverlay, Error> {
+        self.runtime
+            .ask(ts_runtime::AttachRawOverlay {
+                inbound: inbound.iter().map(|&ip| ip.into()).collect(),
+            })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+}
+
+/// Unstable hooks for in-process benchmarks. Not a supported API.
+#[cfg(feature = "bench-hooks")]
+#[doc(hidden)]
+pub mod bench {
+    pub use ts_packet::PacketMut;
+    pub use ts_runtime::raw_overlay::{RawOverlay, RawOverlayReceiver, RawOverlaySender};
 }
 
 /// Command-channel-driven userspace network stack.
