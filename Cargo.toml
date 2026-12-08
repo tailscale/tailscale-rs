@@ -85,6 +85,7 @@ ipnet = { version = "2.12", default-features = false }
 jiff = { version = "1.1", default-features = false }
 kameo = "0.21"
 lazy_static = "1.5"
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 pin-project-lite = "0.2"
 proptest = "1"
 itertools = "0.15"
