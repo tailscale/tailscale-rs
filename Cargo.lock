@@ -5423,10 +5423,10 @@ dependencies = [
  "axum",
  "bytes",
  "cfg-if",
- "chrono",
  "clap",
  "include_dir",
  "itertools 0.15.0",
+ "jiff 1.1.0",
  "mime_guess",
  "rand 0.10.4",
  "ratatui",
@@ -6158,10 +6158,10 @@ name = "ts_control"
 version = "0.8.0"
 dependencies = [
  "bytes",
- "chrono",
  "futures-util",
  "gethostname",
  "ipnet",
+ "jiff 1.1.0",
  "lazy_static",
  "pin-project-lite",
  "serde",
@@ -6214,8 +6214,8 @@ name = "ts_control_serde"
 version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
- "chrono",
  "ipnet",
+ "jiff 1.1.0",
  "serde",
  "serde_json",
  "serde_repr",

@@ -64,7 +64,6 @@ blake2 = "0.10"
 bytes = "1"
 cfg-if = "1.0"
 chacha20poly1305 = "0.10"
-chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive"] }
 crypto_box = "0.9"
 divan = "0.1"
@@ -83,6 +82,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1"] }
 ipnet = { version = "2.12", default-features = false }
+jiff = { version = "1.1", default-features = false }
 kameo = "0.21"
 lazy_static = "1.5"
 pin-project-lite = "0.2"
@@ -236,9 +236,9 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", 
 [dev-dependencies]
 # Dependencies for examples
 clap = { workspace = true, features = ["derive", "env", "string"] }
-chrono.workspace = true
 include_dir = "0.7"
 itertools.workspace = true
+jiff.workspace = true
 mime_guess = "2.0"
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true, features = ["release_max_level_info"] }

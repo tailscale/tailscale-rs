@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::SocketAddr;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use ts_capabilityversion::CapabilityVersion;
 use ts_keys::{DiscoPublicKey, NodePublicKey};
@@ -63,7 +63,7 @@ pub struct MapRequest<'a> {
     /// If populated, the time at which the [`MapRequest::hardware_attestation_key_signature`] was
     /// created.
     #[serde_as(as = "serde_with::TimestampSeconds<i64>")]
-    pub hardware_attestation_key_signature_timestamp: Option<DateTime<Utc>>,
+    pub hardware_attestation_key_signature_timestamp: Option<Timestamp>,
 
     /// Whether or not this Tailscale node wants to receive multiple [`MapResponse`]s over the same
     /// HTTP connection, referred to as "long-polling" or a "map poll".
@@ -417,7 +417,7 @@ pub struct MapResponse<'a> {
 
     // --------------------------------------------------------------------------------------------
     /// The current timestamp according to the control server; otherwise, `None`.
-    pub control_time: Option<DateTime<Utc>>,
+    pub control_time: Option<Timestamp>,
 
     /// Encodes the control plane's view of Tailnet Key Authority (TKA) state.
     ///
@@ -498,10 +498,10 @@ pub struct PeerChange<'a> {
     /// If present, the node's online status changed.
     pub online: Option<bool>,
     /// If present, the node's last seen time changed.
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
 
     /// If present, the node's key expiry has changed to the new value.
-    pub key_expiry: Option<DateTime<Utc>>,
+    pub key_expiry: Option<Timestamp>,
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ ts_bitset.workspace = true
 ts_capabilityversion = { workspace = true, features = ["serde"] }
 ts_control_noise.workspace = true
 ts_control_serde.workspace = true
+ts_derp.workspace = true
 ts_dynbitset.workspace = true
 ts_http_util.workspace = true
 ts_keys.workspace = true
@@ -24,24 +25,23 @@ ts_packet.workspace = true
 ts_packetfilter.workspace = true
 ts_packetfilter_state.workspace = true
 ts_tls_util.workspace = true
-ts_derp.workspace = true
 
 # Unconditionally required dependencies.
 bytes.workspace = true
-chrono = { workspace = true, features = ["clock", "serde"] }
+futures-util.workspace = true
 gethostname.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
+jiff = { workspace = true, features = ["std"] }
 lazy_static.workspace = true
 pin-project-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util = { workspace = true, features = ["time"] }
 tracing.workspace = true
 url = { workspace = true, features = ["serde", "std"] }
 zerocopy.workspace = true
-futures-util = { workspace = true }
-tokio = { workspace = true }
 
 [features]
 # Allow derp connections to be made without verifying TLS certs. Only for use in tests.
