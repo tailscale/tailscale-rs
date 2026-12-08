@@ -15,6 +15,8 @@ Put changes for the upcoming release here!
   `Arc<Device>`.
 - Added (ts_netstack_smoltcp): support for explicitly half-closing and aborting TCP
   streams. [#525](https://github.com/tailscale/tailscale-rs/pull/525)
+- Fixed (ts_ffi): `ts_sockaddr_set_port` now sets the port; it previously assigned to a copy of the
+  address and left the argument unchanged.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
