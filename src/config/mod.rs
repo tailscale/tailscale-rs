@@ -196,6 +196,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            #[cfg(feature = "metrics")]
             export_metrics: true,
         }
     }
