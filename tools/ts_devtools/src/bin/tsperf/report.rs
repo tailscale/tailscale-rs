@@ -13,6 +13,8 @@ pub struct Report {
     pub server: SocketAddr,
     pub params: Params,
     pub kernel: bool,
+    /// Unix time the test started.
+    pub start_unix: f64,
     /// Whether the direct-path check passed; `None` if it didn't run.
     pub direct: Option<bool>,
     pub fwd_sent: Vec<StreamStats>,
@@ -183,6 +185,7 @@ impl Report {
 
         json!({
             "start": {
+                "timestamp": { "timesecs": self.start_unix as u64, "timesecs_f": self.start_unix },
                 "connecting_to": { "host": self.server.ip().to_string(), "port": self.server.port() },
                 "test_start": {
                     "protocol": p.mode.protocol_name(),

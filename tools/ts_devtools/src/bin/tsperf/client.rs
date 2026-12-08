@@ -147,6 +147,9 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     let cpu = CpuMark::now();
     proto::write_frame(&mut ctrl, &Msg::Start).await?;
     let start = Instant::now();
+    let start_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
     let deadline = start + Duration::from_secs_f64(args.time);
     let finish_deadline = deadline + FINISH_TIMEOUT;
 
@@ -266,6 +269,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         server,
         params,
         kernel: net.is_kernel(),
+        start_unix,
         direct,
         fwd_sent: sent,
         fwd_received: results.received,
