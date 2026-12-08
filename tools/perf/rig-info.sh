@@ -11,7 +11,7 @@
 set -u
 
 repo=.
-profile=${TSPERF_PROFILE:-faststrip}
+profile=${TSPERF_PROFILE:-profiling}
 features=${TSPERF_FEATURES:-default}
 
 while [[ $# -gt 0 ]]; do

@@ -25,8 +25,9 @@ For the performance project these support, see [docs/perf](perf/100g-overview.md
 
 - **Profile.** `cargo bench` uses the `bench` profile (`opt-level = 3`, `codegen-units = 1`, debug
   info kept), so benches don't need `--release`. Standalone bins like `udp_io` should be built with
-  `--profile faststrip` rather than `--release`: the `release` profile optimizes for size
-  (`opt-level = "s"`).
+  `--profile profiling` rather than `--release`: the `release` profile optimizes for size
+  (`opt-level = "s"`). `profiling` has the same codegen as `faststrip` but keeps symbols and line
+  tables, so panic backtraces and `perf report` can be decoded.
 - **Tracing is off.** The bench profile compiles tracing out, so benches print warnings with
   `eprintln!`.
 - **Divan benches.** Most benches use [divan](https://docs.rs/divan). Useful flags after `--`:
@@ -234,9 +235,9 @@ and a bounded pipe, where it hangs.
 
 **Run.**
 ```sh
-cargo build --profile faststrip -p ts_devtools --bin udp_io
-target/faststrip/udp_io -m all -d 3                     # loopback, 1200 B payloads
-target/faststrip/udp_io -m all -d 3 -s 8900 -b 7 --json
+cargo build --profile profiling -p ts_devtools --bin udp_io
+target/profiling/udp_io -m all -d 3                     # loopback, 1200 B payloads
+target/profiling/udp_io -m all -d 3 -s 8900 -b 7 --json
 # two hosts
 udp_io --mode recv -m gro --flows 4                                     # receiver
 udp_io --mode send -m gro --addr RX_IP:47000 --flows 4 -d 10            # sender
@@ -424,14 +425,14 @@ them.
 
 **Run.**
 ```sh
-cargo build --profile faststrip -p ts_devtools --bin tsperf
+cargo build --profile profiling -p ts_devtools --bin tsperf
 # Host B
-target/faststrip/tsperf server -c b_keys.json -k <auth-key> -H tsperf-b
+target/profiling/tsperf server -c b_keys.json -k <auth-key> -H tsperf-b
 # Host A
-target/faststrip/tsperf client -c a_keys.json -k <auth-key> -H tsperf-a tsperf-b -m raw -P 4 -t 30 --bidir -J
+target/profiling/tsperf client -c a_keys.json -k <auth-key> -H tsperf-a tsperf-b -m raw -P 4 -t 30 --bidir -J
 # Kernel sockets, for comparison with iperf3
-target/faststrip/tsperf --kernel server
-target/faststrip/tsperf --kernel client <host-b-ip> -P 32 --bidir -t 30 -J
+target/profiling/tsperf --kernel server
+target/profiling/tsperf --kernel client <host-b-ip> -P 32 --bidir -t 30 -J
 ```
 
 | Flag | Default |

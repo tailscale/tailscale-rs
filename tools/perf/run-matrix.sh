@@ -62,7 +62,7 @@ perf_secs=20
 # Shell fragments, expanded by the shell on each host. The tsperf commands run under `env` so
 # $remote_env's assignments still apply behind nohup and timeout.
 repo=${TSPERF_REPO:-'$HOME/src/tailscale/tailscale-rs.git'}
-profile=${TSPERF_PROFILE:-faststrip}
+profile=${TSPERF_PROFILE:-profiling}
 bin=${TSPERF_BIN:-"$repo/target/$profile/tsperf"}
 server_args=${TSPERF_SERVER_ARGS:-}
 client_args=${TSPERF_CLIENT_ARGS:-}

@@ -18,7 +18,7 @@ On both hosts:
 - `mpstat` (sysstat), `ethtool` and `perf` (only for `--perf`, with passwordless `sudo` unless
   `PERF_CMD` says otherwise), and `iperf3` for iperf3 runs.
 - A checkout at `TSPERF_REPO` with `tsperf` built:
-  `cargo build --profile faststrip -p ts_devtools --bin tsperf`.
+  `cargo build --profile profiling -p ts_devtools --bin tsperf`.
 - For tailscale-rs runs, a key file that is already authorized, or an auth key passed via
   `TSPERF_SERVER_ARGS` / `TSPERF_CLIENT_ARGS` (`-k ...`). The tailnet ACLs must allow TCP and UDP
   between the two nodes, over IPv4 and IPv6 (raw mode uses IPv6).
@@ -34,7 +34,7 @@ On the orchestrator: `bash`, `ssh` and `python3`.
 | `TSPERF_CLIENT`, `TSPERF_SERVER` | SSH targets of the hosts, or `local` | — |
 | `TSPERF_TARGET` | What the client connects to: the server's tailnet name for tsperf, or its IP for `--kernel` and iperf3 | — |
 | `TSPERF_REPO` | Checkout on the hosts (expanded by the remote shell) | `$HOME/src/tailscale/tailscale-rs.git` |
-| `TSPERF_PROFILE` | Cargo profile `tsperf` was built with | `faststrip` |
+| `TSPERF_PROFILE` | Cargo profile `tsperf` was built with | `profiling` |
 | `TSPERF_BIN` | `tsperf` binary on the hosts | `$TSPERF_REPO/target/$TSPERF_PROFILE/tsperf` |
 | `TSPERF_SERVER_ARGS` | Extra `tsperf server` arguments (key file, hostname, auth key) | — |
 | `TSPERF_CLIENT_ARGS` | Extra `tsperf client` arguments | — |
