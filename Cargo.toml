@@ -199,6 +199,13 @@ incremental = false
 strip = true
 inherits = "release"
 
+# faststrip's codegen, plus line tables and symbols for backtraces and `perf report`. Debug info
+# doesn't change the generated code; it only makes the binary bigger.
+[profile.profiling]
+inherits = "faststrip"
+debug = "line-tables-only"
+strip = false
+
 [package]
 name = "tailscale"
 version.workspace = true
