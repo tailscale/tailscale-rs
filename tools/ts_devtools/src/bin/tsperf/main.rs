@@ -194,6 +194,26 @@ pub fn metrics_delta(
         .collect()
 }
 
+/// How long any one step of setting up a test (connecting, exchanging parameters, opening a data
+/// stream) may take before the test fails. Without it, a lost connection setup hangs both ends
+/// forever, with no hint of where.
+pub const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run one setup step, failing with an error that names `step` if it takes longer than `timeout`.
+pub async fn setup_step<T, E>(
+    step: impl core::fmt::Display,
+    timeout: std::time::Duration,
+    fut: impl Future<Output = core::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: Into<Box<dyn core::error::Error + Send + Sync + 'static>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res.map_err(|e| format!("{step}: {}", e.into()).into()),
+        Err(_) => Err(format!("timed out after {timeout:?}: {step}").into()),
+    }
+}
+
 /// [`metrics_delta`] from `before` to the snapshot `after` resolves to, if both exist.
 pub async fn metrics_delta_at(
     before: &Option<BTreeMap<String, u64>>,
@@ -250,7 +270,15 @@ fn main() -> Result<()> {
                 let report = client::run(net.clone(), &c).await;
                 shutdown(net).await;
 
-                let report = report?;
+                let report = match report {
+                    Ok(r) => r,
+                    // Like iperf3, report a test that never ran as JSON with just the error.
+                    Err(e) if c.json => {
+                        println!("{}", serde_json::json!({ "error": e.to_string() }));
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 if c.json {
                     println!("{}", serde_json::to_string_pretty(&report.to_json())?);
                 } else {

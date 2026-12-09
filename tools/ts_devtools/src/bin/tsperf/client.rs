@@ -9,7 +9,7 @@ use std::{
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 
 use crate::{
-    ClientArgs, Result,
+    ClientArgs, Result, SETUP_TIMEOUT,
     cpu::CpuMark,
     load::{self, DatagramSend, Inflight, RecvCounters},
     metrics_delta, metrics_delta_at,
@@ -17,6 +17,7 @@ use crate::{
     proto::{self, Hello, Mode, Msg, Params, StreamStats},
     raw,
     report::Report,
+    setup_step,
 };
 
 /// How long after the deadline to keep waiting for TCP streams to finish.
@@ -46,8 +47,18 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     let server = resolve(&net, &args.server, args.port).await?;
     tracing::info!(%server, "connecting");
 
-    let mut ctrl = net.connect(server).await?;
-    proto::write_frame(&mut ctrl, &Hello::Control).await?;
+    let mut ctrl = setup_step(
+        "connecting to the server",
+        SETUP_TIMEOUT,
+        net.connect(server),
+    )
+    .await?;
+    setup_step(
+        "sending hello",
+        SETUP_TIMEOUT,
+        proto::write_frame(&mut ctrl, &Hello::Control),
+    )
+    .await?;
 
     let direct = match &net {
         Net::Ts(_) if !args.allow_derp => {
@@ -108,9 +119,20 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
             .collect::<std::io::Result<_>>()?,
         client_raw_addr: raw.as_ref().map(|r| r.addr.into()),
     };
-    proto::write_frame(&mut ctrl, &Msg::Params(params.clone())).await?;
+    setup_step(
+        "sending test parameters",
+        SETUP_TIMEOUT,
+        proto::write_frame(&mut ctrl, &Msg::Params(params.clone())),
+    )
+    .await?;
 
-    let (server_udp_ports, server_raw_addr) = match proto::read_msg(&mut ctrl).await? {
+    let ready = setup_step(
+        "waiting for the server to be ready",
+        SETUP_TIMEOUT,
+        proto::read_msg(&mut ctrl),
+    )
+    .await?;
+    let (server_udp_ports, server_raw_addr) = match ready {
         Msg::Ready {
             server_udp_ports,
             server_raw_addr,
@@ -127,16 +149,19 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
                 continue;
             }
             for stream in 0..args.streams {
-                let mut conn = net.connect(server).await?;
-                proto::write_frame(
-                    &mut conn,
-                    &Hello::Data {
+                let dir = if dir_reverse { "reverse" } else { "forward" };
+                let step = format!("opening {dir} data stream {stream}");
+                let conn = async {
+                    let mut conn = net.connect(server).await?;
+                    let hello = Hello::Data {
                         cookie,
                         stream,
                         reverse: dir_reverse,
-                    },
-                )
-                .await?;
+                    };
+                    proto::write_frame(&mut conn, &hello).await?;
+                    std::io::Result::Ok(conn)
+                };
+                let conn = setup_step(step, SETUP_TIMEOUT, conn).await?;
                 if dir_reverse {
                     rev_tcp.push((stream, conn));
                 } else {
@@ -146,9 +171,17 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         }
     }
 
-    let metrics_start = net.metrics().await;
+    let metrics_start = setup_step("reading metrics", SETUP_TIMEOUT, async {
+        Ok::<_, std::io::Error>(net.metrics().await)
+    })
+    .await?;
     let cpu = CpuMark::now();
-    proto::write_frame(&mut ctrl, &Msg::Start).await?;
+    setup_step(
+        "sending start",
+        SETUP_TIMEOUT,
+        proto::write_frame(&mut ctrl, &Msg::Start),
+    )
+    .await?;
     let start = Instant::now();
     let start_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,8 +392,12 @@ async fn wait_direct(net: &Net, ctrl: &mut BoxConn, timeout: Duration) -> Result
             .metrics()
             .await
             .ok_or("no metrics; can't check the path")?;
-        proto::write_frame(ctrl, &Msg::Ping).await?;
-        match proto::read_msg(ctrl).await? {
+        let pong = setup_step("pinging the server", SETUP_TIMEOUT, async {
+            proto::write_frame(ctrl, &Msg::Ping).await?;
+            proto::read_msg(ctrl).await
+        })
+        .await?;
+        match pong {
             Msg::Pong => {}
             other => return Err(proto::unexpected(&other, "pong").into()),
         }

@@ -15,13 +15,14 @@ use tokio::{
 };
 
 use crate::{
-    Result,
+    Result, SETUP_TIMEOUT,
     cpu::CpuMark,
     load::{self, DatagramSend, Inflight, RecvCounters},
     metrics_delta, metrics_delta_at,
     net::{BoxConn, Net},
     proto::{self, Hello, Mode, Msg, Params, Results, StreamStats},
     raw::{self, RawPort},
+    setup_step,
 };
 
 /// How long to wait for a test's TCP data streams to connect.
@@ -153,10 +154,24 @@ impl Drop for RawGuard<'_> {
 async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) -> Result<()> {
     let net = &state.net;
 
-    // Answer pings (the client's direct-path check) until the parameters arrive.
+    // Answer pings (the client's direct-path check) until the parameters arrive. The client pings
+    // every 200 ms while it checks, so a long gap means it's gone.
     let params: Params = loop {
-        match proto::read_msg(ctrl).await? {
-            Msg::Ping => proto::write_frame(ctrl, &Msg::Pong).await?,
+        let msg = setup_step(
+            "waiting for test parameters",
+            SETUP_TIMEOUT,
+            proto::read_msg(ctrl),
+        )
+        .await?;
+        match msg {
+            Msg::Ping => {
+                setup_step(
+                    "answering a ping",
+                    SETUP_TIMEOUT,
+                    proto::write_frame(ctrl, &Msg::Pong),
+                )
+                .await?
+            }
             Msg::Params(p) => break p,
             other => return Err(proto::unexpected(&other, "params").into()),
         }
@@ -186,19 +201,29 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         }
     }
 
-    proto::write_frame(
-        ctrl,
-        &Msg::Ready {
-            server_udp_ports: udp_socks
-                .iter()
-                .map(|s| s.local_port())
-                .collect::<std::io::Result<_>>()?,
-            server_raw_addr: raw.as_ref().map(|r| r.addr.into()),
-        },
+    let ready = Msg::Ready {
+        server_udp_ports: udp_socks
+            .iter()
+            .map(|s| s.local_port())
+            .collect::<std::io::Result<_>>()?,
+        server_raw_addr: raw.as_ref().map(|r| r.addr.into()),
+    };
+    setup_step(
+        "sending ready",
+        SETUP_TIMEOUT,
+        proto::write_frame(ctrl, &ready),
     )
     .await?;
 
-    match proto::read_msg(ctrl).await? {
+    // The client opens its TCP data streams before sending `Start`, each within SETUP_TIMEOUT.
+    // Allow for a few slow ones, but not for a hang.
+    let start = setup_step(
+        "waiting for the client to start",
+        SETUP_TIMEOUT * 2,
+        proto::read_msg(ctrl),
+    )
+    .await?;
+    match start {
         Msg::Start => {}
         other => return Err(proto::unexpected(&other, "start").into()),
     }
