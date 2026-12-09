@@ -122,19 +122,19 @@ the G2 fields:
   queue, not dropped. `fwd_late_pkts` and `rev_late_pkts` hold the counts, and `summary.md`
   shows them next to the loss.
 - **Stage loss (tailscale-rs only):** `fwd_stages` and `rev_stages` split each direction's
-  packets by where they stopped, as a % of the sender's direct underlay tx: `wire` (never read
-  from the receiver's socket: the network or the kernel's socket buffers), `queued` (read from
-  the socket but not yet taken by the dataplane), `dp` (dropped in the dataplane), and, for
-  datagram modes, `app` (reached the overlay but not the application: the netstack or the raw
-  sink). These come from the `.metrics_cutoff` snapshots, taken at the deadline plus the drain
-  time, so whatever is still queued at that point shows up as `queued`. Control-connection
-  packets are counted too, so values under about 0.1% are noise.
-- **CPU:** from `mpstat`, over the test window minus 2 s at each end. `*_cpu_avg_pct` is the
-  mean busy % across all cores, `*_cpu_max_core_pct` the busiest core's mean, and
-  `*_busy_vcpus` the sum of busy cores (16 = all 16 vCPUs saturated).
-- **`gbps_per_busy_vcpu`:** `total_gbps` ÷ the mean of the two hosts' busy vCPUs. Each host
-  handles the whole total (it sends one direction and receives the other), so this is Gbit/s
-  per busy vCPU per host. It's the main efficiency number.
+  packets by where they stopped, as a % of what the sender's dataplane routed to the direct
+  underlay:
+  - `egress`: dropped because the sender's underlay queue was full (`drop_egress_full`).
+  - `wire`: never read from the receiver's socket (the network or the kernel's socket buffers).
+  - `ingress`: dropped because the receiver's dataplane queue was full (`drop_ingress_full`).
+  - `queued`: read from the socket but not yet taken by the dataplane.
+  - `dp`: dropped in the dataplane.
+  - `app` (datagram modes): reached the overlay but not the application (the netstack or the raw
+    sink).
+
+  These come from the `.metrics_cutoff` snapshots, taken at the deadline plus the drain time, so
+  whatever is still queued at that point shows up as `queued`. Control-connection packets are
+  counted too, so values under about 0.1% are noise.
 - **Threads and memory:** from `pidstat`, for the `tsperf` or `iperf3` process.
   `*_top_threads` lists the four busiest threads' mean %CPU over the same window (`rt` is a
   tokio worker). `*_hot_threads` counts threads at 90% or more, and `*_rss_peak_mb` is the peak
@@ -147,7 +147,8 @@ the G2 fields:
 - **Status:** `ok`; `derp` if the D5 path guard tripped (`tsrs_network_underlay_tx_derp_pkts`
   moved on either host, exit 3); `partial` if the client failed partway through but still wrote
   JSON with what it had (`.error` says why; fields that needed the server's results are blank;
-  exit 4); `failed` if the client failed without usable JSON (exit 4).
+  exit 4); `failed` if the client failed without usable JSON, with its `.error` if it printed
+  one, such as a setup step that timed out (exit 4).
 
 The time window comes from the client JSON's `.start.timestamp.timesecs`, so the hosts' clocks
 need to agree to within a second or so (chrony is enough).

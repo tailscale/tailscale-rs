@@ -44,6 +44,8 @@ M_TX = "tsrs_network_underlay_tx_direct_pkts"
 M_SOCK_RX = "tsrs_direct_rx_pkts"
 M_DP_RX = "tsrs_network_underlay_rx_direct_pkts"
 M_TO_OVERLAY = "tsrs_network_to_overlay_pkts"
+M_INGRESS_DROP = "tsrs_network_drop_ingress_full"
+M_EGRESS_DROP = "tsrs_network_drop_egress_full"
 
 FIELDS = [
     "date", "label", "sha", "rig", "tool", "protocol", "kernel", "streams", "bidir", "mtu",
@@ -226,19 +228,29 @@ def parse_snmp(run_dir, side):
 
 
 def stages(sender, receiver, app_pkts):
-    """Where one direction's packets went, as a percentage of what the sender put on the wire.
+    """Where one direction's packets went, as a percentage of what the sender's dataplane routed
+    to the direct underlay.
 
+    egress: dropped because the sender's underlay queue was full (drop_egress_full).
     wire: sent but never read from the receiver's socket (network or kernel socket buffers).
-    queued: read from the socket but still waiting for the dataplane at the snapshot.
+    ingress: read from the socket but dropped because the receiver's dataplane queue was full
+    (drop_ingress_full).
+    queued: read from the socket and still waiting for the dataplane at the snapshot.
     dp: reached the dataplane but not the overlay (decrypt, replay, filters...).
     app: reached the overlay but not the application (netstack, or the raw sink). Datagram
-    modes only. Control-connection packets are counted too, so small values are noise.
+    modes only.
+
+    Control-connection, disco and DERP packets are counted in some of these too, so values under
+    about 0.1% are noise.
     """
     tx = sender.get(M_TX, 0)
     if not tx:
         return None
-    sock, dp, overlay = (receiver.get(k, 0) for k in (M_SOCK_RX, M_DP_RX, M_TO_OVERLAY))
-    out = [("wire", tx - sock), ("queued", sock - dp), ("dp", dp - overlay)]
+    egress = sender.get(M_EGRESS_DROP, 0)
+    sock, ingress, dp, overlay = (receiver.get(k, 0) for k in (M_SOCK_RX, M_INGRESS_DROP,
+                                                                 M_DP_RX, M_TO_OVERLAY))
+    out = [("egress", egress), ("wire", tx - egress - sock), ("ingress", ingress),
+           ("queued", sock - ingress - dp), ("dp", dp - overlay)]
     if app_pkts is not None:
         out.append(("app", overlay - app_pkts))
     return " ".join(f"{k}={100.0 * max(v, 0) / tx:.1f}%" for k, v in out)
