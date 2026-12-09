@@ -11,6 +11,7 @@
 //! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
 //! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
+//! | `TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS` | Most packets waiting for the dataplane from all underlays; more are dropped (`tsrs_network_drop_ingress_full`) | 8192 |
 //! | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer requested for the direct UDP underlay sockets, bytes (0 = OS default) | 7 MiB |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
@@ -27,6 +28,7 @@ const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
 const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
 const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
 const UNDERLAY_SOCKET_BUFFER: &str = "TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER";
+const UNDERLAY_INGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS";
 
 /// The netstack configuration the runtime uses when nothing is overridden.
 fn default_config() -> Config {
@@ -96,6 +98,16 @@ fn underlay_socket_buffer_size_from(get: impl Fn(&str) -> Option<String>) -> Opt
     (size > 0).then_some(size)
 }
 
+/// The dataplane's underlay ingress limit in packets, if overridden. `None` keeps the
+/// dataplane's default.
+pub(crate) fn underlay_ingress_limit() -> Option<usize> {
+    underlay_ingress_limit_from(|name| std::env::var(name).ok())
+}
+
+fn underlay_ingress_limit_from(get: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    parse_var(&get, UNDERLAY_INGRESS_PACKETS, 1..=1 << 24)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -163,5 +175,18 @@ mod tests {
         assert_eq!(underlay_buffer(Some("1048576")), Some(1 << 20));
         assert_eq!(underlay_buffer(Some("0")), None);
         assert_eq!(underlay_buffer(Some("huge")), default);
+    }
+
+    #[test]
+    fn underlay_ingress_packets() {
+        let limit = |value: &str| {
+            underlay_ingress_limit_from(|name| {
+                (name == UNDERLAY_INGRESS_PACKETS).then(|| value.to_string())
+            })
+        };
+        assert_eq!(underlay_ingress_limit_from(|_| None), None);
+        assert_eq!(limit("1024"), Some(1024));
+        assert_eq!(limit("0"), None);
+        assert_eq!(limit("lots"), None);
     }
 }

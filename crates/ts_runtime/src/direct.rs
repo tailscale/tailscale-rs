@@ -40,7 +40,7 @@ use tokio::net::UdpSocket;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
+use ts_dataplane::async_tokio::{ToUnderlay, UnderlayTx};
 use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -53,7 +53,7 @@ pub struct DirectActor {
     sock4: Arc<UdpSocket>,
     sock6: Option<Arc<UdpSocket>>,
 
-    tx: Tx<FromUnderlay>,
+    tx: UnderlayTx,
 
     stun_addr: Option<SocketAddr>,
     addrs_v4: Vec<Endpoint>,

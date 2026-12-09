@@ -18,6 +18,12 @@ Put changes for the upcoming release here!
   buffers, as the Go client does, so bursts of large packets aren't dropped. On Linux, processes
   with `CAP_NET_ADMIN` get the full size; others are capped at `net.core.rmem_max` /
   `net.core.wmem_max`, and a warning is logged if that's far below the request.
+- **Breaking** (ts_dataplane): packets from underlay transports to the async dataplane are now
+  bounded at 8192 waiting packets (`DataPlane::set_underlay_ingress_limit`). Beyond that they are
+  dropped and counted in the new `tsrs_network_drop_ingress_full` metric, instead of queueing
+  without limit, which let an overloaded node use gigabytes of memory and stall all traffic behind
+  the backlog. `DataPlane::new_underlay_transport` now returns an `UnderlayTx` instead of a plain
+  channel sender; its `send` has the same signature.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

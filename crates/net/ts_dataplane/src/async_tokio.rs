@@ -4,7 +4,10 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     ops::DerefMut,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
 };
 
 use tokio::sync::{Mutex, mpsc, watch};
@@ -49,6 +52,84 @@ pub type Tx<T> = mpsc::UnboundedSender<T>;
 /// Shorthand for a receiver channel.
 pub type Rx<T> = mpsc::UnboundedReceiver<T>;
 
+/// The default for [`DataPlane::set_underlay_ingress_limit`], in packets.
+///
+/// That's about 75 MB of 9000-byte packets, or 10 MB of 1280-byte ones. Enough to absorb bursts
+/// from several peers, without letting an overloaded dataplane buffer seconds of traffic.
+pub const DEFAULT_UNDERLAY_INGRESS_LIMIT: usize = 8192;
+
+/// Packet accounting shared by every [`UnderlayTx`] and the dataplane.
+#[derive(Debug)]
+struct IngressState {
+    /// Packets sent by underlays and not yet taken by the dataplane.
+    queued: AtomicUsize,
+    /// The most packets that may be queued.
+    limit: AtomicUsize,
+    /// Packets dropped because the queue was full, not yet added to the dataplane's metrics.
+    dropped: AtomicUsize,
+}
+
+impl IngressState {
+    /// Reserve room for up to `n` packets, returning how many fit.
+    fn reserve(&self, n: usize) -> usize {
+        let limit = self.limit.load(Ordering::Relaxed);
+        let mut fit = 0;
+        // Can't fail: the closure always returns `Some`.
+        let _ = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                fit = n.min(limit.saturating_sub(queued));
+                Some(queued + fit)
+            });
+        fit
+    }
+
+    /// Mark `n` packets as taken by the dataplane.
+    fn release(&self, n: usize) {
+        self.queued.fetch_sub(n, Ordering::Relaxed);
+    }
+}
+
+/// Send handle for packets entering the dataplane from an underlay transport.
+///
+/// Unlike a plain channel, this is bounded: once the dataplane has
+/// [`DataPlane::set_underlay_ingress_limit`] packets queued from all underlays, further packets
+/// are dropped and counted in the `drop_ingress_full` metric, like a full NIC ring. Without the
+/// bound, a dataplane that can't keep up buffers without limit, and everything behind the backlog
+/// (including disco and the control traffic of anything using the tunnel) stalls.
+#[derive(Debug, Clone)]
+pub struct UnderlayTx {
+    tx: Tx<FromUnderlay>,
+    state: Arc<IngressState>,
+}
+
+impl UnderlayTx {
+    /// Queue a batch of packets for the dataplane, dropping what doesn't fit.
+    ///
+    /// Fails only if the dataplane has gone away; dropped packets are not an error.
+    pub fn send(&self, msg: FromUnderlay) -> Result<(), mpsc::error::SendError<FromUnderlay>> {
+        let (id, ep, mut pkts) = msg;
+        let fit = self.state.reserve(pkts.len());
+        if fit < pkts.len() {
+            self.state
+                .dropped
+                .fetch_add(pkts.len() - fit, Ordering::Relaxed);
+            pkts.truncate(fit);
+        }
+        if pkts.is_empty() {
+            return if self.tx.is_closed() {
+                Err(mpsc::error::SendError((id, ep, pkts)))
+            } else {
+                Ok(())
+            };
+        }
+
+        self.tx
+            .send((id, ep, pkts))
+            .inspect_err(|_| self.state.release(fit))
+    }
+}
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
@@ -58,7 +139,11 @@ pub struct DataPlane {
 
     // These are the senders handed out in new_*_transport, just held here so we can clone them, we
     // never send to them.
-    underlay_down: Tx<FromUnderlay>,
+    underlay_down: UnderlayTx,
+
+    /// Accounting for packets from underlays, shared with every [`UnderlayTx`]. Outside the
+    /// mutexes, since `poll_state` is held while waiting for packets.
+    ingress: Arc<IngressState>,
     overlay_up: Tx<FromOverlay>,
 
     next_underlay_transport: AtomicU32,
@@ -110,7 +195,16 @@ impl DataPlane {
         watch::Receiver<ActivePeers>,
     ) {
         let (overlay_up, overlay_down) = mpsc::unbounded_channel();
-        let (underlay_down, underlay_up) = mpsc::unbounded_channel();
+        let (underlay_tx, underlay_up) = mpsc::unbounded_channel();
+        let ingress = Arc::new(IngressState {
+            queued: AtomicUsize::new(0),
+            limit: AtomicUsize::new(DEFAULT_UNDERLAY_INGRESS_LIMIT),
+            dropped: AtomicUsize::new(0),
+        });
+        let underlay_down = UnderlayTx {
+            tx: underlay_tx,
+            state: ingress.clone(),
+        };
 
         let (disco_tx, disco_rx) = mpsc::unbounded_channel();
         let (stun_tx, stun_rx) = mpsc::unbounded_channel();
@@ -120,6 +214,7 @@ impl DataPlane {
 
         let dp = Self {
             underlay_down,
+            ingress,
             overlay_up,
 
             next_overlay_transport: Default::default(),
@@ -151,7 +246,7 @@ impl DataPlane {
     /// (`ToUnderlay`) and send messages to the dataplane (`FromUnderlay`).
     pub async fn new_underlay_transport(
         &self,
-    ) -> (UnderlayTransportId, Rx<ToUnderlay>, Tx<FromUnderlay>) {
+    ) -> (UnderlayTransportId, Rx<ToUnderlay>, UnderlayTx) {
         let id = self
             .next_underlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -191,6 +286,14 @@ impl DataPlane {
         self.transports_changed.notify_waiters();
 
         (id, self.overlay_up.clone(), rx)
+    }
+
+    /// Set the most packets that may wait for the dataplane from all underlay transports combined.
+    /// Beyond that, incoming packets are dropped. See [`UnderlayTx`].
+    ///
+    /// Takes effect for new packets; anything already queued stays queued.
+    pub fn set_underlay_ingress_limit(&self, packets: usize) {
+        self.ingress.limit.store(packets, Ordering::Relaxed);
     }
 
     /// Send packets directly to an underlay transport by id.
@@ -250,7 +353,6 @@ impl DataPlane {
             let PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
-                ..
             } = &mut *poll_state;
 
             tokio::select! {
@@ -263,6 +365,7 @@ impl DataPlane {
 
                 underlay_pkts = underlay_up.recv() => {
                     let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
+                    self.ingress.release(underlay_pkts.len());
                     tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
 
                     SelectResult::UnderlayUp((id, ep, underlay_pkts))
@@ -283,6 +386,12 @@ impl DataPlane {
         };
 
         let mut core = self.core_state.lock().await;
+
+        // Drops happen in the underlays' tasks, which can't reach the metrics; collect them here.
+        let dropped = self.ingress.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            core.sync.metrics.drop_ingress_full.add(dropped);
+        }
 
         // To avoid cloning the active peer map repeatedly to compare it against the last state,
         // compare the length before and after processing packets. It can only grow unless a GC ran
@@ -409,5 +518,67 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_metrics::registry::MetricsRegistry;
+
+    use super::*;
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn drops(registry: &MetricsRegistry) -> u64 {
+        registry
+            .snapshot()
+            .points()
+            .iter()
+            .find(|p| registry.get_metric_name(p.id) == Some("tsrs_network_drop_ingress_full"))
+            .map_or(0, |p| p.value)
+    }
+
+    #[test]
+    fn underlay_ingress_is_bounded() {
+        block_on(async {
+            let registry = MetricsRegistry::default();
+            let (dp, _disco, _stun, _active) =
+                DataPlane::new(NodeKeyPair::random(), registry.register());
+            dp.set_underlay_ingress_limit(4);
+            let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+
+            let ep = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+            let batch = |n: usize| {
+                let pkts = (0..n).map(|_| PacketMut::from(vec![0u8; 32])).collect();
+                (id, ep.clone(), pkts)
+            };
+            let queued = || dp.ingress.queued.load(Ordering::Relaxed);
+
+            tx.send(batch(3)).unwrap();
+            // One of these fits; the rest, and all of the next batch, are dropped.
+            tx.send(batch(3)).unwrap();
+            tx.send(batch(2)).unwrap();
+            assert_eq!(queued(), 4);
+
+            // The dataplane takes the first batch, freeing its room, and records the drops.
+            dp.step().await;
+            assert_eq!(queued(), 1);
+            assert_eq!(drops(&registry), 4);
+
+            tx.send(batch(3)).unwrap();
+            assert_eq!(queued(), 4);
+            assert_eq!(dp.ingress.dropped.load(Ordering::Relaxed), 0);
+
+            // Once the dataplane is gone, sending fails even if nothing would fit.
+            drop(dp);
+            assert!(tx.send(batch(1)).is_err());
+            assert!(tx.send(batch(0)).is_err());
+        });
     }
 }

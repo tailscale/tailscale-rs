@@ -90,6 +90,9 @@ metric_set! {
         ///
         /// Queued packets are sent if the handshake completes, so these aren't necessarily lost.
         pub drop_queued_no_session: Counter,
+        /// Inbound packets dropped before processing because too many were already waiting for
+        /// the dataplane. See [`async_tokio::UnderlayTx`].
+        pub drop_ingress_full: Counter,
         /// Inbound packets rejected by the WireGuard replay window.
         pub drop_replay: Counter,
         /// Inbound packets that failed WireGuard decryption.
