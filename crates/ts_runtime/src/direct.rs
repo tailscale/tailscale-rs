@@ -225,6 +225,13 @@ impl DirectActor {
     }
 }
 
+/// Most datagrams [`udp_rx`] reads into one batch.
+///
+/// Without a cap, a socket that refills as fast as it's drained (a large kernel buffer and a fast
+/// sender) is never seen empty, so the batch grows without bound. That held millions of packets and
+/// gigabytes of memory in one batch, and starved the dataplane while it grew.
+const MAX_RX_BATCH: usize = 128;
+
 fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
     // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
     // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
@@ -238,18 +245,22 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
         let mut syscalls = 0;
         let mut bytes = 0;
 
-        // Batch receive: wait until any packets are available from the socket, then try
-        // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
-        {
+        // Batch receive: wait until any packets are available from the socket, then read until we
+        // exhaust the underlying buffer and see a wouldblock, or the batch is full.
+        let full = {
             let sock = sock.borrow();
             sock.readable().await?;
 
             loop {
+                if v.len() == MAX_RX_BATCH {
+                    break true;
+                }
+
                 syscalls += 1;
                 let (n, who) = match sock.try_recv_from(&mut buf) {
                     Ok((n, who)) => (n, who),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
+                        break false;
                     }
                     Err(e) => return Err(e),
                 };
@@ -258,6 +269,13 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
                 v.push((who, PacketMut::from(&buf[..n])));
             }
         };
+
+        // `try_recv_from` doesn't count against tokio's cooperative budget, and with packets still
+        // waiting `readable` returns at once, so this loop could otherwise run without yielding and
+        // starve tasks queued behind it on this worker (such as the dataplane).
+        if full {
+            tokio::task::yield_now().await;
+        }
 
         tracing::trace!(n_pkts = v.len(), "udp rx batch");
 
@@ -491,5 +509,46 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 panic!()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A socket with more datagrams waiting than fit in one batch is read in capped batches.
+    #[tokio::test]
+    async fn udp_rx_batches_are_capped() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Room for every datagram below even with stock sysctls, so the kernel doesn't drop any.
+        crate::sockbuf::configure(&rx, 1 << 20, "test");
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+
+        let total = MAX_RX_BATCH * 2 + 5;
+        for i in 0..total {
+            tx.send_to(&(i as u32).to_be_bytes(), to).unwrap();
+        }
+
+        let mut stream = Box::pin(udp_rx(rx));
+        let mut sizes = vec![];
+        // Read until the socket has been quiet for a moment; a hang here would mean the cap broke
+        // the stream.
+        while let Ok(Some(UdpRx(batch))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+        {
+            sizes.push(batch.unwrap().pkts);
+        }
+
+        assert_eq!(sizes.first(), Some(&MAX_RX_BATCH), "batches: {sizes:?}");
+        assert!(
+            sizes.iter().all(|&n| n <= MAX_RX_BATCH),
+            "batches: {sizes:?}"
+        );
+        // Some datagrams arrived after the first batch, so the stream kept reading.
+        assert!(
+            sizes.iter().sum::<usize>() > MAX_RX_BATCH,
+            "batches: {sizes:?}"
+        );
     }
 }
