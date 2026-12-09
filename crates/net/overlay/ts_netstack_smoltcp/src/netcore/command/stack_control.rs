@@ -1,7 +1,9 @@
 //! Commands that mutate network stack configuration.
 
 use alloc::vec::Vec;
-use core::net::IpAddr;
+use core::net::{IpAddr, SocketAddr};
+
+use smoltcp::socket::tcp;
 
 use crate::netcore::command;
 
@@ -20,10 +22,61 @@ pub enum Command {
         /// `iface-max-addr-count-*` (feature flag).
         new_ips: Vec<IpAddr>,
     },
+
+    /// Describe every TCP socket in the netstack, including ones the user has dropped that are
+    /// still closing. Meant for debugging stuck connections.
+    TcpSockets,
 }
 
 impl From<Command> for command::Command {
     fn from(command: Command) -> Self {
         command::Command::StackControl(command)
+    }
+}
+
+/// Responses to stack control [`Command`]s that return data.
+#[derive(Debug)]
+pub enum Response {
+    /// The netstack's TCP sockets; see [`Command::TcpSockets`].
+    TcpSockets(Vec<TcpSocketInfo>),
+}
+
+impl From<Response> for command::Response {
+    fn from(value: Response) -> Self {
+        command::Response::StackControl(value)
+    }
+}
+
+/// A snapshot of one TCP socket, for debugging.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TcpSocketInfo {
+    /// The local endpoint, if the socket has one (listeners don't).
+    pub local: Option<SocketAddr>,
+    /// The remote endpoint, if connected.
+    pub remote: Option<SocketAddr>,
+    /// The TCP state.
+    pub state: tcp::State,
+    /// Bytes queued to send, including any sent but not yet acknowledged.
+    pub send_queue: usize,
+    /// Bytes received and not yet read.
+    pub recv_queue: usize,
+    /// Whether the socket's user has closed it and the netstack is finishing the close.
+    pub closing: bool,
+}
+
+impl core::fmt::Display for TcpSocketInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let ep = |e: Option<SocketAddr>| e.map_or("-".into(), |e| alloc::format!("{e}"));
+        write!(
+            f,
+            "{} -> {} {}{} send_queue={} recv_queue={}",
+            ep(self.local),
+            ep(self.remote),
+            self.state,
+            if self.closing { " (closing)" } else { "" },
+            self.send_queue,
+            self.recv_queue
+        )
     }
 }

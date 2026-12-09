@@ -1,4 +1,7 @@
-use core::net::IpAddr;
+use alloc::vec::Vec;
+use core::net::{IpAddr, SocketAddr};
+
+use smoltcp::socket::{AnySocket, tcp};
 
 use crate::{
     netcore,
@@ -41,6 +44,19 @@ pub trait NetstackControl: HasChannel {
                 .to_ok()
         }
     }
+
+    /// Describe every TCP socket in the netstack, including closing ones. For debugging.
+    fn tcp_sockets(
+        &self,
+    ) -> impl Future<Output = Result<Vec<stack_control::TcpSocketInfo>, Error>> + Send {
+        let channel = self.command_channel();
+
+        async move {
+            let resp = netcore::request(channel, None, stack_control::Command::TcpSockets).await?;
+            let stack_control::Response::TcpSockets(sockets) = resp.try_into()?;
+            Ok(sockets)
+        }
+    }
 }
 
 impl<T> NetstackControl for T where T: HasChannel {}
@@ -60,6 +76,26 @@ impl Netstack {
                 }
 
                 Response::Ok
+            }
+
+            stack_control::Command::TcpSockets => {
+                let to_addr =
+                    |ep: smoltcp::wire::IpEndpoint| SocketAddr::new(ep.addr.into(), ep.port);
+                let sockets = self
+                    .socket_set
+                    .iter()
+                    .filter_map(|(handle, s)| Some((handle, tcp::Socket::downcast(s)?)))
+                    .map(|(handle, sock)| stack_control::TcpSocketInfo {
+                        local: sock.local_endpoint().map(to_addr),
+                        remote: sock.remote_endpoint().map(to_addr),
+                        state: sock.state(),
+                        send_queue: sock.send_queue(),
+                        recv_queue: sock.recv_queue(),
+                        closing: self.pending_tcp_closes.contains(&handle),
+                    })
+                    .collect::<Vec<_>>();
+
+                stack_control::Response::TcpSockets(sockets).into()
             }
         }
     }

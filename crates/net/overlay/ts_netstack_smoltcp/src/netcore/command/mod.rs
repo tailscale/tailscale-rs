@@ -83,6 +83,8 @@ pub enum Response {
     TcpStream(tcp::stream::Response),
     /// Responses for raw sockets.
     Raw(raw::Response),
+    /// Responses for stack control commands that return data.
+    StackControl(stack_control::Response),
 }
 
 macro_rules! impl_try_from {
@@ -105,6 +107,7 @@ impl_try_from!(udp::Response, Udp);
 impl_try_from!(raw::Response, Raw);
 impl_try_from!(tcp::stream::Response, TcpStream);
 impl_try_from!(tcp::listen::Response, TcpListen);
+impl_try_from!(stack_control::Response, StackControl);
 
 impl Response {
     /// Check if this response is the `Ok` variant, returning an error if not.

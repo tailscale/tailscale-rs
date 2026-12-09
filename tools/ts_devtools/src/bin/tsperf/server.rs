@@ -335,12 +335,18 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         Ok(Err(e)) => return Err(e.into()),
         Err(_) => {
             tracing::warn!("timed out waiting for the client to finish; sending partial results");
+            net.dump_tcp_sockets("the client never finished").await;
             Some("server timed out waiting for the client to finish".to_string())
         }
     };
 
     let _ = stop_tx.send(true);
     let tcp_received = collect(receivers).await?;
+    // TCP receivers only run this long if a stream never saw EOF. (If `Done` never came, the
+    // sockets were already dumped above.)
+    if params.mode == Mode::Tcp && error.is_none() && Instant::now() >= finish_deadline {
+        net.dump_tcp_sockets("a tcp receive never saw EOF").await;
+    }
     let mut received = match counters {
         Some(c) => c.stats(),
         None => tcp_received,

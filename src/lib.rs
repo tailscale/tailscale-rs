@@ -398,12 +398,25 @@ impl Device {
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
     }
+
+    #[cfg(feature = "bench-hooks")]
+    #[doc(hidden)]
+    /// Experimental interface for internal benchmarks. It will change in the future.
+    ///
+    /// Describes every TCP socket in the netstack, including ones that have been dropped and are
+    /// still closing, for debugging stuck connections.
+    pub async fn tcp_sockets(&self) -> Result<Vec<bench::TcpSocketInfo>, Error> {
+        use ts_netstack_smoltcp::netcore::NetstackControl;
+
+        self.channel.tcp_sockets().await.map_err(Into::into)
+    }
 }
 
 /// Unstable hooks for in-process benchmarks. Not a supported API.
 #[cfg(feature = "bench-hooks")]
 #[doc(hidden)]
 pub mod bench {
+    pub use ts_netstack_smoltcp::netcore::stack_control::TcpSocketInfo;
     pub use ts_packet::PacketMut;
     pub use ts_runtime::raw_overlay::{RawOverlay, RawOverlayReceiver, RawOverlaySender};
 }

@@ -117,6 +117,24 @@ impl Net {
         })
     }
 
+    /// Log every TCP socket in the netstack (tailscale-rs only), including closing ones, to
+    /// debug a connection that `why` says is stuck. Logging them all, on both ends, lets the two
+    /// ends of a connection be matched up by address.
+    pub async fn dump_tcp_sockets(&self, why: &str) {
+        let Some(dev) = self.device() else {
+            return;
+        };
+        match dev.tcp_sockets().await {
+            Ok(sockets) => {
+                tracing::warn!(why, n = sockets.len(), "netstack tcp sockets");
+                for s in sockets {
+                    tracing::warn!(why, "tcp socket: {s}");
+                }
+            }
+            Err(e) => tracing::warn!(why, error = %e, "listing netstack tcp sockets"),
+        }
+    }
+
     pub async fn metrics(&self) -> Option<BTreeMap<String, u64>> {
         match self {
             Net::Kernel => None,

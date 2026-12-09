@@ -272,6 +272,10 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     }
 
     let mut received = collect(tcp_receivers).await?;
+    // TCP receivers only run this long if a stream never saw EOF.
+    if mode == Mode::Tcp && Instant::now() >= finish_deadline {
+        net.dump_tcp_sockets("a tcp receive never saw EOF").await;
+    }
     if mode.is_datagram() {
         // Give stragglers time to arrive, on both sides: the server stops counting once it gets
         // our `Done`.
