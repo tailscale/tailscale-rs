@@ -8,6 +8,7 @@ use std::{
 };
 
 use tokio::{
+    io::AsyncReadExt,
     sync::{OnceCell, mpsc, watch},
     task::JoinSet,
     time::Instant,
@@ -28,6 +29,9 @@ const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long after the deadline to keep waiting for TCP streams or the client's `Done`.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for the client to close the control connection after sending results.
+const RESULTS_LINGER: Duration = Duration::from_secs(5);
 
 type DataConn = (u32, bool, BoxConn);
 
@@ -329,6 +333,15 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         }),
     )
     .await?;
+
+    // Writes complete once the netstack has buffered them, not once they're delivered, and a
+    // one-off server shuts the device down as soon as we return. Wait for the client to hang up
+    // (it does so after reading the results) so they actually reach it.
+    let mut buf = [0u8; 64];
+    let _ = tokio::time::timeout(RESULTS_LINGER, async {
+        while ctrl.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    })
+    .await;
 
     tracing::info!("test finished");
     Ok(())
