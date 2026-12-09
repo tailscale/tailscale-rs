@@ -32,7 +32,8 @@ use futures::Stream;
 use futures_util::StreamExt;
 use itertools::Itertools;
 use kameo::{
-    actor::ActorRef,
+    actor::{ActorRef, WeakActorRef},
+    error::ActorStopReason,
     message::{Context, Message, StreamMessage},
 };
 use tokio::net::UdpSocket;
@@ -186,6 +187,15 @@ impl kameo::Actor for DirectActor {
             reachable: Default::default(),
             tx,
         })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        reason: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        tracing::warn!(transport_id = ?self.transport_id, ?reason, "direct actor stopped");
+        Ok(())
     }
 }
 

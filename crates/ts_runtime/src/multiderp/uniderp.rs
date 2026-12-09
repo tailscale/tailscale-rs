@@ -1,4 +1,5 @@
 use std::{
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -128,8 +129,15 @@ impl kameo::Actor for Uniderp {
     async fn on_stop(
         &mut self,
         _: WeakActorRef<Self>,
-        _: ActorStopReason,
+        reason: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        tracing::warn!(
+            region_id = %self.runner_state.region_id,
+            transport_id = ?self.transport_id,
+            ?reason,
+            "uniderp stopped"
+        );
+
         self.env
             .tell::<Multiderp, _>(
                 None,
@@ -224,15 +232,26 @@ impl Runner {
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
+        // A closed transport queue means the dataplane is gone; stop rather than reconnecting
+        // in a tight loop.
         loop {
-            let pending = self.wait_for_activity().await;
+            let ControlFlow::Continue(pending) = self.wait_for_activity().await else {
+                break;
+            };
             let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            if self.run_transport(transport).await?.is_break() {
+                break;
+            }
         }
+
+        tracing::warn!("transport queue closed, stopping derp runner");
+        Ok(())
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(
+        &mut self,
+    ) -> ControlFlow<(), Option<(DynEndpoint, Vec<PacketMut>)>> {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
         let mut from_dataplane = self.from_dataplane.lock().await;
@@ -244,13 +263,17 @@ impl Runner {
                 },
 
                 from_net = from_dataplane.recv() => {
+                    let Some(from_net) = from_net else {
+                        return ControlFlow::Break(());
+                    };
+
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    return ControlFlow::Continue(Some(from_net));
                 }
             }
         }
 
-        None
+        ControlFlow::Continue(None)
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -274,7 +297,7 @@ impl Runner {
     async fn run_transport(
         &mut self,
         transport: impl UnderlayTransport<Error = ts_derp::Error>,
-    ) -> Result<(), ts_derp::Error> {
+    ) -> Result<ControlFlow<()>, ts_derp::Error> {
         let mut last_activity = Instant::now();
         let mut from_dataplane = self.from_dataplane.lock().await;
 
@@ -305,8 +328,7 @@ impl Runner {
                     last_activity = Instant::now();
 
                     let Some((ep, pkts)) = from_net else {
-                        tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        return Ok(ControlFlow::Break(()));
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
@@ -317,7 +339,7 @@ impl Runner {
                 _ = option_timeout(inactivity_timeout) => {
                     if !*self.home_derp_rx.borrow_and_update() {
                         tracing::trace!(parent: &span, "timed out and not home derp, closing derp conn");
-                        return Ok(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                 },
 
