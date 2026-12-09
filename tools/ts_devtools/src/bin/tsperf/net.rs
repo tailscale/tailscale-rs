@@ -105,6 +105,18 @@ impl Net {
     }
 
     /// Snapshot of the runtime's metrics. `None` in kernel mode.
+    /// Snapshot the metrics at `at`, in the background.
+    pub fn metrics_at(
+        &self,
+        at: tokio::time::Instant,
+    ) -> tokio::task::JoinHandle<Option<BTreeMap<String, u64>>> {
+        let net = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at).await;
+            net.metrics().await
+        })
+    }
+
     pub async fn metrics(&self) -> Option<BTreeMap<String, u64>> {
         match self {
             Net::Kernel => None,

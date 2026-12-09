@@ -34,6 +34,10 @@ const PACING_SLACK: Duration = Duration::from_millis(1);
 /// How often the in-flight limiter re-reads the runtime's metrics.
 const INFLIGHT_POLL: Duration = Duration::from_millis(1);
 
+/// After the deadline, how long datagram receivers keep counting stragglers. Packets that arrive
+/// later are counted as late, not received: they were queued somewhere, not delivered in time.
+pub const DRAIN: Duration = Duration::from_secs(1);
+
 /// Datagram senders yield to the scheduler at least this often.
 const YIELD_EVERY: u64 = 64;
 
@@ -184,6 +188,8 @@ impl Drop for Inflight {
 pub struct RecvCounters {
     magic: u32,
     start: Instant,
+    /// Packets arriving after this are late.
+    cutoff: Instant,
     streams: Vec<StreamCounter>,
 }
 
@@ -191,15 +197,18 @@ pub struct RecvCounters {
 struct StreamCounter {
     packets: AtomicU64,
     bytes: AtomicU64,
-    /// Nanoseconds from `start` to the latest packet.
+    /// Nanoseconds from `start` to the latest packet that wasn't late.
     last_ns: AtomicU64,
+    late_packets: AtomicU64,
 }
 
 impl RecvCounters {
-    pub fn new(magic: u32, streams: u32, start: Instant) -> Arc<Self> {
+    /// Counters for a test that starts at `start` and stops sending at `deadline`.
+    pub fn new(magic: u32, streams: u32, start: Instant, deadline: Instant) -> Arc<Self> {
         Arc::new(Self {
             magic,
             start,
+            cutoff: deadline + DRAIN,
             streams: (0..streams).map(|_| StreamCounter::default()).collect(),
         })
     }
@@ -215,6 +224,11 @@ impl RecvCounters {
         let Some(c) = self.streams.get(stream as usize) else {
             return false;
         };
+
+        if now > self.cutoff {
+            c.late_packets.fetch_add(1, Relaxed);
+            return true;
+        }
 
         c.packets.fetch_add(1, Relaxed);
         c.bytes.fetch_add(payload.len() as u64, Relaxed);
@@ -233,6 +247,7 @@ impl RecvCounters {
                 packets: c.packets.load(Relaxed),
                 errors: 0,
                 seconds: c.last_ns.load(Relaxed) as f64 / 1e9,
+                late_packets: c.late_packets.load(Relaxed),
             })
             .collect()
     }
@@ -397,5 +412,32 @@ pub async fn udp_recv(sock: Udp, counters: Arc<RecvCounters>, mut stop: watch::R
             },
             _ = stop.changed() => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_packets_are_not_received() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let c = RecvCounters::new(7, 1, start, deadline);
+        let mut pkt = [FILL; 100];
+        write_header(&mut pkt, 7, 0, 0);
+
+        assert!(c.record(&pkt, start + Duration::from_secs(5)));
+        assert!(c.record(&pkt, deadline + DRAIN));
+        assert!(c.record(&pkt, deadline + DRAIN + Duration::from_millis(1)));
+        // Other tests' packets aren't counted at all.
+        write_header(&mut pkt, 8, 0, 0);
+        assert!(!c.record(&pkt, start));
+
+        let [s] = c.stats()[..] else {
+            panic!("expected one stream")
+        };
+        assert_eq!((s.packets, s.bytes, s.late_packets), (2, 200, 1));
+        assert_eq!(s.seconds, (deadline + DRAIN - start).as_secs_f64());
     }
 }

@@ -18,7 +18,7 @@ use crate::{
     Result,
     cpu::CpuMark,
     load::{self, DatagramSend, Inflight, RecvCounters},
-    metrics_delta,
+    metrics_delta, metrics_delta_at,
     net::{BoxConn, Net},
     proto::{self, Hello, Mode, Msg, Params, Results, StreamStats},
     raw::{self, RawPort},
@@ -208,6 +208,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     let start = Instant::now();
     let deadline = start + Duration::from_secs_f64(params.duration_secs);
     let finish_deadline = deadline + FINISH_TIMEOUT;
+    let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
 
     let mut receivers: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
     let mut senders: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
@@ -252,7 +253,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         }
         Mode::Udp => {
             if params.forward {
-                let c = RecvCounters::new(magic, params.streams, start);
+                let c = RecvCounters::new(magic, params.streams, start, deadline);
                 for sock in udp_socks {
                     let (c, stop) = (c.clone(), stop_rx.clone());
                     receivers.spawn(async move {
@@ -277,7 +278,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         Mode::Raw => {
             let raw = raw.as_ref().expect("raw port attached above");
             if params.forward {
-                let c = RecvCounters::new(magic, params.streams, start);
+                let c = RecvCounters::new(magic, params.streams, start, deadline);
                 raw.set_receiver(c.clone());
                 counters = Some(c);
             }
@@ -317,6 +318,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     received.sort_by_key(|s| s.id);
 
     let cpu = cpu.usage();
+    let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
     let metrics = match (metrics_start, net.metrics().await) {
         (Some(a), Some(b)) => Some(metrics_delta(&a, &b)),
         _ => None,
@@ -328,6 +330,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             received,
             sent,
             metrics,
+            metrics_cutoff,
             cpu,
             settings: crate::settings(),
         }),

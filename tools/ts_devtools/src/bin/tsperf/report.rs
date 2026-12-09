@@ -25,6 +25,8 @@ pub struct Report {
     pub remote_cpu: Option<CpuUsage>,
     pub local_metrics: Option<BTreeMap<String, u64>>,
     pub remote_metrics: Option<BTreeMap<String, u64>>,
+    pub local_metrics_cutoff: Option<BTreeMap<String, u64>>,
+    pub remote_metrics_cutoff: Option<BTreeMap<String, u64>>,
     pub local_settings: BTreeMap<String, String>,
     pub remote_settings: BTreeMap<String, String>,
 }
@@ -36,6 +38,7 @@ struct Sum {
     packets: u64,
     errors: u64,
     seconds: f64,
+    late_packets: u64,
 }
 
 impl Sum {
@@ -45,6 +48,7 @@ impl Sum {
             packets: acc.packets + s.packets,
             errors: acc.errors + s.errors,
             seconds: acc.seconds.max(s.seconds),
+            late_packets: acc.late_packets + s.late_packets,
         })
     }
 
@@ -65,6 +69,7 @@ struct Direction<'a> {
 }
 
 impl Direction<'_> {
+    /// Packets sent but not received in time. This includes late packets.
     fn lost(&self) -> (u64, f64) {
         let (sent, recv) = (Sum::of(self.sent).packets, Sum::of(self.received).packets);
         let lost = sent.saturating_sub(recv);
@@ -120,6 +125,7 @@ impl Report {
                 let (lost, pct) = d.lost();
                 v["lost_packets"] = lost.into();
                 v["lost_percent"] = pct.into();
+                v["late_packets"] = s.late_packets.into();
             }
         }
         v
@@ -135,6 +141,7 @@ impl Report {
             });
             if self.datagram() {
                 v["packets"] = s.packets.into();
+                v["late_packets"] = s.late_packets.into();
             }
             v
         };
@@ -212,6 +219,12 @@ impl Report {
                 "local": self.local_metrics,
                 "remote": self.remote_metrics,
             },
+            // The same deltas, but only up to the deadline plus the drain time, so anything
+            // still queued when the test ends shows up as a gap between stages.
+            "metrics_cutoff": {
+                "local": self.local_metrics_cutoff,
+                "remote": self.remote_metrics_cutoff,
+            },
         })
     }
 
@@ -246,6 +259,9 @@ impl Report {
                     " | {} pkts sent, {} received, {lost} lost ({pct:.2}%)",
                     s.packets, r.packets
                 );
+                if r.late_packets > 0 {
+                    print!(", {} of them late", r.late_packets);
+                }
                 if s.errors > 0 {
                     print!(", {} send errors", s.errors);
                 }

@@ -96,6 +96,10 @@ pub struct StreamStats {
     pub errors: u64,
     /// From the start of the test to the last byte sent or received.
     pub seconds: f64,
+    /// Datagrams that arrived after the deadline plus [`crate::load::DRAIN`]. They aren't in
+    /// `packets` or `bytes`, and count as lost.
+    #[serde(default)]
+    pub late_packets: u64,
 }
 
 /// End-of-test results, sent by the server.
@@ -107,6 +111,10 @@ pub struct Results {
     pub sent: Vec<StreamStats>,
     /// Server metrics delta over the test (tailscale-rs mode only).
     pub metrics: Option<BTreeMap<String, u64>>,
+    /// Server metrics delta from the start to the deadline plus [`crate::load::DRAIN`]. Unlike
+    /// `metrics`, this excludes anything still queued at the end of the test.
+    #[serde(default)]
+    pub metrics_cutoff: Option<BTreeMap<String, u64>>,
     pub cpu: Option<CpuUsage>,
     /// The server's benchmark settings; see [`crate::settings`].
     #[serde(default)]

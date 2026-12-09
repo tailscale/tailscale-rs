@@ -12,15 +12,12 @@ use crate::{
     ClientArgs, Result,
     cpu::CpuMark,
     load::{self, DatagramSend, Inflight, RecvCounters},
-    metrics_delta,
+    metrics_delta, metrics_delta_at,
     net::{BoxConn, Net},
     proto::{self, Hello, Mode, Msg, Params, StreamStats},
     raw,
     report::Report,
 };
-
-/// After the deadline, how long datagram receivers keep counting stragglers.
-const DRAIN: Duration = Duration::from_secs(1);
 
 /// How long after the deadline to keep waiting for TCP streams or the server's results.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,6 +149,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         .map_or(0.0, |d| d.as_secs_f64());
     let deadline = start + Duration::from_secs_f64(args.time);
     let finish_deadline = deadline + FINISH_TIMEOUT;
+    let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
 
     let inflight = match mode {
         Mode::Tcp => None,
@@ -202,7 +200,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
                 }
             }
             if reverse {
-                let c = RecvCounters::new(magic, args.streams, start);
+                let c = RecvCounters::new(magic, args.streams, start, deadline);
                 for sock in rev_udp {
                     udp_receivers.spawn(load::udp_recv(sock, c.clone(), stop_rx.clone()));
                 }
@@ -212,7 +210,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         Mode::Raw => {
             let raw = raw.as_ref().expect("raw port attached above");
             if reverse {
-                let c = RecvCounters::new(magic, args.streams, start);
+                let c = RecvCounters::new(magic, args.streams, start, deadline);
                 raw.set_receiver(c.clone());
                 counters = Some(c);
             }
@@ -238,7 +236,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     if mode.is_datagram() {
         // Give stragglers time to arrive, on both sides: the server stops counting once it gets
         // our `Done`.
-        tokio::time::sleep_until(deadline + DRAIN).await;
+        tokio::time::sleep_until(deadline + load::DRAIN).await;
     }
     if let Some(c) = &counters {
         let _ = stop_tx.send(true);
@@ -251,6 +249,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     received.sort_by_key(|s| s.id);
 
     let cpu = cpu.usage();
+    let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
     let metrics = match (metrics_start, net.metrics().await) {
         (Some(a), Some(b)) => Some(metrics_delta(&a, &b)),
         _ => None,
@@ -279,6 +278,8 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         remote_cpu: results.cpu,
         local_metrics: metrics,
         remote_metrics: results.metrics,
+        local_metrics_cutoff: metrics_cutoff,
+        remote_metrics_cutoff: results.metrics_cutoff,
         local_settings: crate::settings(),
         remote_settings: results.settings,
     })

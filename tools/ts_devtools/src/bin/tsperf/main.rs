@@ -194,6 +194,15 @@ pub fn metrics_delta(
         .collect()
 }
 
+/// [`metrics_delta`] from `before` to the snapshot `after` resolves to, if both exist.
+pub async fn metrics_delta_at(
+    before: &Option<BTreeMap<String, u64>>,
+    after: tokio::task::JoinHandle<Option<BTreeMap<String, u64>>>,
+) -> Option<BTreeMap<String, u64>> {
+    let after = after.await.ok().flatten()?;
+    Some(metrics_delta(before.as_ref()?, &after))
+}
+
 /// Start tailscale-rs, or not with `--kernel`.
 async fn connect(kernel: bool, common: &ts_cli_util::CommonArgs) -> Result<Net> {
     if kernel {
