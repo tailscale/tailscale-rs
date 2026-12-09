@@ -145,7 +145,9 @@ the G2 fields:
 - **ENA:** deltas of the `*_allowance_exceeded` counters on each host. Anything nonzero means
   AWS shaped the traffic, and the run says more about the instance than about the software.
 - **Status:** `ok`; `derp` if the D5 path guard tripped (`tsrs_network_underlay_tx_derp_pkts`
-  moved on either host, exit 3); `failed` if the client failed (exit 4).
+  moved on either host, exit 3); `partial` if the client failed partway through but still wrote
+  JSON with what it had (`.error` says why; fields that needed the server's results are blank;
+  exit 4); `failed` if the client failed without usable JSON (exit 4).
 
 The time window comes from the client JSON's `.start.timestamp.timesecs`, so the hosts' clocks
 need to agree to within a second or so (chrony is enough).

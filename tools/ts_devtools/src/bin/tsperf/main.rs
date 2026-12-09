@@ -256,7 +256,11 @@ fn main() -> Result<()> {
                 } else {
                     report.print_text();
                 }
-                Ok(())
+                // Like iperf3, a failed test still prints what it has, then exits nonzero.
+                match report.error {
+                    Some(e) => Err(e.into()),
+                    None => Ok(()),
+                }
             }
         }
     })

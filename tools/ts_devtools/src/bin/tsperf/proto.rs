@@ -119,6 +119,9 @@ pub struct Results {
     /// The server's benchmark settings; see [`crate::settings`].
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
+    /// Set if the server's side of the test didn't finish cleanly; the rest is what it has.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Messages on the control connection, after the [`Hello`].

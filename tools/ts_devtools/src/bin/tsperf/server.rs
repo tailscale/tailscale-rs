@@ -301,12 +301,17 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         inflight.stop();
     }
 
-    // The client sends `Done` once it has stopped sending and finished receiving.
-    let client_sent = tokio::time::timeout_at(finish_deadline, proto::read_msg(ctrl))
-        .await
-        .map_err(|_| "timed out waiting for the client to finish")??;
-    let Msg::Done { sent: _ } = client_sent else {
-        return Err(proto::unexpected(&client_sent, "done").into());
+    // The client sends `Done` once it has stopped sending and finished receiving. If it doesn't
+    // (say the control connection is stuck behind a backlog), report what we have anyway: the
+    // client may still be listening.
+    let error = match tokio::time::timeout_at(finish_deadline, proto::read_msg(ctrl)).await {
+        Ok(Ok(Msg::Done { sent: _ })) => None,
+        Ok(Ok(other)) => return Err(proto::unexpected(&other, "done").into()),
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => {
+            tracing::warn!("timed out waiting for the client to finish; sending partial results");
+            Some("server timed out waiting for the client to finish".to_string())
+        }
     };
 
     let _ = stop_tx.send(true);
@@ -333,6 +338,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             metrics_cutoff,
             cpu,
             settings: crate::settings(),
+            error,
         }),
     )
     .await?;

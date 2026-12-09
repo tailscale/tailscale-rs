@@ -18,8 +18,10 @@ pub struct Report {
     /// Whether the direct-path check passed; `None` if it didn't run.
     pub direct: Option<bool>,
     pub fwd_sent: Vec<StreamStats>,
-    pub fwd_received: Vec<StreamStats>,
-    pub rev_sent: Vec<StreamStats>,
+    /// From the server's results; `None` if they never arrived.
+    pub fwd_received: Option<Vec<StreamStats>>,
+    /// From the server's results; `None` if they never arrived.
+    pub rev_sent: Option<Vec<StreamStats>>,
     pub rev_received: Vec<StreamStats>,
     pub local_cpu: Option<CpuUsage>,
     pub remote_cpu: Option<CpuUsage>,
@@ -29,6 +31,8 @@ pub struct Report {
     pub remote_metrics_cutoff: Option<BTreeMap<String, u64>>,
     pub local_settings: BTreeMap<String, String>,
     pub remote_settings: BTreeMap<String, String>,
+    /// Why the test didn't finish cleanly, if it didn't. The report then has only what arrived.
+    pub error: Option<String>,
 }
 
 /// Totals for one side of one direction.
@@ -61,24 +65,25 @@ impl Sum {
     }
 }
 
-/// One direction of a test: what was sent and what arrived.
+/// One direction of a test: what was sent and what arrived. Either side is `None` if it came from
+/// the server and the server's results never arrived.
 struct Direction<'a> {
     label: &'static str,
-    sent: &'a [StreamStats],
-    received: &'a [StreamStats],
+    sent: Option<&'a [StreamStats]>,
+    received: Option<&'a [StreamStats]>,
 }
 
 impl Direction<'_> {
-    /// Packets sent but not received in time. This includes late packets.
-    fn lost(&self) -> (u64, f64) {
-        let (sent, recv) = (Sum::of(self.sent).packets, Sum::of(self.received).packets);
+    /// Packets sent but not received in time, including late packets, if both sides are known.
+    fn lost(&self) -> Option<(u64, f64)> {
+        let (sent, recv) = (Sum::of(self.sent?).packets, Sum::of(self.received?).packets);
         let lost = sent.saturating_sub(recv);
         let pct = if sent > 0 {
             lost as f64 * 100.0 / sent as f64
         } else {
             0.0
         };
-        (lost, pct)
+        Some((lost, pct))
     }
 }
 
@@ -91,13 +96,13 @@ impl Report {
     fn directions(&self) -> (Direction<'_>, Option<Direction<'_>>) {
         let fwd = Direction {
             label: "client -> server",
-            sent: &self.fwd_sent,
-            received: &self.fwd_received,
+            sent: Some(&self.fwd_sent),
+            received: self.fwd_received.as_deref(),
         };
         let rev = Direction {
             label: "server -> client",
-            sent: &self.rev_sent,
-            received: &self.rev_received,
+            sent: self.rev_sent.as_deref(),
+            received: Some(&self.rev_received),
         };
 
         match (self.params.forward, self.params.reverse) {
@@ -107,8 +112,9 @@ impl Report {
         }
     }
 
-    fn sum_json(&self, d: &Direction, sender: bool) -> Value {
-        let s = Sum::of(if sender { d.sent } else { d.received });
+    /// The totals for one side of `d`, or `None` if that side is unknown.
+    fn sum_json(&self, d: &Direction, sender: bool) -> Option<Value> {
+        let s = Sum::of(if sender { d.sent } else { d.received }?);
         let mut v = json!({
             "start": 0,
             "end": s.seconds,
@@ -122,13 +128,14 @@ impl Report {
             if sender {
                 v["errors"] = s.errors.into();
             } else {
-                let (lost, pct) = d.lost();
-                v["lost_packets"] = lost.into();
-                v["lost_percent"] = pct.into();
+                if let Some((lost, pct)) = d.lost() {
+                    v["lost_packets"] = lost.into();
+                    v["lost_percent"] = pct.into();
+                }
                 v["late_packets"] = s.late_packets.into();
             }
         }
-        v
+        Some(v)
     }
 
     fn streams_json(&self, d: &Direction, reverse: bool) -> Vec<Value> {
@@ -146,15 +153,18 @@ impl Report {
             v
         };
 
-        d.sent
-            .iter()
+        // Streams are listed by the sender's ids, or the receiver's if the sender's are unknown.
+        fn find(side: Option<&[StreamStats]>, id: u32) -> Option<&StreamStats> {
+            side?.iter().find(|s| s.id == id)
+        }
+        let ids = d.sent.or(d.received).unwrap_or_default();
+        ids.iter()
             .map(|s| {
-                let received = d.received.iter().find(|r| r.id == s.id);
                 json!({
                     "id": s.id,
                     "reverse": reverse,
-                    "sender": one(s),
-                    "receiver": received.map(one),
+                    "sender": find(d.sent, s.id).map(one),
+                    "receiver": find(d.received, s.id).map(one),
                 })
             })
             .collect()
@@ -164,19 +174,24 @@ impl Report {
         let p = &self.params;
         let (primary, bidir_rev) = self.directions();
 
-        let mut end = json!({
-            "sum_sent": self.sum_json(&primary, true),
-            "sum_received": self.sum_json(&primary, false),
-        });
+        // Sides that are unknown (the server's results never arrived) are left out.
+        let mut end = json!({});
+        let mut set = |key: &str, v: Option<Value>| {
+            if let Some(v) = v {
+                end[key] = v;
+            }
+        };
+        set("sum_sent", self.sum_json(&primary, true));
+        set("sum_received", self.sum_json(&primary, false));
         let mut streams = self.streams_json(&primary, !p.forward);
         if let Some(rev) = &bidir_rev {
-            end["sum_sent_bidir_reverse"] = self.sum_json(rev, true);
-            end["sum_received_bidir_reverse"] = self.sum_json(rev, false);
+            set("sum_sent_bidir_reverse", self.sum_json(rev, true));
+            set("sum_received_bidir_reverse", self.sum_json(rev, false));
             streams.extend(self.streams_json(rev, true));
         }
         if self.datagram() {
             // iperf3 reports UDP totals (with loss) under `sum`.
-            end["sum"] = end["sum_received"].clone();
+            set("sum", self.sum_json(&primary, false));
         }
         end["streams"] = streams.into();
 
@@ -192,7 +207,7 @@ impl Report {
         }
         end["cpu_utilization_percent"] = cpu.into();
 
-        json!({
+        let mut out = json!({
             "start": {
                 "timestamp": { "timesecs": self.start_unix as u64, "timesecs_f": self.start_unix },
                 "connecting_to": { "host": self.server.ip().to_string(), "port": self.server.port() },
@@ -225,7 +240,12 @@ impl Report {
                 "local": self.local_metrics_cutoff,
                 "remote": self.remote_metrics_cutoff,
             },
-        })
+        });
+        // iperf3 reports failures in a top-level `error` field.
+        if let Some(e) = &self.error {
+            out["error"] = e.as_str().into();
+        }
+        out
     }
 
     pub fn print_text(&self) {
@@ -246,19 +266,27 @@ impl Report {
 
         let (primary, bidir_rev) = self.directions();
         for d in std::iter::once(&primary).chain(bidir_rev.as_ref()) {
-            let (s, r) = (Sum::of(d.sent), Sum::of(d.received));
+            let rate = |side: Option<&[StreamStats]>| {
+                side.map_or("unknown".into(), |x| gbps(Sum::of(x).bits_per_second()))
+            };
             print!(
                 "  {}: sent {} received {}",
                 d.label,
-                gbps(s.bits_per_second()),
-                gbps(r.bits_per_second()),
+                rate(d.sent),
+                rate(d.received)
             );
             if self.datagram() {
-                let (lost, pct) = d.lost();
-                print!(
-                    " | {} pkts sent, {} received, {lost} lost ({pct:.2}%)",
-                    s.packets, r.packets
+                let (s, r) = (
+                    Sum::of(d.sent.unwrap_or_default()),
+                    Sum::of(d.received.unwrap_or_default()),
                 );
+                match d.lost() {
+                    Some((lost, pct)) => print!(
+                        " | {} pkts sent, {} received, {lost} lost ({pct:.2}%)",
+                        s.packets, r.packets
+                    ),
+                    None => print!(" | loss unknown"),
+                }
                 if r.late_packets > 0 {
                     print!(", {} of them late", r.late_packets);
                 }
@@ -281,6 +309,10 @@ impl Report {
             }
         }
 
+        if let Some(e) = &self.error {
+            println!("  ERROR: {e}; results are partial");
+        }
+
         if let Some(m) = &self.local_metrics {
             let derp = crate::client::derp_tx(m);
             if derp > 0 {
@@ -292,4 +324,94 @@ impl Report {
 
 fn gbps(bits_per_second: f64) -> String {
     format!("{:.3} Gbit/s", bits_per_second / 1e9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Mode;
+
+    fn stats(id: u32, packets: u64) -> StreamStats {
+        StreamStats {
+            id,
+            bytes: packets * 1000,
+            packets,
+            seconds: 1.0,
+            ..Default::default()
+        }
+    }
+
+    /// A bidir UDP test whose server results never arrived.
+    fn partial_report() -> Report {
+        Report {
+            server: "127.0.0.1:5201".parse().unwrap(),
+            params: Params {
+                cookie: 1,
+                mode: Mode::Udp,
+                streams: 1,
+                duration_secs: 1.0,
+                len: 1000,
+                rate_bps: 0,
+                forward: true,
+                reverse: true,
+                batch: 1,
+                max_inflight: 0,
+                client_udp_ports: vec![],
+                client_raw_addr: None,
+            },
+            kernel: true,
+            start_unix: 0.0,
+            direct: None,
+            fwd_sent: vec![stats(0, 10)],
+            fwd_received: None,
+            rev_sent: None,
+            rev_received: vec![stats(0, 8)],
+            local_cpu: None,
+            remote_cpu: None,
+            local_metrics: None,
+            remote_metrics: None,
+            local_metrics_cutoff: None,
+            remote_metrics_cutoff: None,
+            local_settings: Default::default(),
+            remote_settings: Default::default(),
+            error: Some("no results from the server: timed out".into()),
+        }
+    }
+
+    #[test]
+    fn partial_results_leave_out_the_servers_side() {
+        let j = partial_report().to_json();
+        let end = &j["end"];
+
+        assert_eq!(j["error"], "no results from the server: timed out");
+        // What the server received and sent is unknown, so it isn't reported as zero.
+        assert!(end.get("sum_received").is_none());
+        assert!(end.get("sum").is_none());
+        assert!(end.get("sum_sent_bidir_reverse").is_none());
+        assert_eq!(end["sum_sent"]["packets"], 10);
+        // Loss needs both sides.
+        let rev = &end["sum_received_bidir_reverse"];
+        assert_eq!(rev["packets"], 8);
+        assert!(rev.get("lost_percent").is_none());
+
+        let streams = end["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), 2);
+        assert!(streams[0]["receiver"].is_null());
+        assert_eq!(streams[1]["receiver"]["packets"], 8);
+        assert!(streams[1]["sender"].is_null());
+    }
+
+    #[test]
+    fn complete_results_have_no_error() {
+        let mut r = partial_report();
+        r.fwd_received = Some(vec![stats(0, 9)]);
+        r.rev_sent = Some(vec![stats(0, 8)]);
+        r.error = None;
+        let j = r.to_json();
+
+        assert!(j.get("error").is_none());
+        assert_eq!(j["end"]["sum_received"]["lost_packets"], 1);
+        assert_eq!(j["end"]["sum"]["lost_packets"], 1);
+        assert_eq!(j["end"]["sum_received_bidir_reverse"]["lost_percent"], 0.0);
+    }
 }

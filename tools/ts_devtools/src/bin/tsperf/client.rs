@@ -19,8 +19,14 @@ use crate::{
     report::Report,
 };
 
-/// How long after the deadline to keep waiting for TCP streams or the server's results.
+/// How long after the deadline to keep waiting for TCP streams to finish.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for the server's results after sending `Done`. Separate from
+/// [`FINISH_TIMEOUT`], so a stream that stalls until that deadline doesn't also cost us the
+/// results. The server waits up to `FINISH_TIMEOUT` for our `Done`, so this must be longer than
+/// its 5 s linger and long enough for a backlogged control connection to drain.
+const RESULTS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to keep retrying the peer lookup while the netmap arrives.
 const PEER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -255,13 +261,28 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         _ => None,
     };
 
-    proto::write_frame(&mut ctrl, &Msg::Done { sent: sent.clone() }).await?;
-    let results = match tokio::time::timeout_at(finish_deadline, proto::read_msg(&mut ctrl))
-        .await
-        .map_err(|_| "timed out waiting for the server's results")??
-    {
-        Msg::Results(r) => r,
-        other => return Err(proto::unexpected(&other, "results").into()),
+    // From here on, failures still produce a report with whatever we have.
+    let results = async {
+        proto::write_frame(&mut ctrl, &Msg::Done { sent: sent.clone() }).await?;
+        match tokio::time::timeout(RESULTS_TIMEOUT, proto::read_msg(&mut ctrl))
+            .await
+            .map_err(|_| "timed out waiting for the server's results")??
+        {
+            Msg::Results(r) => Ok(r),
+            other => Err(proto::unexpected(&other, "results").into()),
+        }
+    }
+    .await;
+    let (results, error) = match results {
+        Ok(r) => {
+            let error = r.error.clone();
+            (Some(r), error)
+        }
+        Err(e) => {
+            let e: Box<dyn core::error::Error + Send + Sync> = e;
+            tracing::error!(error = %e, "no results from the server; reporting partial results");
+            (None, Some(format!("no results from the server: {e}")))
+        }
     };
 
     Ok(Report {
@@ -271,17 +292,18 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         start_unix,
         direct,
         fwd_sent: sent,
-        fwd_received: results.received,
-        rev_sent: results.sent,
+        fwd_received: results.as_ref().map(|r| r.received.clone()),
+        rev_sent: results.as_ref().map(|r| r.sent.clone()),
         rev_received: received,
         local_cpu: cpu,
-        remote_cpu: results.cpu,
+        remote_cpu: results.as_ref().and_then(|r| r.cpu),
         local_metrics: metrics,
-        remote_metrics: results.metrics,
+        remote_metrics: results.as_ref().and_then(|r| r.metrics.clone()),
         local_metrics_cutoff: metrics_cutoff,
-        remote_metrics_cutoff: results.metrics_cutoff,
+        remote_metrics_cutoff: results.as_ref().and_then(|r| r.metrics_cutoff.clone()),
         local_settings: crate::settings(),
-        remote_settings: results.settings,
+        remote_settings: results.map(|r| r.settings).unwrap_or_default(),
+        error,
     })
 }
 

@@ -7,7 +7,9 @@ with the G2 fields to summary.csv under the results root. summary.md is regenera
 summary.csv.
 
 Exit status: 0 if the run is valid, 3 if the D5 path guard tripped (DERP counters moved), 4 if the
-client failed or produced no usable JSON.
+client failed or produced no usable JSON. A client that failed partway through still reports what
+it has, with an `error` field: the row then has the fields it could compute and a `partial`
+status, and the exit status is 4.
 """
 
 import argparse
@@ -309,7 +311,7 @@ def summarize(args):
         rc = None
 
     report = load_json(os.path.join(run_dir, "client", "client.json"))
-    if report is None or "end" not in report or report.get("error"):
+    if report is None or "end" not in report:
         err = (report or {}).get("error", "no client JSON")
         row["status"] = f"failed (rc={rc}): {err}"
         return row, 4
@@ -412,6 +414,9 @@ def summarize(args):
     row["ena_client"] = fmt_ena(parse_ena(run_dir, "client"))
     row["ena_server"] = fmt_ena(parse_ena(run_dir, "server"))
 
+    if report.get("error"):
+        row["status"] = f"partial (rc={rc}): {report['error']}"
+        return row, 4
     if rc not in (0, None):
         row["status"] = f"failed (rc={rc})"
         return row, 4
