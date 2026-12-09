@@ -332,6 +332,8 @@ where
     Forwarded(ForwardedReply<M, R>),
     ActorDead(M),
     NotFound(M),
+    /// The reply is sent to the requester by a detached task.
+    Delegated,
 }
 
 impl<M, R> Reply for RegistryForward<M, R>
@@ -348,6 +350,9 @@ where
             Self::Forwarded(res) => res.to_result(),
             Self::NotFound(m) => Err(SendError::ActorNotRunning(m)),
             Self::ActorDead(m) => Err(SendError::ActorNotRunning(m)),
+            // Only returned after the reply sender has been taken, so kameo never converts this
+            // into a value.
+            Self::Delegated => unreachable!("delegated forward has no direct reply"),
         }
         .inspect_err(|e| {
             tracing::trace!(error = ?e, "forward error");
@@ -363,6 +368,7 @@ where
             Self::NotFound(m) => {
                 Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
             }
+            Self::Delegated => None,
         }
     }
 
@@ -415,8 +421,96 @@ where
             return RegistryForward::ActorDead(msg.message);
         };
 
-        let result = ctx.try_forward(&aref, msg.message);
+        // Don't use `ctx.try_forward`/`ctx.forward` for asks: in kameo (as of 0.22.2) their
+        // error paths downcast the boxed `M` to `(M, ReplySender)`, which always fails and
+        // panics the registry whenever the target's mailbox is full or closed. Instead, do a
+        // plain ask from a detached task so we wait for mailbox capacity without blocking the
+        // registry, and relay the result to the original requester.
+        match ctx.reply_sender() {
+            (_, Some(tx)) => {
+                let message = msg.message;
+                tokio::spawn(async move {
+                    tx.send(aref.ask(message).send().await);
+                });
 
-        RegistryForward::Forwarded(result)
+                RegistryForward::Delegated
+            }
+            // Tells are fine: `TellRequest::try_send`'s error conversion downcasts to `M`.
+            (_, None) => RegistryForward::Forwarded(ctx.try_forward(&aref, msg.message)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kameo::mailbox;
+    use tokio::sync::{oneshot, watch};
+
+    use super::*;
+
+    /// Actor whose mailbox can be held full by blocking its handler.
+    struct Slow;
+
+    impl kameo::Actor for Slow {
+        type Args = ();
+        type Error = Infallible;
+
+        async fn on_start(_: (), _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    /// Blocks the actor until the receiver resolves; signals `started` once handling begins.
+    struct Block {
+        started: oneshot::Sender<()>,
+        release: watch::Receiver<bool>,
+    }
+
+    impl Message<Block> for Slow {
+        type Reply = ();
+
+        async fn handle(&mut self, mut msg: Block, _: &mut Context<Self, ()>) {
+            let _ = msg.started.send(());
+            drop(msg.release.wait_for(|r| *r).await);
+        }
+    }
+
+    struct Ping(u32);
+
+    impl Message<Ping> for Slow {
+        type Reply = u32;
+
+        async fn handle(&mut self, msg: Ping, _: &mut Context<Self, u32>) -> u32 {
+            msg.0
+        }
+    }
+
+    /// Regression test: forwarding an ask to an actor with a full mailbox used to panic the
+    /// registry inside kameo's `try_forward`.
+    #[tokio::test]
+    async fn forward_ask_to_full_mailbox() {
+        let registry = Registry::spawn(());
+        let slow = Slow::spawn_with_mailbox((), mailbox::bounded(1));
+        registry.ask(Register::new(None, &slow)).await.unwrap();
+
+        let (release_tx, release) = watch::channel(false);
+        let (started, started_rx) = oneshot::channel();
+        slow.tell(Block { started, release }).await.unwrap();
+        started_rx.await.unwrap();
+
+        // Fill the single mailbox slot while the actor is blocked.
+        slow.tell(Ping(0)).await.unwrap();
+
+        let ask = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.ask(Forward::<Slow, _>::new(None, Ping(42))).await }
+        });
+
+        // The registry must stay responsive while the forward waits for mailbox capacity.
+        let lookup = registry.ask(Lookup::<Slow>::new(None)).await.unwrap();
+        assert!(lookup.is_some());
+
+        release_tx.send(true).unwrap();
+        assert_eq!(ask.await.unwrap().unwrap(), 42);
     }
 }
