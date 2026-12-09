@@ -15,7 +15,7 @@ hosts, using `local` for itself). Raw results stay out of git: `results/` is ign
 
 On both hosts:
 
-- `mpstat` (sysstat), `ethtool` and `perf` (only for `--perf`, with passwordless `sudo` unless
+- `mpstat` and `pidstat` (sysstat), `ethtool` and `perf` (only for `--perf`, with passwordless `sudo` unless
   `PERF_CMD` says otherwise), and `iperf3` for iperf3 runs.
 - A checkout at `TSPERF_REPO` with `tsperf` built:
   `cargo build --profile profiling -p ts_devtools --bin tsperf`.
@@ -89,22 +89,45 @@ tools/perf/e5-baseline.sh --repeat 5
 Each run gets `results/<UTC date>-<sha>-<label>/`:
 
 - `params.txt`: the settings and the exact server and client commands.
-- `client/` and `server/`: `rig.txt`, `mpstat.txt`, `ena-before.txt` / `ena-after.txt`, the
+- `client/` and `server/`: `rig.txt`, `mpstat.txt`, `pidstat.txt` (every active thread on the
+  host, each second), `ena-before.txt` / `ena-after.txt`, `snmp-before.txt` / `snmp-after.txt`
+  (`/proc/net/snmp` and `/proc/net/snmp6`), the
   server's log, the client's JSON (`client.json`), log and exit code, and with `--perf`,
   `perf.script.gz` (`perf script` output, ready for `inferno-collapse-perf | inferno-flamegraph`).
 - `summary.json`: the run's summary row.
 
-The row is also appended to `results/summary.csv` and `results/summary.md`, with the G2 fields:
+The row is also appended to `results/summary.csv`. `results/summary.md` is regenerated from it.
+If the columns change, older rows are rewritten with blanks for the new columns. The row has
+the G2 fields:
 
 - **Throughput:** `fwd_gbps` is `.end.sum_received` (client to server, or server to client with
   `-R`), `rev_gbps` is `.end.sum_received_bidir_reverse`, and `total_gbps` is their sum. All
   count payload bytes at the receiver. Datagram modes also report loss.
+- **Late packets (datagram modes):** packets that arrive more than 1 s after the deadline
+  (`tsperf`'s `DRAIN`) are counted as `late_packets`, not received. They count as lost, and
+  they don't stretch the receiver's `seconds`. Many late packets mean they were sitting in a
+  queue, not dropped. `fwd_late_pkts` and `rev_late_pkts` hold the counts, and `summary.md`
+  shows them next to the loss.
+- **Stage loss (tailscale-rs only):** `fwd_stages` and `rev_stages` split each direction's
+  packets by where they stopped, as a % of the sender's direct underlay tx: `wire` (never read
+  from the receiver's socket: the network or the kernel's socket buffers), `queued` (read from
+  the socket but not yet taken by the dataplane), `dp` (dropped in the dataplane), and, for
+  datagram modes, `app` (reached the overlay but not the application: the netstack or the raw
+  sink). These come from the `.metrics_cutoff` snapshots, taken at the deadline plus the drain
+  time, so whatever is still queued at that point shows up as `queued`. Control-connection
+  packets are counted too, so values under about 0.1% are noise.
 - **CPU:** from `mpstat`, over the test window minus 2 s at each end. `*_cpu_avg_pct` is the
   mean busy % across all cores, `*_cpu_max_core_pct` the busiest core's mean, and
   `*_busy_vcpus` the sum of busy cores (16 = all 16 vCPUs saturated).
 - **`gbps_per_busy_vcpu`:** `total_gbps` ÷ the mean of the two hosts' busy vCPUs. Each host
   handles the whole total (it sends one direction and receives the other), so this is Gbit/s
   per busy vCPU per host. It's the main efficiency number.
+- **Threads and memory:** from `pidstat`, for the `tsperf` or `iperf3` process.
+  `*_top_threads` lists the four busiest threads' mean %CPU over the same window (`rt` is a
+  tokio worker). `*_hot_threads` counts threads at 90% or more, and `*_rss_peak_mb` is the peak
+  RSS. A single hot thread while the cores look idle is a serialization point.
+- **Kernel UDP:** deltas of the `InErrors`, `RcvbufErrors`, `SndbufErrors` and `NoPorts`
+  counters, summed over IPv4 and IPv6. `rcvbuf` explains `wire` loss on the receiving host.
 - **Drops:** every nonzero `tsrs_network_drop_*` counter on either host (tailscale-rs only).
 - **ENA:** deltas of the `*_allowance_exceeded` counters on each host. Anything nonzero means
   AWS shaped the traffic, and the run says more about the instance than about the software.

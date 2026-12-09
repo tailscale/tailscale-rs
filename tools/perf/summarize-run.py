@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Summarize one run-matrix.sh results directory (Phase 0 task E4, step 6).
 
-Reads the client's JSON (tsperf or iperf3), both hosts' mpstat samples and ENA counters, writes
-summary.json into the run directory, and appends a row with the G2 fields to summary.csv and
-summary.md under the results root.
+Reads the client's JSON (tsperf or iperf3), both hosts' mpstat and pidstat samples, ENA counters
+and /proc/net/snmp UDP counters, writes summary.json into the run directory, and appends a row
+with the G2 fields to summary.csv under the results root. summary.md is regenerated from
+summary.csv.
 
 Exit status: 0 if the run is valid, 3 if the D5 path guard tripped (DERP counters moved), 4 if the
 client failed or produced no usable JSON.
@@ -25,6 +26,23 @@ DROP_PREFIX = "tsrs_network_drop_"
 # teardown. Only applied to tests longer than 3x this.
 CPU_TRIM = 2.0
 
+# Processes whose threads pidstat is summarized for.
+LOAD_COMMANDS = {"tsperf", "iperf3"}
+
+# A thread at least this busy (%CPU averaged over the test window) counts as saturated.
+HOT_THREAD_PCT = 90.0
+
+# Kernel UDP counters reported from /proc/net/snmp and /proc/net/snmp6, summed over v4 and v6.
+SNMP_UDP = {
+    "InErrors": "inerr", "RcvbufErrors": "rcvbuf", "SndbufErrors": "sndbuf", "NoPorts": "noports",
+}
+
+# Dataplane metrics for the per-stage packet accounting (see stages()).
+M_TX = "tsrs_network_underlay_tx_direct_pkts"
+M_SOCK_RX = "tsrs_direct_rx_pkts"
+M_DP_RX = "tsrs_network_underlay_rx_direct_pkts"
+M_TO_OVERLAY = "tsrs_network_to_overlay_pkts"
+
 FIELDS = [
     "date", "label", "sha", "rig", "tool", "protocol", "kernel", "streams", "bidir", "mtu",
     "duration", "fwd_gbps", "rev_gbps", "total_gbps", "fwd_loss_pct", "rev_loss_pct",
@@ -32,6 +50,9 @@ FIELDS = [
     "server_cpu_avg_pct", "server_cpu_max_core_pct", "server_busy_vcpus",
     "gbps_per_busy_vcpu", "drops", "ena_client", "ena_server", "derp_tx_pkts", "status",
     "results_dir",
+    "fwd_late_pkts", "rev_late_pkts", "fwd_stages", "rev_stages",
+    "client_top_threads", "server_top_threads", "client_hot_threads", "server_hot_threads",
+    "client_rss_peak_mb", "server_rss_peak_mb", "udp_client", "udp_server",
 ]
 
 MD_COLUMNS = [
@@ -41,6 +62,10 @@ MD_COLUMNS = [
     ("fwd_loss_pct", "fwd loss %"), ("rev_loss_pct", "rev loss %"),
     ("client_cpu_avg_pct", "client cpu avg/max %"), ("server_cpu_avg_pct", "server cpu avg/max %"),
     ("gbps_per_busy_vcpu", "Gb/s per busy vCPU"), ("drops", "drops"),
+    ("fwd_stages", "fwd stage loss"), ("rev_stages", "rev stage loss"),
+    ("client_top_threads", "client top threads %"), ("server_top_threads", "server top threads %"),
+    ("client_rss_peak_mb", "client RSS MB"), ("server_rss_peak_mb", "server RSS MB"),
+    ("udp_client", "kernel UDP client"), ("udp_server", "kernel UDP server"),
     ("ena_client", "ENA client"), ("ena_server", "ENA server"), ("status", "status"),
     ("results_dir", "results"),
 ]
@@ -108,6 +133,113 @@ def parse_mpstat(path, t0, t1):
         "cores": len(means),
         "samples": min(len(v) for v in cores.values()),
     }
+
+
+def parse_pidstat(path, t0, t1):
+    """Per-thread CPU and peak RSS of the load generator from `pidstat -h -H -u -r -t 1` output.
+
+    pidstat lists only tasks that were active in an interval, so each thread's average is taken
+    over every sample in [t0, t1], counting the missing ones as idle. RSS is the peak over the
+    whole capture."""
+    try:
+        f = open(path)
+    except OSError:
+        return None
+
+    cols = None
+    tgid = None  # the load generator process the following thread rows belong to, if any
+    times = set()
+    threads = {}  # tid -> [name, sum of %CPU in window]
+    rss_kb = 0
+    with f:
+        for line in f:
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[0] == "#":
+                cols = {name: i - 1 for i, name in enumerate(parts) if i > 0}
+                continue
+            if cols is None or not parts[0].isdigit() or len(parts) < len(cols):
+                continue
+
+            ts = int(parts[cols["Time"]])
+            command = " ".join(parts[cols["Command"]:])
+            if parts[cols["TGID"]] != "-":
+                tgid = parts[cols["TGID"]] if command in LOAD_COMMANDS else None
+                if tgid is not None:
+                    rss_kb = max(rss_kb, int(parts[cols["RSS"]]))
+                if t0 <= ts <= t1:
+                    times.add(ts)
+                continue
+            if tgid is None or not t0 <= ts <= t1:
+                continue
+
+            tid = parts[cols["TID"]]
+            entry = threads.setdefault(tid, [command.removeprefix("|__"), 0.0])
+            entry[1] += float(parts[cols["%CPU"]])
+
+    if not times and not rss_kb:
+        return None
+    n = max(len(times), 1)
+    busiest = sorted(((pct / n, name) for name, pct in threads.values()), reverse=True)
+    return {
+        "top": busiest[:4],
+        "hot": sum(1 for pct, _ in busiest if pct >= HOT_THREAD_PCT),
+        "rss_peak_mb": rss_kb / 1024.0 if rss_kb else None,
+    }
+
+
+def fmt_threads(top):
+    # Thread names repeat (every tokio worker is "tokio-rt-worker"), so only shorten them.
+    short = {"tokio-rt-worker": "rt"}
+    return " ".join(f"{short.get(name, name)}:{pct:.0f}" for pct, name in top) or "n/a"
+
+
+def parse_snmp(run_dir, side):
+    """Deltas of the kernel's UDP error counters, summed over IPv4 and IPv6."""
+    def read(name):
+        out = {}
+        try:
+            with open(os.path.join(run_dir, side, name)) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return None
+        # /proc/net/snmp: pairs of "Udp: <names>" / "Udp: <values>" lines.
+        for a, b in zip(lines, lines[1:]):
+            if a.startswith("Udp:") and b.startswith("Udp:") and not b.split()[1].isalpha():
+                for k, v in zip(a.split()[1:], b.split()[1:]):
+                    if k in SNMP_UDP:
+                        out[k] = out.get(k, 0) + int(v)
+        # /proc/net/snmp6: "Udp6InErrors <value>" lines.
+        for line in lines:
+            parts = line.split()
+            if len(parts) == 2 and parts[0].startswith("Udp6") and parts[0][4:] in SNMP_UDP:
+                out[parts[0][4:]] = out.get(parts[0][4:], 0) + int(parts[1])
+        return out
+
+    before, after = read("snmp-before.txt"), read("snmp-after.txt")
+    if before is None or after is None:
+        return None
+    return {SNMP_UDP[k]: v - before.get(k, 0) for k, v in after.items()}
+
+
+def stages(sender, receiver, app_pkts):
+    """Where one direction's packets went, as a percentage of what the sender put on the wire.
+
+    wire: sent but never read from the receiver's socket (network or kernel socket buffers).
+    queued: read from the socket but still waiting for the dataplane at the snapshot.
+    dp: reached the dataplane but not the overlay (decrypt, replay, filters...).
+    app: reached the overlay but not the application (netstack, or the raw sink). Datagram
+    modes only. Control-connection packets are counted too, so small values are noise.
+    """
+    tx = sender.get(M_TX, 0)
+    if not tx:
+        return None
+    sock, dp, overlay = (receiver.get(k, 0) for k in (M_SOCK_RX, M_DP_RX, M_TO_OVERLAY))
+    out = [("wire", tx - sock), ("queued", sock - dp), ("dp", dp - overlay)]
+    if app_pkts is not None:
+        out.append(("app", overlay - app_pkts))
+    return " ".join(f"{k}={100.0 * max(v, 0) / tx:.1f}%" for k, v in out)
 
 
 def parse_ena(run_dir, side):
@@ -207,6 +339,11 @@ def summarize(args):
             return end["sum"]["lost_percent"]
         return None
 
+    def late(key):
+        return (end.get(key) or {}).get("late_packets")
+
+    row.update(fwd_late_pkts=late("sum_received"), rev_late_pkts=late("sum_received_bidir_reverse"))
+
     fwd, rev = gbps("sum_received"), gbps("sum_received_bidir_reverse")
     total = (fwd or 0) + (rev or 0)
     row.update(
@@ -228,6 +365,12 @@ def summarize(args):
                 row[f"{side}_cpu_max_core_pct"] = r(cpu["max_core_pct"], 1)
                 row[f"{side}_busy_vcpus"] = r(cpu["busy_vcpus"], 2)
                 busy[side] = cpu["busy_vcpus"]
+            threads = parse_pidstat(os.path.join(run_dir, side, "pidstat.txt"),
+                                    t0 + trim, t0 + dur - trim)
+            if threads:
+                row[f"{side}_top_threads"] = fmt_threads(threads["top"])
+                row[f"{side}_hot_threads"] = threads["hot"]
+                row[f"{side}_rss_peak_mb"] = r(threads["rss_peak_mb"], 0)
     if len(busy) == 2 and sum(busy.values()) > 0:
         # Each host handles the whole total (it sends one direction and receives the other), so
         # divide by the mean of the two hosts' busy vCPUs.
@@ -245,6 +388,27 @@ def summarize(args):
     row["drops"] = " ".join(drops) if drops else ("none" if metrics else "n/a")
     row["derp_tx_pkts"] = derp if metrics else None
 
+    # Per-stage accounting, from the snapshot at the deadline plus the drain time if there is
+    # one: the end-of-test snapshot includes anything that drained afterwards.
+    snap = {k: v for k, v in (report.get("metrics_cutoff") or {}).items() if v is not None}
+    if len(snap) < 2:
+        snap = metrics
+    if len(snap) == 2:
+        datagram = row["protocol"] in ("UDP", "RAW")
+        # Without --bidir, -R makes the server the primary sender.
+        primary = ("remote", "local") if test.get("reverse") else ("local", "remote")
+        for col, key, (snd, rcv) in (("fwd_stages", "sum_received", primary),
+                                     ("rev_stages", "sum_received_bidir_reverse",
+                                      primary[::-1])):
+            if key not in end:
+                continue
+            app = end[key].get("packets") if datagram else None
+            row[col] = stages(snap[snd], snap[rcv], app)
+
+    for side in ("client", "server"):
+        udp = parse_snmp(run_dir, side)
+        row[f"udp_{side}"] = fmt_ena(udp) if udp is not None else "n/a"
+
     row["ena_client"] = fmt_ena(parse_ena(run_dir, "client"))
     row["ena_server"] = fmt_ena(parse_ena(run_dir, "server"))
 
@@ -261,31 +425,40 @@ def summarize(args):
 def append_rows(args, row):
     os.makedirs(args.results, exist_ok=True)
 
+    # Rows from before a change to FIELDS are rewritten with the new header (and blanks for
+    # the new columns), so the file stays one table.
     csv_path = os.path.join(args.results, "summary.csv")
-    new = not os.path.exists(csv_path)
-    with open(csv_path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDS)
-        if new:
-            w.writeheader()
-        w.writerow({k: "" if v is None else v for k, v in row.items()})
+    rows = []
+    if os.path.exists(csv_path):
+        with open(csv_path, newline="") as f:
+            rows = list(csv.DictReader(f))
+    rows.append({k: "" if v is None else v for k, v in row.items()})
+    with open(csv_path + ".tmp", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, extrasaction="ignore", restval="")
+        w.writeheader()
+        w.writerows(rows)
+    os.replace(csv_path + ".tmp", csv_path)
 
-    def cell(key):
-        v = row.get(key)
+    def cell(row, key):
+        v = row.get(key) or None
         if key in ("client_cpu_avg_pct", "server_cpu_avg_pct"):
             side = key.split("_")[0]
             mx = row.get(f"{side}_cpu_max_core_pct")
             return "–" if v is None else f"{v}/{mx}"
+        if key in ("fwd_loss_pct", "rev_loss_pct") and v is not None:
+            late = row.get(key.replace("loss_pct", "late_pkts"))
+            return f"{v} ({late} late)" if late not in (None, "", "0") else str(v)
         if key == "results_dir":
             return f"[dir]({v}/)"
         return "–" if v is None else str(v).replace("|", "\\|")
 
     md_path = os.path.join(args.results, "summary.md")
-    new = not os.path.exists(md_path)
-    with open(md_path, "a") as f:
-        if new:
-            f.write("| " + " | ".join(h for _, h in MD_COLUMNS) + " |\n")
-            f.write("|" + "---|" * len(MD_COLUMNS) + "\n")
-        f.write("| " + " | ".join(cell(k) for k, _ in MD_COLUMNS) + " |\n")
+    with open(md_path + ".tmp", "w") as f:
+        f.write("| " + " | ".join(h for _, h in MD_COLUMNS) + " |\n")
+        f.write("|" + "---|" * len(MD_COLUMNS) + "\n")
+        for row in rows:
+            f.write("| " + " | ".join(cell(row, k) for k, _ in MD_COLUMNS) + " |\n")
+    os.replace(md_path + ".tmp", md_path)
 
 
 def main():

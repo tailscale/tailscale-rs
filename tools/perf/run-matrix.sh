@@ -5,8 +5,9 @@
 #
 #   1. run rig-info.sh on both hosts;
 #   2. start the server (tsperf or iperf3);
-#   3. start collectors on both hosts: `mpstat -P ALL 1`, ENA *_allowance_exceeded counters before
-#      and after, and optionally `perf record`;
+#   3. start collectors on both hosts: `mpstat -P ALL 1`, `pidstat -t 1` (per-thread CPU and RSS),
+#      ENA *_allowance_exceeded counters and /proc/net/snmp{,6} (kernel UDP drops) before and
+#      after, and optionally `perf record`;
 #   4. run the client;
 #   5. collect everything into <results>/<date>-<sha>-<label>/;
 #   6. append a summary row (G2 fields) to <results>/summary.md and <results>/summary.csv.
@@ -207,7 +208,11 @@ start_collectors() {
         cd $rd
         nic=\$(ip route show default | awk '{for (i = 1; i < NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit }}')
         ethtool -S \"\$nic\" 2>/dev/null | grep allowance_exceeded >ena-before.txt
-        { nohup env LC_ALL=C TZ=UTC S_TIME_FORMAT=ISO mpstat -P ALL 1 >mpstat.txt 2>&1 </dev/null & echo \$! >mpstat.pid; }"
+        cat /proc/net/snmp /proc/net/snmp6 >snmp-before.txt 2>/dev/null
+        { nohup env LC_ALL=C TZ=UTC S_TIME_FORMAT=ISO mpstat -P ALL 1 >mpstat.txt 2>&1 </dev/null & echo \$! >mpstat.pid; }
+        # Every active thread on the host: -C would also filter threads by name, and tokio's
+        # workers aren't named after the binary. -H prints Unix timestamps.
+        { nohup env LC_ALL=C TZ=UTC pidstat -h -H -u -r -t 1 >pidstat.txt 2>&1 </dev/null & echo \$! >pidstat.pid; }"
 }
 
 stop_collectors() {
@@ -216,7 +221,8 @@ stop_collectors() {
         cd $rd
         nic=\$(ip route show default | awk '{for (i = 1; i < NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit }}')
         ethtool -S \"\$nic\" 2>/dev/null | grep allowance_exceeded >ena-after.txt
-        kill -INT \$(cat mpstat.pid) 2>/dev/null; rm -f mpstat.pid"
+        cat /proc/net/snmp /proc/net/snmp6 >snmp-after.txt 2>/dev/null
+        kill -INT \$(cat mpstat.pid) \$(cat pidstat.pid) 2>/dev/null; rm -f mpstat.pid pidstat.pid"
 }
 
 start_perf() {
@@ -272,10 +278,11 @@ run_on "$server" "
     kill \$(cat $rd_server/server.pid) 2>/dev/null; rm -f $rd_server/server.pid; true"
 
 # 5. Collect.
-for f in client.json client.log client.rc mpstat.txt ena-before.txt ena-after.txt perf.log perf.script.gz; do
+collected="mpstat.txt pidstat.txt ena-before.txt ena-after.txt snmp-before.txt snmp-after.txt perf.log perf.script.gz"
+for f in client.json client.log client.rc $collected; do
     fetch "$client" "$rd_client/$f" "$out/client/$f"
 done
-for f in server.log mpstat.txt ena-before.txt ena-after.txt perf.log perf.script.gz; do
+for f in server.log $collected; do
     fetch "$server" "$rd_server/$f" "$out/server/$f"
 done
 
