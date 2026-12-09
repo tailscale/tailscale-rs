@@ -37,7 +37,6 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use tokio::net::UdpSocket;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{ToUnderlay, UnderlayTx};
@@ -175,7 +174,10 @@ impl kameo::Actor for DirectActor {
             tracing::debug!("could not bind ipv6 direct");
         }
 
-        slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
+        let from_dataplane = futures_util::stream::unfold(rx, async |mut rx| {
+            rx.recv().await.map(|msg| (UdpTx(msg), rx))
+        });
+        slf.attach_stream(from_dataplane.boxed(), (), ());
 
         env.subscribe::<StunAddress>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;

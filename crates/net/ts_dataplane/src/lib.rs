@@ -93,6 +93,9 @@ metric_set! {
         /// Inbound packets dropped before processing because too many were already waiting for
         /// the dataplane. See [`async_tokio::UnderlayTx`].
         pub drop_ingress_full: Counter,
+        /// Outbound packets dropped because too many were already waiting to be sent by their
+        /// underlay transport. See [`async_tokio::UnderlayRx`].
+        pub drop_egress_full: Counter,
         /// Inbound packets rejected by the WireGuard replay window.
         pub drop_replay: Counter,
         /// Inbound packets that failed WireGuard decryption.

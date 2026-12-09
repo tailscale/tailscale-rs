@@ -13,7 +13,7 @@ use kameo::{
 use smol_str::SmolStr;
 use tokio::sync::{Mutex, watch};
 use ts_control::DerpRegion;
-use ts_dataplane::async_tokio::{Rx, ToUnderlay, UnderlayTx};
+use ts_dataplane::async_tokio::{UnderlayRx, UnderlayTx};
 use ts_derp::RegionId;
 use ts_keys::NodeKeyPair;
 use ts_packet::PacketMut;
@@ -223,7 +223,7 @@ struct Runner {
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
     to_dataplane: UnderlayTx,
-    from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
+    from_dataplane: Arc<Mutex<UnderlayRx>>,
     keys: NodeKeyPair,
 }
 

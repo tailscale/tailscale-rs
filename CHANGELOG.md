@@ -18,12 +18,17 @@ Put changes for the upcoming release here!
   buffers, as the Go client does, so bursts of large packets aren't dropped. On Linux, processes
   with `CAP_NET_ADMIN` get the full size; others are capped at `net.core.rmem_max` /
   `net.core.wmem_max`, and a warning is logged if that's far below the request.
-- **Breaking** (ts_dataplane): packets from underlay transports to the async dataplane are now
-  bounded at 8192 waiting packets (`DataPlane::set_underlay_ingress_limit`). Beyond that they are
-  dropped and counted in the new `tsrs_network_drop_ingress_full` metric, instead of queueing
-  without limit, which let an overloaded node use gigabytes of memory and stall all traffic behind
-  the backlog. `DataPlane::new_underlay_transport` now returns an `UnderlayTx` instead of a plain
-  channel sender; its `send` has the same signature.
+- **Breaking** (ts_dataplane): the async dataplane's queues to and from underlay transports are
+  now bounded by packets instead of growing without limit. That growth let an overloaded node use
+  gigabytes of memory and stall all traffic behind the backlog.
+  - Packets coming in from underlays are capped at 8192 waiting packets in total
+    (`DataPlane::set_underlay_ingress_limit`). Packets beyond that are dropped and counted in
+    `tsrs_network_drop_ingress_full`.
+  - Packets going out are capped at 8192 per underlay transport
+    (`DataPlane::set_underlay_egress_limit`). Packets beyond that are dropped and counted in
+    `tsrs_network_drop_egress_full`.
+  - `DataPlane::new_underlay_transport` returns an `UnderlayRx` and an `UnderlayTx` instead of
+    plain channel halves. Their `recv` and `send` have the same signatures as before.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

@@ -9,7 +9,7 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx, UnderlayTx,
+    ActivePeers, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, Tx, UnderlayRx, UnderlayTx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
@@ -42,9 +42,7 @@ impl DataplaneActor {
     }
 
     #[message]
-    pub async fn new_underlay_transport(
-        &self,
-    ) -> (UnderlayTransportId, Rx<ToUnderlay>, UnderlayTx) {
+    pub async fn new_underlay_transport(&self) -> (UnderlayTransportId, UnderlayRx, UnderlayTx) {
         self.dataplane.new_underlay_transport().await
     }
 
@@ -107,6 +105,9 @@ impl kameo::Actor for DataplaneActor {
 
         if let Some(limit) = crate::bench_settings::underlay_ingress_limit() {
             dataplane.set_underlay_ingress_limit(limit);
+        }
+        if let Some(limit) = crate::bench_settings::underlay_egress_limit() {
+            dataplane.set_underlay_egress_limit(limit);
         }
         let dataplane = Arc::new(dataplane);
 

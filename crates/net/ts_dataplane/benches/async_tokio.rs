@@ -59,7 +59,7 @@ use tokio::{
 use ts_dataplane::{
     DataplaneMetrics,
     async_tokio::{
-        ActivePeers, DataPlane, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+        ActivePeers, DataPlane, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, Tx, UnderlayRx,
         UnderlayTx,
     },
 };
@@ -260,7 +260,7 @@ async fn run(dp: Arc<DataPlane>) {
 ///
 /// The endpoint passed along is the destination endpoint the sender used, not the sender's
 /// address; the dataplane only uses it for disco and STUN, which this bench doesn't exercise.
-async fn forward(mut from: Rx<ToUnderlay>, to: UnderlayTx, to_id: UnderlayTransportId) {
+async fn forward(mut from: UnderlayRx, to: UnderlayTx, to_id: UnderlayTransportId) {
     while let Some((ep, packets)) = from.recv().await {
         if to.send((to_id, ep, packets)).is_err() {
             return;
