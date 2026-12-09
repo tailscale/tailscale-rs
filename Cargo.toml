@@ -59,6 +59,9 @@ rust-version = "1.92.0"
 
 [workspace.dependencies]
 aead = { version = "0.5", features = ["std"] }
+# `prebuilt-nasm` matches what rustls enables, so x86_64 Windows builds don't need NASM installed
+# even when a crate using this (e.g. ts_tunnel) is built without rustls in the graph.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1"

@@ -119,14 +119,18 @@ fn decrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
 /// The AEAD that [`Endpoint`] uses for transport data, called directly with no header handling
 /// or endpoint bookkeeping.
 mod raw_cipher {
-    use aead::{AeadInPlace, KeyInit};
-    use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+    use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
     use divan::{Bencher, counter::BytesCount};
 
     use super::SIZES;
 
-    fn cipher() -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(&rand::random::<[u8; 32]>().into())
+    fn cipher() -> LessSafeKey {
+        let key = UnboundKey::new(&CHACHA20_POLY1305, &rand::random::<[u8; 32]>()).unwrap();
+        LessSafeKey::new(key)
+    }
+
+    fn nonce() -> Nonce {
+        Nonce::assume_unique_for_key([0; NONCE_LEN])
     }
 
     fn batch(size: usize, n: usize) -> Vec<Vec<u8>> {
@@ -136,15 +140,16 @@ mod raw_cipher {
     #[divan::bench(args = SIZES, consts = [1, 64])]
     fn encrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
         let cipher = cipher();
-        let nonce = Nonce::default();
 
         bencher
             .counter(BytesCount::new(size * BATCH))
             .with_inputs(|| batch(size, BATCH))
             .bench_local_refs(|bufs| {
                 for buf in bufs.iter_mut() {
-                    let tag = cipher.encrypt_in_place_detached(&nonce, &[], buf).unwrap();
-                    divan::black_box(tag);
+                    let tag = cipher
+                        .seal_in_place_separate_tag(nonce(), Aad::empty(), buf)
+                        .unwrap();
+                    divan::black_box_drop(tag);
                 }
             });
     }
@@ -152,12 +157,11 @@ mod raw_cipher {
     #[divan::bench(args = SIZES, consts = [1, 64])]
     fn decrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
         let cipher = cipher();
-        let nonce = Nonce::default();
 
         // Every buffer holds the same valid ciphertext, so each decryption authenticates.
         let mut ciphertext = vec![0u8; size];
-        let tag: Tag = cipher
-            .encrypt_in_place_detached(&nonce, &[], &mut ciphertext)
+        let tag = cipher
+            .seal_in_place_separate_tag(nonce(), Aad::empty(), &mut ciphertext)
             .unwrap();
 
         bencher
@@ -166,7 +170,7 @@ mod raw_cipher {
             .bench_local_refs(|bufs| {
                 for buf in bufs.iter_mut() {
                     cipher
-                        .decrypt_in_place_detached(&nonce, &[], buf, &tag)
+                        .open_in_place_separate_tag(nonce(), Aad::empty(), tag.as_ref(), buf)
                         .unwrap();
                 }
             });
