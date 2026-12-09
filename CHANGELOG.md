@@ -29,6 +29,10 @@ Put changes for the upcoming release here!
     `tsrs_network_drop_egress_full`.
   - `DataPlane::new_underlay_transport` returns an `UnderlayRx` and an `UnderlayTx` instead of
     plain channel halves. Their `recv` and `send` have the same signatures as before.
+- Changed (ts_tunnel): WireGuard transport data is now encrypted and decrypted with aws-lc-rs's
+  ChaCha20-Poly1305 instead of RustCrypto's, about 2.5-3x faster per core. The wire format is
+  unchanged. ts_tunnel now depends on aws-lc-rs, which the `tailscale` crate already pulled in
+  through rustls.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

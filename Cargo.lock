@@ -6890,6 +6890,7 @@ name = "ts_tunnel"
 version = "0.8.0"
 dependencies = [
  "aead 0.5.2",
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake2 0.10.6",
  "bytes",

@@ -4,8 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aead::AeadInPlace;
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, UnboundKey};
 use ts_packet::PacketMut;
 use ts_time::{Handle, TimeRange};
 use zerocopy::{
@@ -23,6 +22,29 @@ use crate::{
 };
 
 type SessionKey = chacha20poly1305::Key;
+
+/// Length of the Poly1305 authentication tag appended to each transport data message.
+const TAG_LEN: usize = 16;
+
+/// Build the ChaCha20-Poly1305 cipher for one direction of a session.
+///
+/// # Key zeroization
+///
+/// The returned key holds its key schedule in an AWS-LC `EVP_AEAD_CTX` allocated with
+/// `OPENSSL_malloc`. Dropping it calls `EVP_AEAD_CTX_free`, and AWS-LC's `OPENSSL_free`
+/// cleanses the whole allocation before releasing it, so key material is wiped when a session is
+/// discarded. That's the same outcome as RustCrypto's `ZeroizeOnDrop` cipher this replaced, but
+/// the guarantee now comes from AWS-LC rather than the Rust type system. It holds as long as
+/// nothing installs a custom AWS-LC allocator (we don't).
+///
+/// The caller still owns `key` itself, which (as before) isn't zeroized on drop.
+fn transport_cipher(key: &SessionKey) -> LessSafeKey {
+    // `UnboundKey::new` only fails if the key length is wrong for the algorithm, and
+    // `SessionKey` is statically 32 bytes.
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key.as_slice())
+        .expect("session key is the right length for ChaCha20-Poly1305");
+    LessSafeKey::new(key)
+}
 
 /// A generator of monotonically increasing 64-bit nonces.
 #[derive(Default)]
@@ -84,8 +106,13 @@ impl Iterator for NonceIter {
 }
 
 /// A cryptographic nonce for use with ChaCha20Poly1305.
+///
+/// This is WireGuard's nonce layout: 32 zero bits followed by the 64-bit little-endian message
+/// counter.
 #[repr(C)]
-#[derive(Eq, PartialEq, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(
+    Clone, Copy, Eq, PartialEq, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
 struct Nonce {
     _zero: U32,
     counter: U64,
@@ -106,10 +133,11 @@ impl From<u64> for Nonce {
     }
 }
 
-impl AsRef<chacha20poly1305::Nonce> for Nonce {
-    fn as_ref(&self) -> &chacha20poly1305::Nonce {
-        let array: &[u8] = self.as_bytes();
-        array.into()
+impl From<Nonce> for aws_lc_rs::aead::Nonce {
+    fn from(n: Nonce) -> Self {
+        // `transmute!` checks at compile time that `Nonce` is exactly `NONCE_LEN` bytes.
+        let bytes: [u8; NONCE_LEN] = zerocopy::transmute!(n);
+        aws_lc_rs::aead::Nonce::assume_unique_for_key(bytes)
     }
 }
 
@@ -138,7 +166,8 @@ pub const SESSION_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
 /// Established session that can only receive.
 pub struct ReceiveSession {
-    cipher: ChaCha20Poly1305,
+    /// Key material is cleansed by AWS-LC on drop; see [`transport_cipher`].
+    cipher: LessSafeKey,
     session_handle: SessionHandle,
     expiry: Instant,
     window: ReplayWindow,
@@ -164,7 +193,7 @@ impl ReceiveSession {
         let expiry = now + SESSION_LIFETIME;
 
         ReceiveSession {
-            cipher: ChaCha20Poly1305::new(&key),
+            cipher: transport_cipher(&key),
             session_handle,
             expiry,
             window: ReplayWindow::default(),
@@ -233,8 +262,21 @@ impl ReceiveSession {
         let nonce = Nonce::from(header.nonce);
         pkt.truncate_front(size_of_val(header));
 
-        match self.cipher.decrypt_in_place(nonce.as_ref(), &[], pkt) {
+        // Split off the detached tag and decrypt the ciphertext in place. `open_in_place` would
+        // also work, but it memmoves the plaintext onto itself after decrypting.
+        let Some(ciphertext_len) = pkt.len().checked_sub(TAG_LEN) else {
+            tracing::error!("decryption failed: packet shorter than the tag");
+            return Err(DecryptError::Aead);
+        };
+        let (ciphertext, tag) = pkt.as_mut().split_at_mut(ciphertext_len);
+
+        match self
+            .cipher
+            .open_in_place_separate_tag(nonce.into(), Aad::empty(), tag, ciphertext)
+        {
             Ok(_) => {
+                // Drop the tag, leaving just the plaintext.
+                pkt.truncate(ciphertext_len);
                 self.window.set(counter);
                 Ok(())
             }
@@ -261,7 +303,8 @@ pub struct BidiSession {
     recv: ReceiveSession,
 
     send_id: SessionId,
-    send_cipher: ChaCha20Poly1305,
+    /// Key material is cleansed by AWS-LC on drop; see [`transport_cipher`].
+    send_cipher: LessSafeKey,
     send_nonce: NonceGenerator,
 
     is_initiator: bool,
@@ -286,7 +329,7 @@ impl BidiSession {
                 now,
             ),
             send_id: initiator_to_responder_id,
-            send_cipher: ChaCha20Poly1305::new(&keys.initiator_to_responder),
+            send_cipher: transport_cipher(&keys.initiator_to_responder),
             send_nonce: Default::default(),
             is_initiator: true,
         }
@@ -310,7 +353,7 @@ impl BidiSession {
                 now,
             ),
             send_id: responder_to_initiator_id,
-            send_cipher: ChaCha20Poly1305::new(&keys.responder_to_initiator),
+            send_cipher: transport_cipher(&keys.responder_to_initiator),
             send_nonce: Default::default(),
             is_initiator: false,
         }
@@ -325,15 +368,18 @@ impl BidiSession {
         let packets = packets.into_iter();
         let nonce = self.send_nonce.batch(packets.len());
         for (packet, nonce) in packets.zip(nonce) {
-            // Session encryption only fails if the provided packet can't grow, which ours can.
-            self.send_cipher
-                .encrypt_in_place(nonce.as_ref(), &[], packet)
-                .unwrap();
             let header = TransportDataHeader {
                 receiver_id: self.send_id,
                 nonce: nonce.counter,
                 ..Default::default()
             };
+            // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
+            // far beyond any packet.
+            let tag = self
+                .send_cipher
+                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
+                .expect("packet fits within the AEAD's per-nonce length limit");
+            packet.extend_from_slice(tag.as_ref());
             packet.grow_front(size_of_val(&header));
             // Write only fails if the packet is too small, and we just extended it to have
             // enough space.
@@ -672,5 +718,181 @@ mod tests {
     fn test_nonce_limit_exceeded_batch() {
         let nonces = NonceGenerator::new_with(REJECT_AFTER_MESSAGES - 10);
         nonces.batch(20);
+    }
+
+    #[test]
+    fn test_nonce_layout() {
+        // WireGuard: 32 zero bits, then the counter as a little-endian u64.
+        let nonce = Nonce::from(0x0102_0304_0506_0708);
+        assert_eq!(nonce.as_bytes(), [0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+        let nonce = aws_lc_rs::aead::Nonce::from(nonce);
+        assert_eq!(nonce.as_ref(), &[0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    /// Payload sizes for the interop tests: empty (keepalive), around the tag length, and
+    /// typical and jumbo MTU payloads.
+    const INTEROP_SIZES: &[usize] = &[0, 1, 15, 16, 17, 64, 1280, 1420, 8900];
+
+    /// Counters for the interop tests, in increasing order so they pass the replay window. The
+    /// middle value has a distinct byte in every position, to catch byte-order mistakes.
+    const INTEROP_COUNTERS: &[u64] = &[0, 1, 0x0102_0304_0506_0708, REJECT_AFTER_MESSAGES];
+
+    fn interop_key() -> SessionKey {
+        core::array::from_fn::<u8, 32, _>(|i| i as u8).into()
+    }
+
+    fn plaintext(size: usize) -> Vec<u8> {
+        (0..size).map(|i| (i * 7 + 3) as u8).collect()
+    }
+
+    /// The RustCrypto ChaCha20-Poly1305 that ts_tunnel used before aws-lc-rs, with the WireGuard
+    /// nonce built by hand rather than through [`Nonce`].
+    fn reference_cipher() -> (chacha20poly1305::ChaCha20Poly1305, impl Fn(u64) -> [u8; 12]) {
+        use chacha20poly1305::KeyInit;
+
+        let nonce = |counter: u64| {
+            let mut nonce = [0u8; 12];
+            nonce[4..].copy_from_slice(&counter.to_le_bytes());
+            nonce
+        };
+        (
+            chacha20poly1305::ChaCha20Poly1305::new(&interop_key()),
+            nonce,
+        )
+    }
+
+    /// A sending and a receiving session that both use [`interop_key`], so packets sent on one
+    /// can be received on the other.
+    fn interop_sessions() -> (EndpointState, BidiSession, ReceiveSession) {
+        let mut ids = IdMap::default();
+        let cfg = PeerConfig::new(PeerId(1), NodePublicKey::default(), Psk::default());
+        let send_handle = ids.allocate_session(cfg.id);
+        let recv_handle = ids.allocate_session(cfg.id);
+        let now = Instant::now();
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        // NOTE: reusing one key in both directions is catastrophically insecure outside tests.
+        let send = BidiSession::new_initiator(
+            &mut endpoint,
+            &cfg,
+            ts_noise::core::Session {
+                initiator_to_responder: interop_key(),
+                responder_to_initiator: interop_key(),
+                role: Role::Initiator,
+            },
+            send_handle,
+            recv_handle.id(),
+            now,
+        );
+        let recv = ReceiveSession::new(&mut endpoint, &cfg, interop_key(), recv_handle, now);
+        (endpoint, send, recv)
+    }
+
+    /// Build a transport data message for `recv` with RustCrypto, independently of
+    /// [`BidiSession::encrypt`].
+    fn reference_packet(recv: &ReceiveSession, counter: u64, plaintext: &[u8]) -> PacketMut {
+        use aead::AeadInPlace;
+
+        let (cipher, nonce) = reference_cipher();
+        let mut body = plaintext.to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached(&nonce(counter).into(), &[], &mut body)
+            .unwrap();
+
+        let header = TransportDataHeader {
+            receiver_id: recv.id(),
+            nonce: counter.into(),
+            ..Default::default()
+        };
+        let mut pkt = PacketMut::from(header.as_bytes());
+        pkt.extend_from_slice(&body);
+        pkt.extend_from_slice(&tag);
+        pkt
+    }
+
+    /// Packets we encrypt are byte-identical to RustCrypto's output, and RustCrypto decrypts them.
+    #[test]
+    fn test_encrypt_interop() {
+        use aead::AeadInPlace;
+
+        let (_endpoint, mut send, recv) = interop_sessions();
+        let (cipher, nonce) = reference_cipher();
+
+        for &size in INTEROP_SIZES {
+            for &counter in INTEROP_COUNTERS {
+                let plaintext = plaintext(size);
+                let expected = reference_packet(&recv, counter, &plaintext);
+
+                send.send_nonce = NonceGenerator::new_with(counter);
+                let mut pkt = PacketMut::from(&plaintext[..]);
+                send.encrypt([&mut pkt]);
+                assert_eq!(pkt, expected, "size {size}, counter {counter:#x}");
+
+                let (header, body) = pkt.as_ref().split_at(size_of::<TransportDataHeader>());
+                assert_eq!(header, &expected.as_ref()[..header.len()]);
+                let (ciphertext, tag) = body.split_at(size);
+                let mut decrypted = ciphertext.to_vec();
+                cipher
+                    .decrypt_in_place_detached(
+                        &nonce(counter).into(),
+                        &[],
+                        &mut decrypted,
+                        tag.into(),
+                    )
+                    .unwrap();
+                assert_eq!(decrypted, plaintext, "size {size}, counter {counter:#x}");
+            }
+        }
+    }
+
+    /// Packets RustCrypto encrypts decrypt to exactly the original plaintext, with the header
+    /// and tag removed.
+    #[test]
+    fn test_decrypt_interop() {
+        for &size in INTEROP_SIZES {
+            let (_endpoint, _send, mut recv) = interop_sessions();
+            for &counter in INTEROP_COUNTERS {
+                let plaintext = plaintext(size);
+                let mut pkt = reference_packet(&recv, counter, &plaintext);
+                assert_eq!(
+                    recv.decrypt_one(&mut pkt),
+                    Ok(()),
+                    "size {size}, counter {counter:#x}"
+                );
+                assert_eq!(pkt.as_ref(), plaintext, "size {size}, counter {counter:#x}");
+            }
+        }
+    }
+
+    /// Tampered and truncated packets are rejected without advancing the replay window.
+    #[test]
+    fn test_decrypt_rejects_bad_packets() {
+        let (_endpoint, _send, mut recv) = interop_sessions();
+        let plaintext = plaintext(64);
+        let valid = reference_packet(&recv, 5, &plaintext);
+        let header_len = size_of::<TransportDataHeader>();
+
+        // Flip one bit in the first ciphertext byte, then in the last tag byte.
+        for idx in [header_len, valid.len() - 1] {
+            let mut pkt = valid.clone();
+            pkt.as_mut()[idx] ^= 1;
+            assert_eq!(recv.decrypt_one(&mut pkt), Err(DecryptError::Aead));
+        }
+        // A header followed by fewer bytes than a tag.
+        for len in 0..TAG_LEN {
+            let mut pkt = valid.clone();
+            pkt.truncate(header_len + len);
+            assert_eq!(recv.decrypt_one(&mut pkt), Err(DecryptError::Aead));
+        }
+        // A header and a tag with the ciphertext cut out.
+        let mut pkt = PacketMut::from(&valid.as_ref()[..header_len]);
+        pkt.extend_from_slice(&valid.as_ref()[valid.len() - TAG_LEN..]);
+        assert_eq!(recv.decrypt_one(&mut pkt), Err(DecryptError::Aead));
+
+        // None of those marked counter 5 as seen.
+        let mut pkt = valid.clone();
+        assert_eq!(recv.decrypt_one(&mut pkt), Ok(()));
+        assert_eq!(pkt.as_ref(), plaintext);
+        let mut pkt = valid;
+        assert_eq!(recv.decrypt_one(&mut pkt), Err(DecryptError::Replay));
     }
 }
