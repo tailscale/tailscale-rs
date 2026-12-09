@@ -11,6 +11,7 @@
 //! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
 //! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
+//! | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer requested for the direct UDP underlay sockets, bytes (0 = OS default) | 7 MiB |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
 //! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
@@ -25,6 +26,7 @@ const TCP_BUFFER_SIZE: &str = "TS_RS_BENCH_TCP_BUFFER_SIZE";
 const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
 const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
 const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
+const UNDERLAY_SOCKET_BUFFER: &str = "TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER";
 
 /// The netstack configuration the runtime uses when nothing is overridden.
 fn default_config() -> Config {
@@ -40,23 +42,28 @@ pub(crate) fn netstack_config() -> Config {
     netstack_config_from(|name| std::env::var(name).ok())
 }
 
+/// Parse the variable `name`, logging (and ignoring) values outside `range`.
+fn parse_var(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    range: core::ops::RangeInclusive<usize>,
+) -> Option<usize> {
+    let raw = get(name)?;
+    match raw.trim().parse::<usize>() {
+        Ok(v) if range.contains(&v) => {
+            tracing::warn!(name, value = v, "using benchmark setting");
+            Some(v)
+        }
+        _ => {
+            tracing::error!(name, value = %raw, ?range, "ignoring invalid benchmark setting");
+            None
+        }
+    }
+}
+
 fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
     let mut config = default_config();
-
-    // Parse a variable, warning about (and ignoring) values outside `range`.
-    let parse = |name: &str, range: core::ops::RangeInclusive<usize>| -> Option<usize> {
-        let raw = get(name)?;
-        match raw.trim().parse::<usize>() {
-            Ok(v) if range.contains(&v) => {
-                tracing::warn!(name, value = v, "using benchmark setting");
-                Some(v)
-            }
-            _ => {
-                tracing::error!(name, value = %raw, ?range, "ignoring invalid benchmark setting");
-                None
-            }
-        }
-    };
+    let parse = |name: &str, range| parse_var(&get, name, range);
 
     if let Some(mtu) = parse(MTU, 1280..=65535) {
         config.mtu = mtu;
@@ -75,6 +82,18 @@ fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
     }
 
     config
+}
+
+/// The kernel buffer size to request for the direct UDP underlay sockets, in bytes, or `None` to
+/// leave the OS default.
+pub(crate) fn underlay_socket_buffer_size() -> Option<usize> {
+    underlay_socket_buffer_size_from(|name| std::env::var(name).ok())
+}
+
+fn underlay_socket_buffer_size_from(get: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    let size = parse_var(&get, UNDERLAY_SOCKET_BUFFER, 0..=1 << 30)
+        .unwrap_or(crate::sockbuf::DEFAULT_SOCKET_BUFFER_SIZE);
+    (size > 0).then_some(size)
 }
 
 #[cfg(test)]
@@ -126,5 +145,23 @@ mod tests {
             (UDP_MESSAGE_COUNT, "0"),
         ]);
         assert_eq!(c, default_config());
+    }
+
+    fn underlay_buffer(value: Option<&str>) -> Option<usize> {
+        underlay_socket_buffer_size_from(|name| {
+            (name == UNDERLAY_SOCKET_BUFFER)
+                .then_some(value)
+                .flatten()
+                .map(str::to_string)
+        })
+    }
+
+    #[test]
+    fn underlay_socket_buffer() {
+        let default = Some(crate::sockbuf::DEFAULT_SOCKET_BUFFER_SIZE);
+        assert_eq!(underlay_buffer(None), default);
+        assert_eq!(underlay_buffer(Some("1048576")), Some(1 << 20));
+        assert_eq!(underlay_buffer(Some("0")), None);
+        assert_eq!(underlay_buffer(Some("huge")), default);
     }
 }

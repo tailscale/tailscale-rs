@@ -14,6 +14,10 @@ Put changes for the upcoming release here!
   by the `tsperf` benchmark tool to inject packets into the dataplane without the netstack. It isn't
   a supported API and may change or go away.
 - Added (Rust API): `Device::peers` lists all peers in the netmap.
+- Changed (ts_runtime): the direct UDP underlay sockets request 7 MiB kernel send and receive
+  buffers, as the Go client does, so bursts of large packets aren't dropped. On Linux, processes
+  with `CAP_NET_ADMIN` get the full size; others are capped at `net.core.rmem_max` /
+  `net.core.wmem_max`, and a warning is logged if that's far below the request.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

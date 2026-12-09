@@ -19,6 +19,18 @@ On both hosts:
   `PERF_CMD` says otherwise), and `iperf3` for iperf3 runs.
 - A checkout at `TSPERF_REPO` with `tsperf` built:
   `cargo build --profile profiling -p ts_devtools --bin tsperf`.
+- `net.core.rmem_max` and `net.core.wmem_max` of at least the underlay socket buffer size
+  tailscale-rs requests (7 MiB by default, or `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER`). Processes
+  without `CAP_NET_ADMIN` are capped at these values, and the Linux defaults (212992) drop most
+  of a burst of jumbo packets. The runtime logs the sizes it got at startup (a warning if they're
+  far below the request); `rig.txt` records the sysctls.
+
+  ```sh
+  sudo sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032
+  # To keep them across reboots:
+  printf 'net.core.rmem_max = 7340032\nnet.core.wmem_max = 7340032\n' |
+      sudo tee /etc/sysctl.d/90-tsperf-sockbuf.conf
+  ```
 - For tailscale-rs runs, a key file that is already authorized, or an auth key passed via
   `TSPERF_SERVER_ARGS` / `TSPERF_CLIENT_ARGS` (`-k ...`). The tailnet ACLs must allow TCP and UDP
   between the two nodes, over IPv4 and IPv6 (raw mode uses IPv6).
@@ -57,6 +69,7 @@ The runtime reads these hidden, unsupported settings from the environment
 | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel (0 = unbounded) | 128 |
 | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length | 32 |
+| `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer for the direct UDP underlay sockets, bytes (0 = OS default) | 7340032 (7 MiB) |
 | `TOKIO_WORKER_THREADS` | Tokio worker threads (tokio's own variable; `tsperf --workers` overrides it) | one per CPU |
 
 `tsperf -J` records the values each side ran with under `.start.tsperf.settings`.

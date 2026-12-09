@@ -33,6 +33,7 @@ pub mod raw_overlay;
 mod registry;
 mod retained_bus;
 mod route_updater;
+mod sockbuf;
 mod src_filter;
 mod stunner;
 mod task;

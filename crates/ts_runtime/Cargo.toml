@@ -56,6 +56,10 @@ rand.workspace = true
 bytes.workspace = true
 itertools.workspace = true
 zerocopy.workspace = true
+socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 itertools.workspace = true

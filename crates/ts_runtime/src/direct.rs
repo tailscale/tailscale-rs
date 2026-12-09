@@ -153,7 +153,12 @@ impl kameo::Actor for DirectActor {
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
             .await?;
 
+        let buffer_size = crate::bench_settings::underlay_socket_buffer_size();
+
         let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        if let Some(size) = buffer_size {
+            crate::sockbuf::configure(&sock4, size, "udp4");
+        }
         let sock4 = Arc::new(sock4);
         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
 
@@ -161,6 +166,9 @@ impl kameo::Actor for DirectActor {
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
         if let Some(sock6) = sock6.as_ref() {
+            if let Some(size) = buffer_size {
+                crate::sockbuf::configure(sock6, size, "udp6");
+            }
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
             slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
         } else {
