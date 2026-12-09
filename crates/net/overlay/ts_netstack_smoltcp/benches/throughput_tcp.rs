@@ -106,7 +106,10 @@ async fn run(args: Args) -> common::Result<()> {
     let mut send_socks = Vec::with_capacity(n_conns);
     for i in 0..n_conns {
         let local = SocketAddr::from((common::NETSTACK_IP2, common::PORT + 1 + i as u16));
-        send_socks.push(ch2.tcp_connect(local, common::netstack_endpoint()).await?);
+        send_socks.push(
+            ch2.tcp_connect(local.ip(), Some(local.port()), common::netstack_endpoint())
+                .await?,
+        );
     }
     let recv_socks = accept_task.await??;
     tracing::trace!("ready");

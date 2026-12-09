@@ -26,8 +26,9 @@ mod wake_device;
 
 #[doc(inline)]
 pub use command::{
-    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Request, Response,
-    raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
+    BadRequestReason, Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind,
+    Request, Response, raw, request, request_blocking, request_nonblocking, stack_control, tcp,
+    udp,
 };
 pub use config::Config;
 pub use pipe::{Pipe, PipeDev};
@@ -55,6 +56,11 @@ pub struct Netstack {
     /// Set of TCP socket handles that are expected to close in the future, held onto for
     /// graceful shutdown.
     pending_tcp_closes: Vec<SocketHandle>,
+
+    /// Where the search for a free ephemeral port starts for the next TCP connect that didn't
+    /// ask for a port. Advancing it spreads connections over the range, so a just-closed port
+    /// isn't reused at once.
+    next_ephemeral_port: u16,
 
     /// Active TCP listeners.
     ///
@@ -105,6 +111,7 @@ impl Netstack {
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
+            next_ephemeral_port: *socket_impl::tcp::EPHEMERAL_PORTS.start(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }

@@ -58,7 +58,7 @@ fn listener_accepts_half_closed_connection() {
     // Establish the connection, send a request, and drop the client to send a `FIN` from the client
     // to the listener, all before calling accept_blocking() on the listener...
     let client = client_ch
-        .tcp_connect_blocking(client_ep, server_ep)
+        .tcp_connect_blocking(client_ep.ip(), Some(client_ep.port()), server_ep)
         .unwrap();
     client.send_blocking(b"request").unwrap();
     // TODO (dylan): This should be a shutdown() (or equivalent) to half-close the client socket

@@ -13,8 +13,11 @@ fn main() -> common::Result<()> {
     let listener = stack2.tcp_listen_blocking(common::netstack2_endpoint())?;
     std::thread::spawn(move || common::netstack_listen(listener));
 
-    let sock =
-        stack1.tcp_connect_blocking(common::netstack_endpoint(), common::netstack2_endpoint())?;
+    let sock = stack1.tcp_connect_blocking(
+        common::netstack_endpoint().ip(),
+        None,
+        common::netstack2_endpoint(),
+    )?;
 
     tracing::debug!(?sock, "netstack stream connected");
 

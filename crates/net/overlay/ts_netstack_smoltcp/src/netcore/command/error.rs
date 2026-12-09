@@ -79,6 +79,16 @@ impl Error {
     pub const fn wrong_ip_version() -> Self {
         Error::BadRequest(BadRequestReason::WrongIpVersion)
     }
+
+    /// The requested local port is already in use.
+    pub const fn addr_in_use() -> Self {
+        Error::BadRequest(BadRequestReason::AddrInUse)
+    }
+
+    /// Every ephemeral port is in use.
+    pub const fn no_free_port() -> Self {
+        Error::BadRequest(BadRequestReason::NoFreePort)
+    }
 }
 
 /// Informational detail on the kind of internal error.
@@ -134,6 +144,10 @@ pub enum BadRequestReason {
     ///
     /// I.e., tried to send to an IPv6 peer on an IPv4 socket or vice versa.
     WrongIpVersion,
+    /// The requested local port is already in use by another socket on the same address.
+    AddrInUse,
+    /// No local port was requested, and every ephemeral port is in use.
+    NoFreePort,
 }
 
 impl fmt::Display for BadRequestReason {
@@ -149,6 +163,8 @@ impl fmt::Display for BadRequestReason {
             BadRequestReason::WrongIpVersion => {
                 write!(f, "wrong ip version")
             }
+            BadRequestReason::AddrInUse => write!(f, "local address already in use"),
+            BadRequestReason::NoFreePort => write!(f, "no free ephemeral port"),
         }
     }
 }
@@ -237,6 +253,10 @@ impl From<UdpSendError> for Error {
 impl From<Error> for std::io::Error {
     fn from(value: Error) -> Self {
         match value {
+            Error::BadRequest(BadRequestReason::AddrInUse) => std::io::ErrorKind::AddrInUse.into(),
+            Error::BadRequest(BadRequestReason::NoFreePort) => {
+                std::io::ErrorKind::AddrNotAvailable.into()
+            }
             Error::BadRequest(_) => std::io::ErrorKind::InvalidInput.into(),
             Error::ConnectionReset => std::io::ErrorKind::ConnectionReset.into(),
             other => std::io::Error::other(other),

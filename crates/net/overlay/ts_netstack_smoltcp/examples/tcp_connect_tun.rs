@@ -20,8 +20,11 @@ fn main() -> common::Result<()> {
     let host_tun_listener = std::net::TcpListener::bind(common::tun_endpoint())?;
     std::thread::spawn(move || host_listen(host_tun_listener));
 
-    let sock =
-        stack_handle.tcp_connect_blocking(common::netstack_endpoint(), common::tun_endpoint())?;
+    let sock = stack_handle.tcp_connect_blocking(
+        common::netstack_endpoint().ip(),
+        None,
+        common::tun_endpoint(),
+    )?;
     tracing::debug!(?sock, "netstack stream connected");
 
     assert_eq!(sock.local_addr(), common::netstack_endpoint());

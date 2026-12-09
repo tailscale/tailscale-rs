@@ -2,7 +2,7 @@
 
 use core::{
     fmt::{Debug, Formatter},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
 };
 
 use bytes::Bytes;
@@ -24,12 +24,18 @@ impl From<ConnectionResetOrClosed> for std::io::Error {
 
 /// Commands for controlling TCP streams.
 pub enum Command {
-    /// Connect from the given local endpoint to the given remote endpoint.
+    /// Connect from `local_ip` to the given remote endpoint.
     ///
-    /// Neither endpoint may use an unspecified (zero) port.
+    /// The remote endpoint may not use an unspecified (zero) port.
     Connect {
-        /// The local endpoint to connect from.
-        local_endpoint: SocketAddr,
+        /// The local address to connect from.
+        local_ip: IpAddr,
+        /// The local port to connect from. If `None`, the netstack picks an ephemeral port no
+        /// other TCP socket on `local_ip` is using. If `Some` and that port is in use, the
+        /// connect fails with [`BadRequestReason::AddrInUse`].
+        ///
+        /// [`BadRequestReason::AddrInUse`]: crate::netcore::BadRequestReason::AddrInUse
+        local_port: Option<u16>,
         /// The remote endpoint to connect to.
         remote_endpoint: SocketAddr,
     },
@@ -70,11 +76,13 @@ impl Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Connect {
-                local_endpoint,
+                local_ip,
+                local_port,
                 remote_endpoint,
             } => f
                 .debug_struct("Connect")
-                .field("local_endpoint", local_endpoint)
+                .field("local_ip", local_ip)
+                .field("local_port", local_port)
                 .field("remote_endpoint", remote_endpoint)
                 .finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
@@ -96,6 +104,9 @@ pub enum Response {
     Connected {
         /// Handle for the newly created socket.
         handle: SocketHandle,
+        /// The local endpoint the connection was made from, including the port the netstack
+        /// picked if none was requested.
+        local_endpoint: SocketAddr,
     },
 
     /// Sent `n` bytes over the connection
@@ -126,9 +137,14 @@ impl From<Response> for command::Response {
 impl Debug for Response {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Connected { handle } => {
-                f.debug_struct("Connected").field("handle", handle).finish()
-            }
+            Self::Connected {
+                handle,
+                local_endpoint,
+            } => f
+                .debug_struct("Connected")
+                .field("handle", handle)
+                .field("local_endpoint", local_endpoint)
+                .finish(),
             Self::Sent { n } => f.debug_struct("Sent").field("n", n).finish(),
             Self::Recv { buf } => f.debug_struct("Recv").field("buf_len", &buf.len()).finish(),
             Self::Finished => f.write_str("Finished"),

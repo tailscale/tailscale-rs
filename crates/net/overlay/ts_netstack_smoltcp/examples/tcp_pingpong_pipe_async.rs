@@ -16,7 +16,11 @@ async fn main() -> common::Result<()> {
     tokio::spawn(common::netstack_listen(listener));
 
     let sock = stack1
-        .tcp_connect(common::netstack_endpoint(), common::netstack2_endpoint())
+        .tcp_connect(
+            common::netstack_endpoint().ip(),
+            None,
+            common::netstack2_endpoint(),
+        )
         .await?;
 
     tracing::debug!(?sock, "netstack stream connected");

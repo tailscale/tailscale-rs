@@ -14,7 +14,7 @@ pub mod tcp;
 pub mod udp;
 
 pub use channel::{Channel, HasChannel};
-pub use error::{Error, InternalErrorKind};
+pub use error::{BadRequestReason, Error, InternalErrorKind};
 pub use request::{ChannelClosedError, request, request_blocking, request_nonblocking};
 
 /// Request to a netstack bearing a command to execute.

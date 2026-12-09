@@ -241,7 +241,6 @@ ts_packet = { workspace = true, optional = true }
 axum = { version = "0.8", optional = true }
 bytes = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
-rand.workspace = true
 ratatui = { version = "0.30", optional = true }
 # exclude rsa to avoid https://rustsec.org/advisories/RUSTSEC-2023-0071
 russh = { version = "0.65", optional = true, default-features = false, features = ["flate2", "aws-lc-rs"] }
@@ -257,6 +256,7 @@ cfg-if.workspace = true
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }
 
 [dev-dependencies]
+rand.workspace = true
 # Dependencies for examples
 clap = { workspace = true, features = ["derive", "env", "string"] }
 chrono.workspace = true

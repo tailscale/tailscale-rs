@@ -1,4 +1,4 @@
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 
 use smoltcp::wire;
 
@@ -30,22 +30,26 @@ pub trait CreateSocket {
         local_endpoint: SocketAddr,
     ) -> impl Future<Output = Result<TcpListener, netcore::Error>> + Send;
 
-    /// Create a new [`TcpStream`] bound to the given `local` address and connected to
-    /// the given `remote`.
+    /// Create a new [`TcpStream`] from `local_ip` and connected to the given `remote`.
+    ///
+    /// With `local_port: None`, the netstack picks an ephemeral port that no other TCP socket on
+    /// `local_ip` is using. With `Some`, that port is used, or the connect fails with
+    /// [`BadRequestReason::AddrInUse`] if it's already in use.
     ///
     /// Waits for the handshake to complete before returning.
+    ///
+    /// [`BadRequestReason::AddrInUse`]: netcore::BadRequestReason::AddrInUse
     fn tcp_connect_blocking(
         &self,
-        local_endpoint: SocketAddr,
+        local_ip: IpAddr,
+        local_port: Option<u16>,
         remote_endpoint: SocketAddr,
     ) -> Result<TcpStream, netcore::Error>;
-    /// Asynchronously create a new [`TcpStream`] bound to the given `local` address and
-    /// connected to the given `remote`.
-    ///
-    /// Waits for the handshake to complete before returning.
+    /// Asynchronously create a new [`TcpStream`]; see [`Self::tcp_connect_blocking`].
     fn tcp_connect(
         &self,
-        local_endpoint: SocketAddr,
+        local_ip: IpAddr,
+        local_port: Option<u16>,
         remote_endpoint: SocketAddr,
     ) -> impl Future<Output = Result<TcpStream, netcore::Error>> + Send;
 
@@ -126,18 +130,26 @@ where
 
     fn tcp_connect_blocking(
         &self,
-        local_endpoint: SocketAddr,
+        local_ip: IpAddr,
+        local_port: Option<u16>,
         remote_endpoint: SocketAddr,
     ) -> Result<TcpStream, netcore::Error> {
         let resp = self.request_blocking(
             None,
             tcp::stream::Command::Connect {
                 remote_endpoint,
-                local_endpoint,
+                local_ip,
+                local_port,
             },
         )?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        try_response_as!(
+            resp,
+            tcp::stream::Response::Connected {
+                handle,
+                local_endpoint
+            }
+        );
 
         Ok(TcpStream::new(
             self.command_channel(),
@@ -149,7 +161,8 @@ where
 
     async fn tcp_connect(
         &self,
-        local_endpoint: SocketAddr,
+        local_ip: IpAddr,
+        local_port: Option<u16>,
         remote_endpoint: SocketAddr,
     ) -> Result<TcpStream, netcore::Error> {
         let resp = self
@@ -157,12 +170,19 @@ where
                 None,
                 tcp::stream::Command::Connect {
                     remote_endpoint,
-                    local_endpoint,
+                    local_ip,
+                    local_port,
                 },
             )
             .await?;
 
-        try_response_as!(resp, tcp::stream::Response::Connected { handle });
+        try_response_as!(
+            resp,
+            tcp::stream::Response::Connected {
+                handle,
+                local_endpoint
+            }
+        );
 
         Ok(TcpStream::new(
             self.command_channel(),

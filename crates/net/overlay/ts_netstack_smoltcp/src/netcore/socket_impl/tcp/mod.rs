@@ -8,6 +8,7 @@ mod listener;
 mod stream;
 
 pub use listener::{ListenerHandle, TcpListenerState};
+pub(crate) use stream::EPHEMERAL_PORTS;
 
 impl netcore::Netstack {
     fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {

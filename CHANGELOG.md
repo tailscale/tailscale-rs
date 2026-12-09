@@ -6,6 +6,16 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (Rust API): `Device::tcp_connect` picked a random local port without checking whether it
+  was in use, so about one in eight batches of 65 connections reused a port, and the colliding
+  connect hung forever. The netstack now picks a port no other connection on that address is
+  using.
+- **Breaking** (ts_netstack_smoltcp): `CreateSocket::tcp_connect{,_blocking}` take `local_ip` and
+  `local_port: Option<u16>` instead of a local `SocketAddr`. With `None`, the netstack picks a free
+  ephemeral port (49152–65535). With `Some`, a port already in use by a TCP socket on that address
+  (connected, closing, or listening) fails with the new `BadRequestReason::AddrInUse` (or
+  `NoFreePort` when the range is exhausted) instead of hanging. `tcp::stream::Command::Connect`
+  and `Response::Connected` change to match, and `netcore::BadRequestReason` is now exported.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
