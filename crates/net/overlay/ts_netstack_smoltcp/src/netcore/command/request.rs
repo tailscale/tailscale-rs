@@ -159,7 +159,19 @@ pub fn request_nonblocking(
             resp: resp_tx,
             complete_if_channel_dropped: true,
         }) {
-            Ok(_) | Err(flume::TrySendError::Full(_)) => Ok(()),
+            Ok(_) => Ok(()),
+            // The request is lost: for a socket's `Drop`, that means it's never closed (a TCP
+            // stream never sends its FIN). This has been silent; make it visible while we work out
+            // whether it happens, and how `Drop` should avoid it without a load-only fallback.
+            Err(flume::TrySendError::Full(req)) => {
+                tracing::warn!(
+                    handle = ?req.handle,
+                    command = ?req.command,
+                    capacity = ?command_tx.capacity(),
+                    "netstack command queue full; dropping nonblocking request"
+                );
+                Ok(())
+            }
             Err(flume::TrySendError::Disconnected(_)) => Err(ChannelClosedError),
         }
     }
@@ -168,4 +180,26 @@ pub fn request_nonblocking(
     let ch = ch.borrow();
 
     _request_nonblocking(ch, handle, command.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netcore::tcp::stream::Command as TcpStreamCommand;
+
+    /// A full queue drops the request (and logs it) rather than blocking or failing, and a
+    /// closed one is an error.
+    #[test]
+    fn nonblocking_request_on_a_full_queue() {
+        let (tx, rx) = flume::bounded::<Request>(1);
+        request_nonblocking(&tx, None, TcpStreamCommand::Close).unwrap();
+        request_nonblocking(&tx, None, TcpStreamCommand::Close).unwrap();
+        assert_eq!(rx.len(), 1);
+
+        drop(rx);
+        assert_eq!(
+            request_nonblocking(&tx, None, TcpStreamCommand::Close),
+            Err(ChannelClosedError)
+        );
+    }
 }
