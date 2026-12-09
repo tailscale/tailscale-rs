@@ -1,0 +1,602 @@
+//! TCP recovery from lost segments.
+//!
+//! Two netstacks are connected through a middlebox that forwards packets between them and can drop
+//! chosen ones. Benchmarks over a slightly lossy link saw connections that never finished opening
+//! (a lost SYN) and streams that never saw EOF (a lost FIN); these tests check that each is
+//! retransmitted and the connection completes.
+
+use core::{net::SocketAddr, time::Duration};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use ts_netstack_smoltcp::{
+    Netstack, WakingPipe, WakingPipeDev,
+    netcore::{Channel, HasChannel, NetstackControl},
+    netsock::CreateSocket,
+};
+
+/// How long a step may take. smoltcp's first retransmission is after about a second, so a lost
+/// segment that is retransmitted completes well within this.
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_ACK: u8 = 0x10;
+
+/// The TCP flags of an IPv4 packet, if it's TCP.
+fn tcp_flags(pkt: &[u8]) -> Option<u8> {
+    let ihl = usize::from(pkt.first()? & 0x0f) * 4;
+    (*pkt.get(9)? == 6).then_some(*pkt.get(ihl + 13)?)
+}
+
+/// Decides which packets in one direction to drop.
+type Filter = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
+/// Drop the first `n` packets in this direction for which `pred` holds, counting drops in
+/// `dropped`.
+fn drop_first(
+    n: usize,
+    dropped: Arc<AtomicUsize>,
+    pred: impl Fn(u8) -> bool + Send + 'static,
+) -> Filter {
+    Box::new(move |pkt| {
+        let hit = tcp_flags(pkt).is_some_and(&pred) && dropped.load(Ordering::Relaxed) < n;
+        if hit {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    })
+}
+
+fn keep_all() -> Filter {
+    Box::new(|_| false)
+}
+
+/// Forward packets from `from` to `to` forever, except those `filter` drops.
+fn forward(mut from: WakingPipe, to: ts_netstack_smoltcp::WakingPipeSender, mut filter: Filter) {
+    std::thread::spawn(move || {
+        while let Some(pkt) = from.rx.recv() {
+            if !filter(&pkt) {
+                to.send(&pkt);
+            }
+        }
+    });
+}
+
+/// Start client and server netstacks (as tokio tasks, as the runtime does) connected through a
+/// middlebox applying `to_server` and `to_client`. Returns their command channels.
+async fn connect_through(to_server: Filter, to_client: Filter) -> (Channel, Channel) {
+    connect_through_with(to_server, to_client, 1500, Default::default()).await
+}
+
+/// [`connect_through`] with a device `mtu` and netstack `config`.
+async fn connect_through_with(
+    to_server: Filter,
+    to_client: Filter,
+    mtu: usize,
+    config: ts_netstack_smoltcp::netcore::Config,
+) -> (Channel, Channel) {
+    let (client_end, mid_client) = WakingPipe::new(None);
+    let (mid_server, server_end) = WakingPipe::new(None);
+
+    let (client_tx, server_tx) = (mid_client.tx.clone(), mid_server.tx.clone());
+    forward(mid_client, server_tx, to_server);
+    forward(mid_server, client_tx, to_client);
+
+    let dev = |pipe| WakingPipeDev {
+        pipe,
+        mtu,
+        medium: smoltcp::phy::Medium::Ip,
+    };
+    let config = ts_netstack_smoltcp::netcore::Config { mtu, ..config };
+    let client = Netstack::new(dev(client_end), config.clone());
+    let server = Netstack::new(dev(server_end), config);
+    let (client_ch, server_ch) = (client.command_channel(), server.command_channel());
+    client.spawn_tokio();
+    server.spawn_tokio();
+
+    client_ch.set_ips([CLIENT.ip()]).await.unwrap();
+    server_ch.set_ips([SERVER.ip()]).await.unwrap();
+    (client_ch, server_ch)
+}
+
+const CLIENT: SocketAddr = SocketAddr::new(
+    core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 64, 0, 2)),
+    32768,
+);
+const SERVER: SocketAddr = SocketAddr::new(
+    core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 64, 0, 1)),
+    80,
+);
+
+async fn step<T>(what: &str, fut: impl Future<Output = T>) -> T {
+    tokio::time::timeout(STEP_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {STEP_TIMEOUT:?}: {what}"))
+}
+
+/// The client's first SYN is lost; the connection still opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_survives_lost_syn() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let syn = |f| f & TCP_SYN != 0 && f & TCP_ACK == 0;
+    let (client_ch, server_ch) =
+        connect_through(drop_first(1, dropped.clone(), syn), keep_all()).await;
+
+    let listener = server_ch.tcp_listen(SERVER).await.unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await });
+
+    let conn = step(
+        "connecting",
+        client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+    )
+    .await
+    .unwrap();
+    let _server_conn = step("accepting", accept).await.unwrap().unwrap();
+    assert_eq!(dropped.load(Ordering::Relaxed), 1, "the SYN wasn't dropped");
+    drop(conn);
+}
+
+/// The server's first FIN is lost; the client still sees EOF after all the data.
+#[tokio::test(flavor = "multi_thread")]
+async fn eof_survives_lost_fin() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let fin = |f| f & TCP_FIN != 0;
+    let (client_ch, server_ch) =
+        connect_through(keep_all(), drop_first(1, dropped.clone(), fin)).await;
+
+    let listener = server_ch.tcp_listen(SERVER).await.unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await });
+    let client = step(
+        "connecting",
+        client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+    )
+    .await
+    .unwrap();
+    let server = step("accepting", accept).await.unwrap().unwrap();
+
+    step("sending", server.send(b"response")).await.unwrap();
+    drop(server);
+
+    let mut got = vec![];
+    let mut buf = [0u8; 64];
+    loop {
+        let n = step("reading until EOF", client.recv(&mut buf))
+            .await
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"response");
+    assert_eq!(dropped.load(Ordering::Relaxed), 1, "the FIN wasn't dropped");
+}
+
+/// Drop the `i`th packet (counting from 0) in this direction, recording it in `dropped`.
+fn drop_nth(i: usize, dropped: Arc<std::sync::Mutex<Option<u8>>>) -> Filter {
+    let mut seen = 0;
+    Box::new(move |pkt| {
+        let hit = seen == i;
+        seen += 1;
+        if hit {
+            *dropped.lock().unwrap() = tcp_flags(pkt);
+        }
+        hit
+    })
+}
+
+/// Bytes the server sends: more than the TCP send buffer, so the close is queued behind data, as
+/// in the benchmarks.
+const TRANSFER: usize = 256 << 10;
+
+/// Connect, have the server send [`TRANSFER`] bytes and close, and read them to EOF.
+async fn exchange(client_ch: Channel, server_ch: Channel) -> Result<(), String> {
+    let t = |what: &'static str| move |_| what.to_string();
+    let listener = server_ch
+        .tcp_listen(SERVER)
+        .await
+        .map_err(|e| e.to_string())?;
+    let accept = tokio::spawn(async move { listener.accept().await });
+    let client = tokio::time::timeout(
+        STEP_TIMEOUT,
+        client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+    )
+    .await
+    .map_err(t("connect timed out"))?
+    .map_err(|e| e.to_string())?;
+    let server = tokio::time::timeout(STEP_TIMEOUT, accept)
+        .await
+        .map_err(t("accept timed out"))?
+        .unwrap()
+        .map_err(|e| e.to_string())?;
+
+    tokio::spawn(async move {
+        let data = vec![0xa5u8; TRANSFER];
+        let mut sent = 0;
+        while sent < data.len() {
+            sent += server.send(&data[sent..]).await.unwrap();
+        }
+        drop(server);
+    });
+
+    let mut got = 0;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = tokio::time::timeout(STEP_TIMEOUT, client.recv(&mut buf))
+            .await
+            .map_err(|_| format!("read timed out after {got} bytes"))?
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    if got != TRANSFER {
+        return Err(format!("EOF after {got} of {TRANSFER} bytes"));
+    }
+    Ok(())
+}
+
+/// Drop each packet of a short transfer in turn, in each direction, and check that the transfer
+/// still completes and the client sees EOF. Uses the runtime's netstack settings at a jumbo MTU.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_single_loss_is_recovered() {
+    const MTU: usize = 8900;
+    let config = || ts_netstack_smoltcp::netcore::Config {
+        tcp_buffer_size: 64 << 10,
+        command_channel_capacity: Some(128),
+        ..Default::default()
+    };
+
+    // Count the packets in each direction of a clean run.
+    let (to_server, to_client) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let count = |n: Arc<AtomicUsize>| -> Filter {
+        Box::new(move |_| {
+            n.fetch_add(1, Ordering::Relaxed);
+            false
+        })
+    };
+    let (c, s) = connect_through_with(
+        count(to_server.clone()),
+        count(to_client.clone()),
+        MTU,
+        config(),
+    )
+    .await;
+    exchange(c, s).await.expect("clean run");
+    // Let the final ACKs through before reading the counts.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counts = [
+        to_server.load(Ordering::Relaxed),
+        to_client.load(Ordering::Relaxed),
+    ];
+    // The counts vary a little with timing (ACKs can be coalesced).
+    assert!(
+        counts.iter().all(|&n| n >= 5) && counts.iter().sum::<usize>() >= 30,
+        "too few packets to be a useful sweep: {counts:?}"
+    );
+    eprintln!("dropping each of {counts:?} packets (to server, to client) in turn");
+
+    let mut runs = tokio::task::JoinSet::new();
+    for (dir, &n) in ["to server", "to client"].iter().zip(&counts) {
+        for i in 0..n {
+            let dropped = Arc::new(std::sync::Mutex::new(None));
+            let (up, down) = match *dir {
+                "to server" => (drop_nth(i, dropped.clone()), keep_all()),
+                _ => (keep_all(), drop_nth(i, dropped.clone())),
+            };
+            runs.spawn(async move {
+                let (c, s) = connect_through_with(up, down, MTU, config()).await;
+                let res = exchange(c, s).await;
+                (*dir, i, *dropped.lock().unwrap(), res)
+            });
+        }
+    }
+
+    let mut failures = vec![];
+    while let Some(r) = runs.join_next().await {
+        let (dir, i, flags, res) = r.unwrap();
+        if let Err(e) = res {
+            failures.push(format!("{dir} packet {i} (flags {flags:#04x?}): {e}"));
+        }
+    }
+    failures.sort();
+    assert!(
+        failures.is_empty(),
+        "{} of {} single losses weren't recovered (packets per direction: {counts:?}):\n{}",
+        failures.len(),
+        counts.iter().sum::<usize>(),
+        failures.join("\n")
+    );
+}
+
+/// Drop each packet with probability `p`, deterministically from `seed`.
+fn drop_random(p: f64, mut seed: u64, dropped: Arc<AtomicUsize>) -> Filter {
+    Box::new(move |_| {
+        // xorshift64*
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let r = seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11;
+        let hit = (r as f64) < p * (1u64 << 53) as f64;
+        if hit {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    })
+}
+
+/// The benchmark's shape: many streams in both directions at once over a slightly lossy link,
+/// each sending for a while, then closing. Every stream must connect, and every reader must see
+/// EOF after all its data.
+///
+/// Slow, so ignored by default. `TCP_LOSS_SEEDS` (default 4) sets how many seeds to try,
+/// `TCP_LOSS_P` (default 0.002) the loss rate per packet, and `TCP_LOSS_STREAMS` (default 32)
+/// the streams in each direction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn many_lossy_streams() {
+    let env = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (seeds, p, streams) = (
+        env("TCP_LOSS_SEEDS", 4.0) as u64,
+        env("TCP_LOSS_P", 0.002),
+        env("TCP_LOSS_STREAMS", 32.0) as u16,
+    );
+    // Drive the streams the way tsperf does: tokio's AsyncWrite/AsyncRead, with each sender's
+    // in-flight write cancelled by its deadline.
+    let io_traits = std::env::var("TCP_LOSS_IO_TRAITS").is_ok();
+    const MTU: usize = 8900;
+    const SEND_FOR: Duration = Duration::from_secs(3);
+
+    let mut failures = vec![];
+    for seed in 1..=seeds {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let config = || ts_netstack_smoltcp::netcore::Config {
+            tcp_buffer_size: 64 << 10,
+            command_channel_capacity: Some(128),
+            ..Default::default()
+        };
+        let (client_ch, server_ch) = connect_through_with(
+            drop_random(p, seed * 2 + 1, dropped.clone()),
+            drop_random(p, seed * 2 + 2, dropped.clone()),
+            MTU,
+            config(),
+        )
+        .await;
+        let listener = Arc::new(server_ch.tcp_listen(SERVER).await.unwrap());
+
+        // Open every stream first, as tsperf does. Even ids: client sends; odd: server sends.
+        let mut pairs = vec![];
+        for id in 0..streams * 2 {
+            let local = SocketAddr::new(CLIENT.ip(), 40000 + id);
+            let accept = {
+                let l = listener.clone();
+                tokio::spawn(async move { l.accept().await })
+            };
+            let connected = tokio::time::timeout(
+                STEP_TIMEOUT,
+                client_ch.tcp_connect(local.ip(), Some(local.port()), SERVER),
+            )
+            .await;
+            let client = match connected {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    failures.push(format!("seed {seed} stream {id}: connect failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    failures.push(format!("seed {seed} stream {id}: connect timed out"));
+                    break;
+                }
+            };
+            let server = match tokio::time::timeout(STEP_TIMEOUT, accept).await {
+                Ok(Ok(Ok(s))) => s,
+                _ => {
+                    failures.push(format!(
+                        "seed {seed} stream {id}: accept failed or timed out"
+                    ));
+                    break;
+                }
+            };
+            pairs.push((id, client, server));
+        }
+
+        let mut readers = tokio::task::JoinSet::new();
+        for (id, client, server) in pairs {
+            let (tx, rx) = if id % 2 == 0 {
+                (client, server)
+            } else {
+                (server, client)
+            };
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counter = sent.clone();
+            tokio::spawn(async move {
+                let until = tokio::time::Instant::now() + SEND_FOR;
+                if io_traits {
+                    use tokio::io::AsyncWriteExt;
+                    let mut tx = tx;
+                    let data = vec![0xa5u8; 128 << 10];
+                    let send = async {
+                        loop {
+                            let n = tx.write(&data).await.unwrap();
+                            counter.fetch_add(n, Ordering::Relaxed);
+                        }
+                    };
+                    tokio::select! {
+                        () = send => {}
+                        () = tokio::time::sleep_until(until) => {}
+                    }
+                    tx.shutdown().await.ok();
+                    drop(tx);
+                    return;
+                }
+                let data = vec![0xa5u8; 64 << 10];
+                while tokio::time::Instant::now() < until {
+                    match tokio::time::timeout_at(until, tx.send(&data)).await {
+                        Ok(Ok(n)) => counter.fetch_add(n, Ordering::Relaxed),
+                        _ => break,
+                    };
+                }
+                drop(tx);
+            });
+            readers.spawn(async move {
+                let mut got = 0;
+                let mut buf = vec![0u8; 64 << 10];
+                let deadline = tokio::time::Instant::now() + SEND_FOR + STEP_TIMEOUT;
+                let mut rx = rx;
+                let res = loop {
+                    let read = async {
+                        if io_traits {
+                            use tokio::io::AsyncReadExt;
+                            rx.read(&mut buf).await.map_err(|e| e.to_string())
+                        } else {
+                            rx.recv(&mut buf).await.map_err(|e| e.to_string())
+                        }
+                    };
+                    match tokio::time::timeout_at(deadline, read).await {
+                        Ok(Ok(0)) => break Ok(()),
+                        Ok(Ok(n)) => got += n,
+                        Ok(Err(e)) => break Err(format!("recv error: {e}")),
+                        Err(_) => break Err("no EOF".to_string()),
+                    }
+                };
+                let sent = sent.load(Ordering::Relaxed);
+                (
+                    id,
+                    res.and_then(|()| {
+                        (got == sent)
+                            .then_some(())
+                            .ok_or(format!("EOF after {got} of {sent} bytes"))
+                    }),
+                    got,
+                    sent,
+                )
+            });
+        }
+        while let Some(r) = readers.join_next().await {
+            let (id, res, got, sent) = r.unwrap();
+            if let Err(e) = res {
+                let dir = if id % 2 == 0 {
+                    "to server"
+                } else {
+                    "to client"
+                };
+                failures.push(format!(
+                    "seed {seed} stream {id} ({dir}): {e} (got {got} of {sent})"
+                ));
+            }
+        }
+        eprintln!(
+            "seed {seed}: {} packets dropped",
+            dropped.load(Ordering::Relaxed)
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The TCP window field of an IPv4 packet, if it's TCP.
+fn tcp_window(pkt: &[u8]) -> Option<u16> {
+    let ihl = usize::from(pkt.first()? & 0x0f) * 4;
+    (*pkt.get(9)? == 6).then(|| u16::from_be_bytes([pkt[ihl + 14], pkt[ihl + 15]]))
+}
+
+/// Drop the first `n` window updates: packets reopening a window after a zero-window advert.
+fn drop_window_updates(n: usize, dropped: Arc<AtomicUsize>) -> Filter {
+    let mut closed = false;
+    Box::new(move |pkt| {
+        let Some(win) = tcp_window(pkt) else {
+            return false;
+        };
+        if win == 0 {
+            closed = true;
+            return false;
+        }
+        let hit = closed && dropped.load(Ordering::Relaxed) < n;
+        closed = false;
+        if hit {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    })
+}
+
+/// The client stops reading until its window is closed, the server closes with data still
+/// buffered, and the client's window update is lost. The server must probe the zero window,
+/// finish sending and send its FIN, so the client reads everything and sees EOF.
+#[tokio::test(flavor = "multi_thread")]
+async fn eof_survives_lost_window_update_after_close() {
+    // The filter only recognizes a window update right after a zero-window advert, so one loss.
+    for lost in [1] {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let config = ts_netstack_smoltcp::netcore::Config {
+            tcp_buffer_size: 64 << 10,
+            ..Default::default()
+        };
+        let (client_ch, server_ch) = connect_through_with(
+            drop_window_updates(lost, dropped.clone()),
+            keep_all(),
+            8900,
+            config,
+        )
+        .await;
+        let listener = server_ch.tcp_listen(SERVER).await.unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let client = step(
+            "connecting",
+            client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+        )
+        .await
+        .unwrap();
+        let server = step("accepting", accept).await.unwrap().unwrap();
+
+        // Fill the client's receive buffer and the server's send buffer, then close.
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = sent.clone();
+        let sender = tokio::spawn(async move {
+            let data = vec![0xa5u8; 16 << 10];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(500), server.send(&data)).await
+            {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+            drop(server);
+        });
+        step("filling the buffers", sender).await.unwrap();
+
+        let mut got = 0;
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            let n = step("reading until EOF", client.recv(&mut buf))
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        assert_eq!(
+            got,
+            sent.load(Ordering::Relaxed),
+            "{lost} lost window update(s)"
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            lost,
+            "window updates dropped"
+        );
+    }
+}
