@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
+  `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one
+  level. `MetricsRegistry::snapshot_and_reset_peaks` restarts the peaks for a periodic sampler;
+  plain snapshots leave them alone. `snapshot::Kind` gains a `Gauge` variant, snapshots include
+  gauge points, and `FullSnapshot::counter_points` returns only counters (the logtail exporter
+  uses it). `MetricIdRegistry::id_for` takes the metric's `Kind`. `Registered::registry` returns
+  a shard's registry.
 - Fixed (ts_netstack_smoltcp): a TCP connection could hang forever in FIN-WAIT-1 when its FIN was
   lost and three duplicate ACKs then arrived. The peer never saw EOF. smoltcp 0.14 is now patched
   through a vendored copy in `third_party/smoltcp` until the fix is upstream.

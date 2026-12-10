@@ -9,7 +9,7 @@ use crossbeam_utils::CachePadded;
 
 use crate::{
     metric_set::MetricSet,
-    snapshot::{FullSnapshot, PartialSnapshot},
+    snapshot::{FullSnapshot, Kind, PartialSnapshot},
 };
 
 /// Type-erased view of a registered shard, used by the registry.
@@ -46,20 +46,26 @@ struct SetEntry {
 
 /// A bidirectional map from metric ids to names. Assigns ids for newly-seen metrics.
 pub struct MetricIdRegistry {
-    next_id: u32,
     id_map: HashMap<&'static str, u32>,
     name_map: HashMap<u32, &'static str>,
+    /// The kind of each metric, indexed by id. Id 0 is never assigned.
+    kinds: Vec<Kind>,
 }
 
 impl MetricIdRegistry {
-    /// Given a metric name, retrieve its id or allocate a new id.
-    pub fn id_for(&mut self, metric_name: &'static str) -> u32 {
-        *self.id_map.entry(metric_name).or_insert_with(|| {
-            let id = self.next_id;
-            self.next_id += 1;
+    /// Given a metric name, retrieve its id or allocate a new id for a metric of `kind`.
+    pub fn id_for(&mut self, metric_name: &'static str, kind: Kind) -> u32 {
+        let id = *self.id_map.entry(metric_name).or_insert_with(|| {
+            let id = self.kinds.len() as u32;
+            self.kinds.push(kind);
             self.name_map.insert(id, metric_name);
             id
-        })
+        });
+        debug_assert_eq!(
+            self.kinds[id as usize], kind,
+            "metric {metric_name} registered with two kinds"
+        );
+        id
     }
 
     /// Given a metric id, retrieves its name (if known).
@@ -71,9 +77,10 @@ impl MetricIdRegistry {
 impl Default for MetricIdRegistry {
     fn default() -> Self {
         MetricIdRegistry {
-            next_id: 1,
             id_map: HashMap::new(),
             name_map: HashMap::new(),
+            // Placeholder for the unused id 0.
+            kinds: vec![Kind::Counter],
         }
     }
 }
@@ -135,11 +142,25 @@ impl MetricsRegistry {
 
     /// Takes a snapshot of the aggregate value of every metric.
     ///
-    /// Metrics are read individually, so the snapshot doesn't reflect a single instant.
+    /// Metrics are read individually, so the snapshot doesn't reflect a single instant. Gauge peaks
+    /// are left alone; see [`Self::snapshot_and_reset_peaks`].
     pub fn snapshot(&self) -> FullSnapshot {
+        self.take_snapshot(false)
+    }
+
+    /// Like [`Self::snapshot`], but also restarts each gauge's peak from its current level, so the
+    /// next snapshot's peaks cover only the time since this one.
+    ///
+    /// Peaks are shared by every reader, so only one reader (say, a once-a-second sampler) should
+    /// use this. Plain snapshots never disturb the peaks.
+    pub fn snapshot_and_reset_peaks(&self) -> FullSnapshot {
+        self.take_snapshot(true)
+    }
+
+    fn take_snapshot(&self, reset_peaks: bool) -> FullSnapshot {
         let inner = self.lock();
 
-        let mut values = FullSnapshot::new(inner.metric_ids.next_id as usize);
+        let mut values = FullSnapshot::new(inner.metric_ids.kinds.clone(), reset_peaks);
         for set in &inner.sets {
             values.add_partial(&set.retired);
 
@@ -179,6 +200,13 @@ impl MetricsRegistry {
 pub struct Registered<T: MetricSet> {
     shard: Arc<CachePadded<T>>,
     registry: MetricsRegistry,
+}
+
+impl<T: MetricSet> Registered<T> {
+    /// The registry this shard belongs to, for registering related metric sets.
+    pub fn registry(&self) -> &MetricsRegistry {
+        &self.registry
+    }
 }
 
 impl<T: MetricSet> Deref for Registered<T> {
