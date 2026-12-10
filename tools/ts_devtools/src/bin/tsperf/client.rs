@@ -20,10 +20,10 @@ use crate::{
     setup_step,
 };
 
-/// How long to wait for the server's results after sending `Done`. Separate from
-/// [`load::FINISH_TIMEOUT`], so a stream that stalls until that deadline doesn't also cost us the
-/// results. The server waits up to `FINISH_TIMEOUT` for our `Done`, so this must be longer than
-/// its 5 s linger and long enough for a backlogged control connection to drain.
+/// How long to wait for the server's results past the finish deadline. The server can take until
+/// [`load::FINISH_TIMEOUT`] after the test deadline to finish its own TCP receives, so we wait
+/// for that plus this, which must be longer than its 5 s linger and long enough for a backlogged
+/// control connection to drain.
 const RESULTS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to keep retrying the peer lookup while the netmap arrives.
@@ -298,9 +298,12 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     // From here on, failures still produce a report with whatever we have.
     let results = async {
         proto::write_frame(&mut ctrl, &Msg::Done { sent: sent.clone() }).await?;
-        match tokio::time::timeout(RESULTS_TIMEOUT, proto::read_msg(&mut ctrl))
-            .await
-            .map_err(|_| "timed out waiting for the server's results")??
+        match tokio::time::timeout_at(
+            finish_deadline + RESULTS_TIMEOUT,
+            proto::read_msg(&mut ctrl),
+        )
+        .await
+        .map_err(|_| "timed out waiting for the server's results")??
         {
             Msg::Results(r) => Ok(r),
             other => Err(proto::unexpected(&other, "results").into()),

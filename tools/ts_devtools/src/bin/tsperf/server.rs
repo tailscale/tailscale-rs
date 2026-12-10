@@ -28,6 +28,9 @@ use crate::{
 /// How long to wait for a test's TCP data streams to connect.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// After the client's `Done`, how long TCP receives may stay open before we dump the sockets.
+const DONE_EOF_GRACE: Duration = Duration::from_secs(1);
+
 /// How long to wait for the client to close the control connection after sending results.
 const RESULTS_LINGER: Duration = Duration::from_secs(5);
 
@@ -338,7 +341,21 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     };
 
     let _ = stop_tx.send(true);
-    let tcp_received = collect(receivers).await?;
+    let tcp_received = collect(receivers);
+    tokio::pin!(tcp_received);
+    // The client has stopped sending, so its FINs should be here by now. If a receive is still
+    // open, dump the sockets while the stream is stuck, in case the run is cut short before the
+    // finish deadline.
+    let tcp_received = match tokio::time::timeout(DONE_EOF_GRACE, &mut tcp_received).await {
+        Ok(r) => r?,
+        Err(_) => {
+            if error.is_none() {
+                net.dump_tcp_sockets("a tcp receive is still open after the client finished")
+                    .await;
+            }
+            tcp_received.await?
+        }
+    };
     // TCP receivers only run this long if a stream never saw EOF. (If `Done` never came, the
     // sockets were already dumped above.)
     if params.mode == Mode::Tcp && error.is_none() && Instant::now() >= finish_deadline {
