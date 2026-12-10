@@ -54,13 +54,40 @@ fn keep_all() -> Filter {
     Box::new(|_| false)
 }
 
-/// Forward packets from `from` to `to` forever, except those `filter` drops.
-fn forward(mut from: WakingPipe, to: ts_netstack_smoltcp::WakingPipeSender, mut filter: Filter) {
+/// Forward packets from `from` to `to` forever, `delay` after they arrive, except those `filter`
+/// drops.
+fn forward(
+    mut from: WakingPipe,
+    to: ts_netstack_smoltcp::WakingPipeSender,
+    mut filter: Filter,
+    delay: Duration,
+) {
+    if delay.is_zero() {
+        std::thread::spawn(move || {
+            while let Some(pkt) = from.rx.recv() {
+                if !filter(&pkt) {
+                    to.send(&pkt);
+                }
+            }
+        });
+        return;
+    }
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<(std::time::Instant, _)>();
     std::thread::spawn(move || {
         while let Some(pkt) = from.rx.recv() {
-            if !filter(&pkt) {
-                to.send(&pkt);
+            if !filter(&pkt)
+                && line_tx
+                    .send((std::time::Instant::now() + delay, pkt))
+                    .is_err()
+            {
+                return;
             }
+        }
+    });
+    std::thread::spawn(move || {
+        for (at, pkt) in line_rx {
+            std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+            to.send(&pkt);
         }
     });
 }
@@ -79,25 +106,26 @@ async fn connect_through_with(
     config: ts_netstack_smoltcp::netcore::Config,
 ) -> (Channel, Channel) {
     let (client_ch, server_ch, _) =
-        connect_through_injecting(to_server, to_client, mtu, config).await;
+        connect_through_injecting(to_server, to_client, mtu, config, Duration::ZERO).await;
     (client_ch, server_ch)
 }
 
-/// [`connect_through_with`], also returning a sender that injects packets into the server's
-/// side of the middlebox.
+/// [`connect_through_with`], with the middlebox delaying each packet by `delay`, also returning a
+/// sender that injects packets into the server's side of the middlebox.
 async fn connect_through_injecting(
     to_server: Filter,
     to_client: Filter,
     mtu: usize,
     config: ts_netstack_smoltcp::netcore::Config,
+    delay: Duration,
 ) -> (Channel, Channel, ts_netstack_smoltcp::WakingPipeSender) {
     let (client_end, mid_client) = WakingPipe::new(None);
     let (mid_server, server_end) = WakingPipe::new(None);
 
     let (client_tx, server_tx) = (mid_client.tx.clone(), mid_server.tx.clone());
     let inject = server_tx.clone();
-    forward(mid_client, server_tx, to_server);
-    forward(mid_server, client_tx, to_client);
+    forward(mid_client, server_tx, to_server, delay);
+    forward(mid_server, client_tx, to_client, delay);
 
     let dev = |pipe| WakingPipeDev {
         pipe,
@@ -215,6 +243,7 @@ async fn eof_survives_lost_fin_then_dup_acks() {
         drop_first(1, fin_dropped.clone(), fin),
         1500,
         Default::default(),
+        Duration::ZERO,
     )
     .await;
 
@@ -984,4 +1013,234 @@ async fn several_losses_in_one_window_recovered_without_timeout() {
              {elapsed:?})"
         );
     }
+}
+
+/// Loss applied to both directions at once for `len`: each packet of at least `min_len` bytes is
+/// dropped with probability `p`.
+#[derive(Clone, Copy, Debug)]
+struct Burst {
+    len: Duration,
+    p: f64,
+    min_len: usize,
+}
+
+/// A [`Burst`] shared by the filters of both directions, inactive until started.
+struct BurstLoss {
+    burst: Burst,
+    started: std::sync::OnceLock<std::time::Instant>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl BurstLoss {
+    fn new(burst: Burst) -> Arc<Self> {
+        Arc::new(BurstLoss {
+            burst,
+            started: Default::default(),
+            dropped: Default::default(),
+        })
+    }
+
+    fn filter(self: &Arc<Self>, seed: u64) -> Filter {
+        let this = self.clone();
+        let mut lose = drop_random(self.burst.p, seed, self.dropped.clone());
+        Box::new(move |pkt| {
+            let active = this
+                .started
+                .get()
+                .is_some_and(|t| t.elapsed() < this.burst.len);
+            active && pkt.len() >= this.burst.min_len && lose(pkt)
+        })
+    }
+
+    fn start(&self) {
+        self.started.set(std::time::Instant::now()).unwrap();
+    }
+}
+
+/// How streams fared through a [`Burst`].
+struct Stall {
+    /// The longest any reader went without data, from the start of the burst until the senders
+    /// stop.
+    worst: Duration,
+    /// Packets the burst dropped.
+    dropped: usize,
+    /// The slowest streams and each stack's recovery counters.
+    detail: Vec<String>,
+}
+
+/// Run `streams` streams in each direction through a middlebox delaying packets by `delay`, apply
+/// `burst` once they're sending steadily, and measure how long the readers stall. Uses the
+/// benchmark's settings: jumbo MTU, 256 KiB buffers and a 50 ms minimum RTO.
+///
+/// With `TCP_BURST_TRACE` set, prints both stacks' view of stream 0 every 250 ms.
+async fn burst_stall(streams: u16, burst: Burst, delay: Duration) -> Stall {
+    const WARMUP: Duration = Duration::from_millis(1000);
+    let config = ts_netstack_smoltcp::netcore::Config {
+        tcp_buffer_size: 256 << 10,
+        tcp_min_rto: Some(Duration::from_millis(50)),
+        command_channel_capacity: Some(1024),
+        ..Default::default()
+    };
+    let loss = BurstLoss::new(burst);
+    let (client_ch, server_ch, _) =
+        connect_through_injecting(loss.filter(1), loss.filter(2), 8900, config, delay).await;
+    let listener = Arc::new(server_ch.tcp_listen(SERVER).await.unwrap());
+
+    // Even ids: the client sends; odd: the server sends.
+    let mut pairs = vec![];
+    for id in 0..streams * 2 {
+        let accept = {
+            let l = listener.clone();
+            tokio::spawn(async move { l.accept().await })
+        };
+        let client = step(
+            "connecting",
+            client_ch.tcp_connect(CLIENT.ip(), Some(40000 + id), SERVER),
+        )
+        .await
+        .unwrap();
+        let server = step("accepting", accept).await.unwrap().unwrap();
+        pairs.push((id, client, server));
+    }
+
+    let burst_at = tokio::time::Instant::now() + WARMUP;
+    let stop = burst_at + burst.len + Duration::from_secs(3);
+    let mut readers = tokio::task::JoinSet::new();
+    for (id, client, server) in pairs {
+        let (tx, rx) = if id % 2 == 0 {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        tokio::spawn(async move {
+            let data = vec![0xa5u8; 64 << 10];
+            while let Ok(Ok(_)) = tokio::time::timeout_at(stop, tx.send(&data)).await {}
+            // Stay open while the readers finish, so closing doesn't count.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        readers.spawn(async move {
+            let mut buf = vec![0u8; 64 << 10];
+            let (mut last, mut worst) = (burst_at, Duration::ZERO);
+            while let Ok(Ok(n)) = tokio::time::timeout_at(stop, rx.recv(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now > burst_at {
+                    worst = worst.max(now - last);
+                    last = now;
+                }
+            }
+            (worst.max(tokio::time::Instant::now().min(stop) - last), id)
+        });
+    }
+
+    tokio::time::sleep_until(burst_at).await;
+    loss.start();
+    if std::env::var("TCP_BURST_TRACE").is_ok() {
+        let (c, s) = (client_ch.clone(), server_ch.clone());
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now();
+            while tokio::time::Instant::now() < stop {
+                for line in socket_state(&c, &s, 40000).await {
+                    eprintln!("{:6}ms {line}", start.elapsed().as_millis());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+
+    let mut stalls = readers.join_all().await;
+    stalls.sort();
+    let mut detail: Vec<String> = stalls
+        .iter()
+        .rev()
+        .take(4)
+        .map(|(gap, id)| format!("stream {id}: {gap:?}"))
+        .collect();
+    for (side, ch) in [("client", &client_ch), ("server", &server_ch)] {
+        detail.push(format!(
+            "{side}: {:?}",
+            ch.tcp_recovery_stats().await.unwrap()
+        ));
+    }
+    Stall {
+        worst: stalls.last().map_or(Duration::ZERO, |&(gap, _)| gap),
+        dropped: loss.dropped.load(Ordering::Relaxed),
+        detail,
+    }
+}
+
+/// A value from the environment, or `default`.
+fn env_or<T: core::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Many streams in both directions lose every packet for a short burst at once, as when a NIC
+/// exceeds its packet-rate allowance. Each must resume within a few retransmission timeouts.
+///
+/// `TCP_BURST_STREAMS` (default 8) sets the streams in each direction and `TCP_BURST_DELAY_MS`
+/// (default 0) the middlebox's one-way delay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn burst_loss_recovers_promptly() {
+    let streams = env_or("TCP_BURST_STREAMS", 8);
+    let delay = Duration::from_millis(env_or("TCP_BURST_DELAY_MS", 0));
+    for ms in [5, 20] {
+        let burst = Burst {
+            len: Duration::from_millis(ms),
+            p: 1.0,
+            min_len: 0,
+        };
+        let stall = burst_stall(streams, burst, delay).await;
+        eprintln!(
+            "{burst:?}: {} packets dropped, worst stall {:?}: {:?}",
+            stall.dropped, stall.worst, stall.detail
+        );
+        assert!(
+            stall.worst < Duration::from_millis(1500),
+            "{burst:?} ({} packets dropped): a stream stalled for {:?}: {:?}",
+            stall.dropped,
+            stall.worst,
+            stall.detail
+        );
+    }
+}
+
+/// The benchmark's stalls: for a while, two thirds of the large packets are lost and the small
+/// ones (pure ACKs) all get through, as when the tunnel's jumbo datagrams take a 1500-byte path
+/// and are fragmented. Nearly every resent segment is lost, so the senders back off their
+/// retransmission timers with a congestion window of one segment, the receive window wide open,
+/// and no fast retransmits. Once the loss stops, each stream must resume at its next timeout, so a
+/// stall outlasts the loss by at most about as long again.
+///
+/// Slow, so ignored by default. `TCP_BURST_STREAMS` (default 16), `TCP_BURST_DELAY_MS` (default
+/// 10), `TCP_BURST_MS` (default 2000), `TCP_BURST_P` (default 0.67) and `TCP_BURST_MIN_LEN`
+/// (default 1000) shape the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn size_selective_loss_recovers_at_next_rto() {
+    let burst = Burst {
+        len: Duration::from_millis(env_or("TCP_BURST_MS", 2000)),
+        p: env_or("TCP_BURST_P", 0.67),
+        min_len: env_or("TCP_BURST_MIN_LEN", 1000),
+    };
+    let delay = Duration::from_millis(env_or("TCP_BURST_DELAY_MS", 10));
+    let stall = burst_stall(env_or("TCP_BURST_STREAMS", 16), burst, delay).await;
+    eprintln!(
+        "{burst:?}: {} packets dropped, worst stall {:?}: {:?}",
+        stall.dropped, stall.worst, stall.detail
+    );
+    // The timer doubles from 50 ms, so its first expiry after the loss stops comes within about
+    // `len` of it. Allow for a timer already backed off by a slow (debug) build.
+    let bound = burst.len * 2 + Duration::from_secs(1);
+    assert!(
+        stall.worst < bound,
+        "{burst:?} ({} packets dropped): a stream stalled for {:?}, more than {bound:?}: {:?}",
+        stall.dropped,
+        stall.worst,
+        stall.detail
+    );
 }
