@@ -18,15 +18,24 @@ pub(super) trait Controller {
     /// Set the remote window size.
     fn set_remote_window(&mut self, remote_window: usize) {}
 
+    /// Fired on each ACK that isn't a duplicate, except partial ACKs during fast recovery.
+    /// The first ACK of new data after `on_loss` is the full ACK that ends fast recovery.
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {}
 
-    /// Fired on each duplicate ack received, after `on_loss` has been called.
+    /// Fired instead of `on_ack` for a partial ACK during fast recovery: one that acknowledges
+    /// `len` new bytes but not everything that was outstanding when `on_loss` was called
+    /// (RFC 6582). The socket stays in fast recovery and retransmits the next segment; the
+    /// window must not be reduced again.
+    fn on_partial_ack(&mut self, now: Instant, len: usize, in_flight: usize) {}
+
+    /// Fired on each duplicate ack received. On the third, which starts fast recovery, this is
+    /// called before `on_loss`.
     fn on_dup_ack(&mut self, now: Instant, len: usize, in_flight: usize) {}
 
     /// Fired on a retransmission timeout.
     fn on_rto(&mut self, now: Instant, in_flight: usize) {}
 
-    /// Fired after an inferred loss via three duplicate acks.
+    /// Fired after an inferred loss via three duplicate acks, once per fast recovery.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
     fn pre_transmit(&mut self, now: Instant) {}
@@ -35,6 +44,15 @@ pub(super) trait Controller {
 
     /// Set the maximum segment size.
     fn set_mss(&mut self, mss: usize) {}
+}
+
+/// RFC 6582 (3.2) step 3: on a partial ACK of `acked` bytes, deflate the fast recovery `cwnd` by
+/// the amount acknowledged, and add back one `mss` if at least that much was acknowledged, so
+/// about `ssthresh` bytes stay in flight as recovery proceeds.
+#[cfg(any(feature = "socket-tcp-reno", feature = "socket-tcp-cubic"))]
+fn deflate_for_partial_ack(cwnd: usize, acked: usize, mss: usize) -> usize {
+    let add_back = if acked >= mss { mss } else { 0 };
+    cwnd.saturating_sub(acked).saturating_add(add_back).max(mss)
 }
 
 #[derive(Debug)]
@@ -76,6 +94,22 @@ impl AnyController {
         }
 
         AnyController::None(no_control::NoControl)
+    }
+
+    /// Set the congestion window directly, for socket tests. `NoControl` has no window to set.
+    #[cfg(test)]
+    pub(crate) fn set_window_for_test(&mut self, cwnd: usize) {
+        match self {
+            AnyController::None(_) => {
+                let _ = cwnd;
+            }
+
+            #[cfg(feature = "socket-tcp-reno")]
+            AnyController::Reno(r) => r.set_window_for_test(cwnd),
+
+            #[cfg(feature = "socket-tcp-cubic")]
+            AnyController::Cubic(c) => c.set_window_for_test(cwnd),
+        }
     }
 
     #[inline]

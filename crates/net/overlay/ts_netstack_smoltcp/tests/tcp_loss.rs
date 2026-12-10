@@ -805,3 +805,85 @@ async fn eof_survives_lost_window_update_after_close() {
         );
     }
 }
+
+/// The sequence number and payload length of an IPv4 TCP segment.
+fn tcp_data(pkt: &[u8]) -> Option<(u32, usize)> {
+    let ihl = usize::from(pkt.first()? & 0x0f) * 4;
+    if *pkt.get(9)? != 6 {
+        return None;
+    }
+    let seq = u32::from_be_bytes(pkt.get(ihl + 4..ihl + 8)?.try_into().ok()?);
+    let data_off = usize::from(pkt.get(ihl + 12)? >> 4) * 4;
+    let total = usize::from(u16::from_be_bytes([*pkt.get(2)?, *pkt.get(3)?]));
+    Some((seq, total.saturating_sub(ihl + data_off)))
+}
+
+/// Data segments seen in one direction: how many were dropped, and how many were resent.
+#[derive(Default)]
+struct Resends {
+    dropped: usize,
+    resent: usize,
+}
+
+/// Drop the first transmission of each data segment whose index (counting distinct data
+/// segments in this direction from 0) is in `lose`, and count retransmissions of any data
+/// segment.
+fn drop_data_segments(lose: &'static [usize], counts: Arc<std::sync::Mutex<Resends>>) -> Filter {
+    let mut sent = std::collections::HashSet::new();
+    Box::new(move |pkt| {
+        let Some((seq, len)) = tcp_data(pkt).filter(|&(_, len)| len > 0) else {
+            return false;
+        };
+        let mut counts = counts.lock().unwrap();
+        if !sent.insert((seq, len)) {
+            counts.resent += 1;
+            return false;
+        }
+        let hit = lose.contains(&(sent.len() - 1));
+        if hit {
+            counts.dropped += 1;
+        }
+        hit
+    })
+}
+
+/// Several data segments in one window are lost: a burst of consecutive ones, or ones a few
+/// segments apart. NewReno recovery retransmits each lost segment once, as partial ACKs reveal
+/// it, and resends nothing else. Without it, each hole after the first needs three more
+/// duplicate ACKs, and one that later segments can't produce them for waits for the
+/// retransmission timeout, which then resends segments that had arrived.
+///
+/// Counting resends rather than timing the transfer keeps this independent of the wall clock.
+/// (The middlebox forwards on OS threads, so Tokio's paused time can't drive it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn several_losses_in_one_window_recovered_without_timeout() {
+    const CASES: [(&str, &[usize]); 2] =
+        [("burst", &[60, 61, 62, 63, 64]), ("spread", &[60, 62, 64])];
+    for (name, lose) in CASES {
+        let counts = Arc::new(std::sync::Mutex::new(Resends::default()));
+        let config = ts_netstack_smoltcp::netcore::Config {
+            tcp_buffer_size: 64 << 10,
+            ..Default::default()
+        };
+        let (client_ch, server_ch) = connect_through_with(
+            keep_all(),
+            drop_data_segments(lose, counts.clone()),
+            1500,
+            config,
+        )
+        .await;
+        let start = tokio::time::Instant::now();
+        exchange(client_ch, server_ch)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let elapsed = start.elapsed();
+
+        let counts = counts.lock().unwrap();
+        assert_eq!(counts.dropped, lose.len(), "{name}: segments dropped");
+        assert_eq!(
+            counts.resent, counts.dropped,
+            "{name}: expected each lost segment to be resent once and nothing else (took \
+             {elapsed:?})"
+        );
+    }
+}
