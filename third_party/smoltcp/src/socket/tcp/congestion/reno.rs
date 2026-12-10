@@ -32,6 +32,14 @@ impl Reno {
     }
 }
 
+impl Reno {
+    /// Set the congestion window directly, for socket tests.
+    #[cfg(test)]
+    pub(crate) fn set_window_for_test(&mut self, cwnd: usize) {
+        self.cwnd = cwnd;
+    }
+}
+
 impl Controller for Reno {
     fn window(&self) -> usize {
         self.cwnd
@@ -49,7 +57,8 @@ impl Controller for Reno {
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
 
-        // First new-data-ack exits fast recovery and deflates `cwnd`
+        // The socket reports partial ACKs via `on_partial_ack`, so the first new-data ACK
+        // seen here during fast recovery is the full ACK that exits it: deflate `cwnd`.
         if self.in_fast_recovery {
             self.in_fast_recovery = false;
             self.cwnd = self.ssthresh;
@@ -70,6 +79,12 @@ impl Controller for Reno {
     fn on_dup_ack(&mut self, _now: Instant, len: usize, _in_flight: usize) {
         if self.in_fast_recovery {
             self.cwnd = self.cwnd.saturating_add(len).min(self.rwnd).max(self.mss);
+        }
+    }
+
+    fn on_partial_ack(&mut self, _now: Instant, len: usize, _in_flight: usize) {
+        if self.in_fast_recovery {
+            self.cwnd = super::deflate_for_partial_ack(self.cwnd, len, self.mss);
         }
     }
 
