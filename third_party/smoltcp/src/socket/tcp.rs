@@ -1875,6 +1875,17 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        // Likewise if the payload ran past the receive window and was truncated: the FIN follows
+        // octets we didn't accept, and taking it would end the stream without them.
+        if control == TcpControl::Fin && segment_end > window_end {
+            tcp_trace!(
+                "ignoring FIN because the payload was truncated. window_end={} segment_end={}",
+                window_end,
+                segment_end
+            );
+            control = TcpControl::None;
+        }
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
@@ -7241,6 +7252,30 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (6 * 4)),
             ..SEND_TEMPL
         });
+    }
+
+    #[test]
+    fn test_fin_after_payload_truncated_by_window() {
+        // The segment's payload runs one octet past the receive window. The octets that fit are
+        // accepted, but the FIN follows the octet that didn't, so it must be ignored too.
+        let mut s = socket_established_with_buffer_sizes(64, 6);
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdefg"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established, "FIN accepted after a truncated payload");
+        assert_eq!(s.remote_seq_no, REMOTE_SEQ + 1);
+        s.recv(|data| {
+            assert_eq!(data, b"abcdef");
+            (data.len(), ())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -9,6 +9,10 @@ Put changes for the upcoming release here!
 - Fixed (ts_netstack_smoltcp): a TCP connection could hang forever in FIN-WAIT-1 when its FIN was
   lost and three duplicate ACKs then arrived. The peer never saw EOF. smoltcp 0.14 is now patched
   through a vendored copy in `third_party/smoltcp` until the fix is upstream.
+- Fixed (ts_netstack_smoltcp): a TCP receiver could lose the end of a stream. If the last segment's
+  payload ran past the receive window, smoltcp kept the part that fit and accepted the FIN anyway,
+  so the reader saw EOF with the remaining bytes missing. The vendored smoltcp now ignores such a
+  FIN, and the sender retransmits the rest.
 - Changed (ts_netstack_smoltcp): TCP sockets now use CUBIC congestion control (smoltcp's
   `socket-tcp-cubic` feature) with the `std` feature, and Reno without it, since CUBIC needs
   floating point from std. Previously smoltcp ran with no congestion control, so a sender kept
