@@ -163,6 +163,18 @@ impl Message<PeerBestPath> for PathDiscoverer {
 
 type TxId = [u8; 12];
 
+/// Probe rounds to keep a published private path after its probes stop succeeding, before falling
+/// back to whatever else answered.
+const MAX_PRIVATE_MISSES: u8 = 2;
+
+/// Whether `ep` is a UDP endpoint with an RFC 1918 (private IPv4) address.
+fn is_rfc1918(ep: &DynEndpoint) -> bool {
+    ep.as_udp().is_some_and(|addr| match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private(),
+        std::net::IpAddr::V6(ip) => ip.to_ipv4_mapped().is_some_and(|ip| ip.is_private()),
+    })
+}
+
 const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
 
 /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
@@ -212,6 +224,11 @@ struct PeerPd {
     /// Map holding the previous probe latencies for each endpoint (i.e. from the last probe
     /// generation). This is used to decide a latency while the next probe is in-flight.
     previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+    /// Whether the best path last published for this peer is an RFC 1918 address. See
+    /// [`is_rfc1918`].
+    published_private: bool,
+    /// Consecutive probe rounds in which no private path succeeded while one was published.
+    private_misses: u8,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
@@ -281,11 +298,25 @@ impl PeerPd {
                 .insert((transport, ep), latency);
         }
 
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
+        // HACK: always prefer an RFC 1918 path, and keep a private path rather than switching to
+        // a public one when a round's private probe is lost. Picking purely by latency let
+        // queueing under load flip jumbo-MTU traffic onto a public path with a 1500 MTU, where
+        // it was fragmented and mostly lost. The real fix is path MTU discovery; this needs
+        // rework before it goes to main.
+        let has_private = self
+            .previous_probe_latencies
+            .keys()
+            .any(|(_, ep)| is_rfc1918(ep));
+        if self.published_private && !has_private && self.private_misses < MAX_PRIVATE_MISSES {
+            self.private_misses += 1;
+            tracing::debug!(peer_id = ?self.peer_id, misses = self.private_misses, "no private path this round, keeping the last one");
+        } else if latencies_was_empty != self.previous_probe_latencies.is_empty() {
             let best = self
                 .previous_probe_latencies
                 .iter()
-                .min_by_key(|&(_, dur)| dur);
+                .min_by_key(|&((_, ep), dur)| (!is_rfc1918(ep), *dur));
+            self.published_private = best.is_some_and(|((_, ep), _)| is_rfc1918(ep));
+            self.private_misses = 0;
 
             self.env
                 .publish_noretain(PeerBestPath {
@@ -442,6 +473,8 @@ impl kameo::Actor for PeerPd {
             peer_id,
             started_probing: false,
             previous_probe_latencies: Default::default(),
+            published_private: false,
+            private_misses: 0,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -590,5 +623,31 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             latency: elapsed,
             transport: msg.transport,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc1918_endpoints() {
+        let udp = |s: &str| DynEndpoint::udp(s.parse().unwrap());
+        for private in [
+            "10.0.0.2:41641",
+            "172.31.41.213:41641",
+            "192.168.1.1:1",
+            "[::ffff:10.1.2.3]:41641",
+        ] {
+            assert!(is_rfc1918(&udp(private)), "{private}");
+        }
+        for public in [
+            "3.14.15.92:41641",
+            "172.32.0.1:41641",
+            "100.100.1.1:41641",
+            "[2600:1f16::1]:41641",
+        ] {
+            assert!(!is_rfc1918(&udp(public)), "{public}");
+        }
     }
 }
