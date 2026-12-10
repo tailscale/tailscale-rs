@@ -9,6 +9,7 @@ hosts, using `local` for itself). Raw results stay out of git: `results/` is ign
 | `rig-info.sh` | A4 | Prints the host's instance, NIC, sysctl and build details. Stored as `rig.txt` with every run. |
 | `run-matrix.sh` | E4 | Runs one benchmark point across both hosts and records it. |
 | `summarize-run.py` | E4 | Computes a run's summary row; `run-matrix.sh` calls it. |
+| `profile-tasks.py` | — | Breaks a `--perf` profile down by tokio task, in cores. See [Reading a profile](#reading-a-profile). |
 | `e5-baseline.sh` | E5 | Runs the whole tailscale-rs baseline matrix through `run-matrix.sh`. |
 
 ## Prerequisites
@@ -96,6 +97,30 @@ TSPERF_TARGET=10.0.0.2 tools/perf/run-matrix.sh -l iperf3-tcp32 --tool iperf3 -m
 # The whole E5 matrix, five times each to see the noise.
 tools/perf/e5-baseline.sh --repeat 5
 ```
+
+## Reading a profile
+
+pidstat and `perf report --sort tid` can't show whether one task is saturated, because tokio moves
+tasks between worker threads. `profile-tasks.py` assigns each sample in `perf.script.gz` to a
+task by the frames on its stack, and reports each task's cores and what owns them:
+
+```sh
+tools/perf/profile-tasks.py results/<run>/client/perf.script.gz
+# Also each task's hottest leaf symbols, and the share of stacks that go through tracing:
+tools/perf/profile-tasks.py results/<run>/server/perf.script.gz --self --match 'tracing_(core|subscriber)::'
+```
+
+- **Tasks:** the netstack, the dataplane, the direct UDP actor and tsperf's own load tasks by
+  default; `--task NAME=REGEX` replaces them. A task at about 1.00 cores is a serialization
+  point.
+- **Cores:** samples are weighted by their period (cycles), not counted, since `perf record -F`
+  oversamples bursts of work on mostly idle CPUs. Cycles become cores at `--ghz` (default 2.8,
+  Graviton4) over the profile's span.
+- **Owners:** walking from the leaf toward the root, the first frame that isn't an inlined helper,
+  the standard library, an atomic or libc. `memcpy` counts toward its caller, kernel time is
+  `kernel`, and C code (such as aws-lc) appears by symbol.
+
+It reads about 80 MB of `perf script` output a minute.
 
 ## What a run records
 
