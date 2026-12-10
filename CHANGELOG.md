@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (ts_netstack_smoltcp): TCP sockets now use CUBIC congestion control (smoltcp's
+  `socket-tcp-cubic` feature). Previously smoltcp ran with no congestion control, so a sender kept
+  its whole receive window in flight and resent all of it at once after a retransmission timeout.
 - Fixed (Rust API): `Device::tcp_connect` picked a random local port without checking whether it
   was in use, so about one in eight batches of 65 connections reused a port, and the colliding
   connect hung forever. The netstack now picks a port no other connection on that address is
