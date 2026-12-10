@@ -40,7 +40,7 @@ divan.workspace = true
 ipnet.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 ts_metrics = { workspace = true, features = ["metrics"] }
 
 [lints]

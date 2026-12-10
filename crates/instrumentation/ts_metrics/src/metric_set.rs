@@ -14,7 +14,8 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 
 /// Defines a [`MetricSet`]: a struct of metrics owned by one actor.
 ///
-/// Each field is exported as `tsrs_<prefix>_<field>`. Get an instance with
+/// Each field is exported as `tsrs_<prefix>_<field>`; a [`Gauge`](crate::metrics::Gauge) field
+/// also exports its peak as `tsrs_<prefix>_<field>_peak`. Get an instance with
 /// [`MetricsRegistry::register`](crate::registry::MetricsRegistry::register).
 ///
 /// ```
@@ -23,12 +24,16 @@ pub trait MetricSet: Send + Sync + Sized + 'static {
 ///     pub struct ExampleMetrics: "example" {
 ///         /// Things that happened.
 ///         pub things: Counter,
+///         /// Things waiting.
+///         pub waiting: Gauge,
 ///     }
 /// }
 ///
 /// let registry = ts_metrics::registry::MetricsRegistry::default();
 /// let metrics = registry.register::<ExampleMetrics>();
 /// metrics.things.inc();
+/// metrics.waiting.add(2);
+/// metrics.waiting.sub(1);
 /// ```
 #[macro_export]
 macro_rules! metric_set {
@@ -53,8 +58,11 @@ macro_rules! metric_set {
             fn __zeroed(metric_ids: &mut $crate::registry::MetricIdRegistry) -> Self {
                 Self {
                     $($field: {
-                        let id = metric_ids.id_for(concat!("tsrs_", $prefix, "_", stringify!($field)));
-                        <$crate::metrics::$ty as $crate::metrics::Metric>::__zeroed(id)
+                        <$crate::metrics::$ty as $crate::metrics::Metric>::__zeroed(
+                            metric_ids,
+                            concat!("tsrs_", $prefix, "_", stringify!($field)),
+                            concat!("tsrs_", $prefix, "_", stringify!($field), "_peak"),
+                        )
                     },)+
                 }
             }

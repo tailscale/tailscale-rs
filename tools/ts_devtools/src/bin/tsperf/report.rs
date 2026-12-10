@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cpu::CpuUsage,
+    pipeline::PipelineSample,
     proto::{Params, StreamStats},
     tcpinfo::TcpSample,
 };
@@ -35,6 +36,9 @@ pub struct Report {
     /// Periodic TCP socket samples of each test stream; see [`TcpSample`].
     pub local_tcp_samples: Option<Vec<TcpSample>>,
     pub remote_tcp_samples: Option<Vec<TcpSample>>,
+    /// Periodic queue depth samples from each end; see [`PipelineSample`].
+    pub local_pipeline_samples: Option<Vec<PipelineSample>>,
+    pub remote_pipeline_samples: Option<Vec<PipelineSample>>,
     /// Why the test didn't finish cleanly, if it didn't. The report then has only what arrived.
     pub error: Option<String>,
 }
@@ -249,6 +253,12 @@ impl Report {
                 "local": self.local_tcp_samples,
                 "remote": self.remote_tcp_samples,
             },
+            // About once a second, each end's queue depth gauges: the depth then, and the peak
+            // since the previous sample.
+            "pipeline_samples": {
+                "local": self.local_pipeline_samples,
+                "remote": self.remote_pipeline_samples,
+            },
         });
         // iperf3 reports failures in a top-level `error` field.
         if let Some(e) = &self.error {
@@ -385,6 +395,8 @@ mod tests {
             remote_settings: Default::default(),
             local_tcp_samples: None,
             remote_tcp_samples: None,
+            local_pipeline_samples: None,
+            remote_pipeline_samples: None,
             error: Some("no results from the server: timed out".into()),
         }
     }

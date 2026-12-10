@@ -10,8 +10,15 @@ use std::{
     },
 };
 
-use tokio::sync::{Mutex, mpsc, watch};
-use ts_metrics::registry::Registered;
+use tokio::{
+    sync::{Mutex, mpsc, watch},
+    time::Instant,
+};
+use ts_metrics::{
+    metric_set,
+    metrics::{Counter, Gauge},
+    registry::Registered,
+};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
@@ -61,9 +68,76 @@ pub const DEFAULT_UNDERLAY_INGRESS_LIMIT: usize = 8192;
 /// The default for [`DataPlane::set_underlay_egress_limit`], in packets per underlay transport.
 pub const DEFAULT_UNDERLAY_EGRESS_LIMIT: usize = 8192;
 
+metric_set! {
+    /// Depths of the dataplane's queues. Each is also exported with a `_peak` suffix; see
+    /// [`Gauge`].
+    pub struct QueueMetrics: "queue" {
+        /// Batches from overlay transports waiting for the dataplane, read from the channel at the
+        /// start of each step. (The netstack sends one packet per batch.)
+        pub overlay_down_batches: Gauge,
+        /// Packets from underlay transports waiting for the dataplane: the ingress budget's count.
+        /// See [`UnderlayTx`].
+        pub underlay_ingress_pkts: Gauge,
+        /// Packets waiting to be taken by underlay transports, over all of them: the sum of the
+        /// egress budgets' counts. See [`UnderlayRx`].
+        pub underlay_egress_pkts: Gauge,
+    }
+}
+
+metric_set! {
+    /// Where [`DataPlane::step`] spends its time, for finding whether it's the bottleneck.
+    ///
+    /// Each step's wall time is split into consecutive phases, so the `_ns` phase counters sum to
+    /// `step_ns`. Time spent descheduled (say, waiting for a worker thread) lands in whichever
+    /// phase it interrupts. Packets per step for a direction is its `_pkts` counter divided by the
+    /// matching `steps_` counter.
+    pub struct StepMetrics: "dataplane" {
+        /// Steps run.
+        pub steps: Counter,
+        /// Steps that processed a batch from an overlay transport.
+        pub steps_overlay_down: Counter,
+        /// Steps that processed a batch from an underlay transport.
+        pub steps_underlay_up: Counter,
+        /// Steps woken by a timer event.
+        pub steps_event: Counter,
+        /// Steps woken by a change of transports.
+        pub steps_transports_changed: Counter,
+        /// Packets in the overlay batches processed.
+        pub overlay_down_pkts: Counter,
+        /// Packets in the underlay batches processed.
+        pub underlay_up_pkts: Counter,
+
+        /// Total wall time in steps; the sum of the phases below.
+        pub step_ns: Counter,
+        /// Waiting in `select!` for a batch, a timer or a transport change: idle.
+        pub idle_ns: Counter,
+        /// Waiting to lock the core state, twice per step.
+        pub lock_core_ns: Counter,
+        /// Waiting to lock the poll state.
+        pub lock_poll_ns: Counter,
+        /// Processing: routing, WireGuard, filters, peer activity.
+        pub process_ns: Counter,
+        /// Queueing packets for underlay transports.
+        pub write_underlay_ns: Counter,
+        /// Queueing packets for overlay transports.
+        pub write_overlay_ns: Counter,
+    }
+}
+
+/// Splits a span of time into consecutive phases.
+struct Laps(Instant);
+
+impl Laps {
+    /// End the current phase, adding its duration to `into`, and start the next.
+    fn lap(&mut self, into: &Counter) {
+        let now = Instant::now();
+        into.add(now.duration_since(self.0).as_nanos() as usize);
+        self.0 = now;
+    }
+}
+
 /// Counts the packets waiting in a queue, so that it can be bounded by packets rather than by
 /// batches (which range from one packet to dozens).
-#[derive(Debug)]
 struct PacketBudget {
     /// Packets sent and not yet received.
     queued: AtomicUsize,
@@ -71,14 +145,27 @@ struct PacketBudget {
     limit: Arc<AtomicUsize>,
     /// Packets dropped because the queue was full, not yet added to the dataplane's metrics.
     dropped: AtomicUsize,
+    /// Mirrors `queued` for export. Shared by every queue of the same kind, so it's their sum.
+    depth: Gauge,
+}
+
+impl core::fmt::Debug for PacketBudget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PacketBudget")
+            .field("queued", &self.queued)
+            .field("limit", &self.limit)
+            .field("dropped", &self.dropped)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PacketBudget {
-    fn new(limit: Arc<AtomicUsize>) -> Arc<Self> {
+    fn new(limit: Arc<AtomicUsize>, depth: Gauge) -> Arc<Self> {
         Arc::new(Self {
             queued: AtomicUsize::new(0),
             limit,
             dropped: AtomicUsize::new(0),
+            depth,
         })
     }
 
@@ -95,12 +182,16 @@ impl PacketBudget {
             });
         let dropped = pkts.len() - fit;
         pkts.truncate(fit);
+        if fit > 0 {
+            self.depth.add(fit);
+        }
         dropped
     }
 
     /// Mark `n` packets as received.
     fn release(&self, n: usize) {
         self.queued.fetch_sub(n, Ordering::Relaxed);
+        self.depth.sub(n);
     }
 }
 
@@ -206,6 +297,11 @@ pub struct DataPlane {
     egress_limit: Arc<AtomicUsize>,
     overlay_up: Tx<FromOverlay>,
 
+    /// Queue depth gauges; the budgets hold clones of the underlay ones.
+    queues: Registered<QueueMetrics>,
+    /// Written only by [`Self::step`], which runs in a single task.
+    steps: Registered<StepMetrics>,
+
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
 }
@@ -254,9 +350,15 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
+        let queues = metrics.registry().register::<QueueMetrics>();
+        let steps = metrics.registry().register::<StepMetrics>();
+
         let (overlay_up, overlay_down) = mpsc::unbounded_channel();
         let (underlay_tx, underlay_up) = mpsc::unbounded_channel();
-        let ingress = PacketBudget::new(Arc::new(DEFAULT_UNDERLAY_INGRESS_LIMIT.into()));
+        let ingress = PacketBudget::new(
+            Arc::new(DEFAULT_UNDERLAY_INGRESS_LIMIT.into()),
+            queues.underlay_ingress_pkts.clone(),
+        );
         let underlay_down = UnderlayTx {
             tx: underlay_tx,
             budget: ingress.clone(),
@@ -273,6 +375,8 @@ impl DataPlane {
             ingress,
             egress_limit: Arc::new(DEFAULT_UNDERLAY_EGRESS_LIMIT.into()),
             overlay_up,
+            queues,
+            steps,
 
             next_overlay_transport: Default::default(),
             next_underlay_transport: Default::default(),
@@ -309,7 +413,10 @@ impl DataPlane {
             .into();
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let budget = PacketBudget::new(self.egress_limit.clone());
+        let budget = PacketBudget::new(
+            self.egress_limit.clone(),
+            self.queues.underlay_egress_pkts.clone(),
+        );
 
         {
             let mut rest = self.core_state.lock().await;
@@ -417,18 +524,27 @@ impl DataPlane {
         // designed this way to ensure that users can add and remove transports at any time without
         // having to wait for the network or a timer to make progress (which may never happen)
 
+        let m = &*self.steps;
+        let start = Instant::now();
+        let mut laps = Laps(start);
+
         let select_result = {
             let next_event = {
                 let state = self.core_state.lock().await;
+                laps.lap(&m.lock_core_ns);
                 state.sync.next_event()
             };
+            laps.lap(&m.process_ns);
 
             let mut poll_state = self.poll_state.lock().await;
+            laps.lap(&m.lock_poll_ns);
 
             let PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
             } = &mut *poll_state;
+
+            self.queues.overlay_down_batches.set(overlay_down.len());
 
             tokio::select! {
                 overlay_pkts = overlay_down.recv() => {
@@ -459,8 +575,24 @@ impl DataPlane {
                 }
             }
         };
+        laps.lap(&m.idle_ns);
 
         let mut core = self.core_state.lock().await;
+        laps.lap(&m.lock_core_ns);
+
+        m.steps.inc();
+        match &select_result {
+            SelectResult::OverlayDown((_, pkts)) => {
+                m.steps_overlay_down.inc();
+                m.overlay_down_pkts.add(pkts.len());
+            }
+            SelectResult::UnderlayUp((_, _, pkts)) => {
+                m.steps_underlay_up.inc();
+                m.underlay_up_pkts.add(pkts.len());
+            }
+            SelectResult::Event => m.steps_event.inc(),
+            SelectResult::TransportsChanged => m.steps_transports_changed.inc(),
+        }
 
         // Drops happen in the underlays' tasks, which can't reach the metrics; collect them here.
         let dropped = self.ingress.dropped.swap(0, Ordering::Relaxed);
@@ -536,13 +668,20 @@ impl DataPlane {
             });
         }
 
+        laps.lap(&m.process_ns);
+
         if let Some(to_peers) = to_peers {
             write_to_underlay(&mut core, to_peers).await;
         }
+        laps.lap(&m.write_underlay_ns);
 
         if let Some(to_local) = to_local {
             write_to_overlay(&mut core, to_local).await;
         }
+        laps.lap(&m.write_overlay_ns);
+
+        m.step_ns
+            .add(laps.0.duration_since(start).as_nanos() as usize);
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].
@@ -616,14 +755,26 @@ mod tests {
             .block_on(f)
     }
 
-    fn metric(registry: &MetricsRegistry, name: &str) -> u64 {
-        let name = format!("tsrs_network_{name}");
+    fn named(registry: &MetricsRegistry, name: &str) -> u64 {
         registry
             .snapshot()
             .points()
             .iter()
-            .find(|p| registry.get_metric_name(p.id) == Some(name.as_str()))
+            .find(|p| registry.get_metric_name(p.id) == Some(name))
             .map_or(0, |p| p.value)
+    }
+
+    fn metric(registry: &MetricsRegistry, name: &str) -> u64 {
+        named(registry, &format!("tsrs_network_{name}"))
+    }
+
+    /// A queue gauge's current depth and peak.
+    fn depth(registry: &MetricsRegistry, queue: &str) -> (u64, u64) {
+        let name = format!("tsrs_queue_{queue}");
+        (
+            named(registry, &name),
+            named(registry, &format!("{name}_peak")),
+        )
     }
 
     fn drops(registry: &MetricsRegistry) -> u64 {
@@ -649,6 +800,8 @@ mod tests {
             assert!(dp.send_underlay(a, ep.clone(), packets(3)).await);
             assert!(dp.send_underlay(b, ep.clone(), packets(2)).await);
             assert_eq!(metric(&registry, "drop_egress_full"), 1);
+            // The gauge sums the transports.
+            assert_eq!(depth(&registry, "underlay_egress_pkts"), (4, 4));
 
             // A is full until its packets are received.
             assert!(dp.send_underlay(a, ep.clone(), packets(1)).await);
@@ -658,6 +811,7 @@ mod tests {
             assert_eq!(a_rx.recv().await.unwrap().1.len(), 2);
             assert_eq!(b_rx.recv().await.unwrap().1.len(), 2);
             assert_eq!(metric(&registry, "drop_egress_full"), 2);
+            assert_eq!(depth(&registry, "underlay_egress_pkts"), (0, 4));
 
             // A transport whose receiver is gone reports failure, even for a full queue.
             drop(b_rx);
@@ -683,11 +837,13 @@ mod tests {
             tx.send(batch(3)).unwrap();
             tx.send(batch(2)).unwrap();
             assert_eq!(queued(), 4);
+            assert_eq!(depth(&registry, "underlay_ingress_pkts"), (4, 4));
 
             // The dataplane takes the first batch, freeing its room, and records the drops.
             dp.step().await;
             assert_eq!(queued(), 1);
             assert_eq!(drops(&registry), 4);
+            assert_eq!(depth(&registry, "underlay_ingress_pkts"), (1, 4));
 
             tx.send(batch(3)).unwrap();
             assert_eq!(queued(), 4);
@@ -698,5 +854,59 @@ mod tests {
             assert!(tx.send(batch(1)).is_err());
             assert!(tx.send(batch(0)).is_err());
         });
+    }
+
+    /// The phases of each step add up to its wall time, and steps are counted by kind.
+    #[tokio::test(start_paused = true)]
+    async fn step_accounting_adds_up() {
+        let registry = MetricsRegistry::default();
+        let (dp, _disco, _stun, _active) =
+            DataPlane::new(NodeKeyPair::random(), registry.register());
+        let dp = Arc::new(dp);
+        let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+        let (overlay_id, overlay_tx, _to_overlay) = dp.new_overlay_transport().await;
+        let ep = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+
+        // One batch each way is waiting, so two steps take them without idling.
+        tx.send((id, ep.clone(), packets(3))).unwrap();
+        overlay_tx.send((overlay_id, packets(2))).unwrap();
+        dp.step().await;
+        dp.step().await;
+
+        // This step has nothing to do until a batch arrives later.
+        let idle = std::time::Duration::from_millis(50);
+        let stepper = tokio::spawn({
+            let dp = dp.clone();
+            async move { dp.step().await }
+        });
+        tokio::time::sleep(idle).await;
+        tx.send((id, ep, packets(1))).unwrap();
+        stepper.await.unwrap();
+
+        let m = |name: &str| named(&registry, &format!("tsrs_dataplane_{name}"));
+        assert_eq!(m("steps"), 3);
+        assert_eq!(m("steps_underlay_up"), 2);
+        assert_eq!(m("steps_overlay_down"), 1);
+        assert_eq!(m("steps_event") + m("steps_transports_changed"), 0);
+        assert_eq!(m("underlay_up_pkts"), 4);
+        assert_eq!(m("overlay_down_pkts"), 2);
+
+        let phases = [
+            "idle_ns",
+            "lock_core_ns",
+            "lock_poll_ns",
+            "process_ns",
+            "write_underlay_ns",
+            "write_overlay_ns",
+        ];
+        assert_eq!(phases.map(m).iter().sum::<u64>(), m("step_ns"));
+        assert!(
+            m("idle_ns") >= idle.as_nanos() as u64,
+            "idle {}",
+            m("idle_ns")
+        );
+
+        // The overlay batch was waiting when the first step started.
+        assert_eq!(depth(&registry, "overlay_down_batches"), (0, 1));
     }
 }

@@ -85,9 +85,9 @@ impl LogEntry<'static> {
         let points_prev = if export_type == MetricsExportType::FULL {
             vec![]
         } else {
-            prev.points()
+            prev.counter_points()
         };
-        let points_cur = cur.points();
+        let points_cur = cur.counter_points();
 
         CounterDiffIterator::new(&points_prev, &points_cur)
             .next()
@@ -198,8 +198,8 @@ mod tests {
     ) -> String {
         LogtailMetricsSerializer {
             metrics_registry,
-            points_prev: prev.points(),
-            points_cur: cur.points(),
+            points_prev: prev.counter_points(),
+            points_cur: cur.counter_points(),
         }
         .to_string()
     }
@@ -218,5 +218,27 @@ mod tests {
         // Increment for a (id 1), b unchanged, c is new so it's named and set (id 3).
         assert_eq!(encode(reg.clone(), &prev, &cur), "I0206N10tsrs_u_cS0602");
         assert_eq!(encode(reg.clone(), &cur, &cur), "");
+    }
+
+    metric_set! {
+        struct V: "v" {
+            q: Gauge,
+        }
+    }
+
+    /// Gauges aren't totals, so they're left out of the delta encoding even when they fall.
+    #[test]
+    fn gauges_are_skipped() {
+        let reg = MetricsRegistry::default();
+        let t = reg.register::<T>();
+        let v = reg.register::<V>();
+        v.q.add(5);
+        let prev = reg.snapshot();
+
+        v.q.sub(5);
+        t.a.inc();
+        let cur = reg.snapshot();
+
+        assert_eq!(encode(reg.clone(), &prev, &cur), "I0202");
     }
 }

@@ -177,7 +177,9 @@ impl kameo::Actor for Runtime {
 #[cfg(feature = "metrics")]
 #[kameo::messages]
 impl Runtime {
-    /// Returns a name->value snapshot of all metrics tracked by the runtime
+    /// Returns a name->value snapshot of all counters tracked by the runtime. Gauges are left
+    /// out, since differences between snapshots of them are meaningless; see
+    /// [`GaugeSnapshot`].
     #[message]
     pub async fn metrics_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
         // The netstack keeps its TCP counters itself; bring the metrics up to date first.
@@ -189,10 +191,27 @@ impl Runtime {
             tracing::debug!(error = %e, "syncing netstack tcp metrics");
         }
 
-        self.env
-            .metrics
-            .snapshot()
-            .points()
+        self.named(self.env.metrics.snapshot().counter_points())
+    }
+
+    /// Returns a name->value snapshot of every gauge (such as queue depths) tracked by the
+    /// runtime, and restarts their peaks. Each `_peak` value is the highest level since the
+    /// previous call, so only one caller should poll this.
+    #[message]
+    pub async fn gauge_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+        let mut points = self.env.metrics.snapshot_and_reset_peaks().points();
+        points.retain(|p| p.kind == ts_metrics::snapshot::Kind::Gauge);
+        self.named(points)
+    }
+}
+
+#[cfg(feature = "metrics")]
+impl Runtime {
+    fn named(
+        &self,
+        points: Vec<ts_metrics::snapshot::Point>,
+    ) -> std::collections::BTreeMap<String, u64> {
+        points
             .into_iter()
             .map(|p| {
                 (

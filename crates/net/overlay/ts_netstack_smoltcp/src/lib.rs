@@ -25,7 +25,7 @@ mod std_clock;
 #[cfg(feature = "tun")]
 mod tun_rs_device;
 
-pub use pipe::{WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender};
+pub use pipe::{DepthObserver, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender};
 pub use run::{run, run_blocking};
 #[cfg(feature = "tun")]
 pub use tun_rs_device::{TunRsDevice, TunRsDeviceAsync};
@@ -51,7 +51,18 @@ pub struct Netstack<D> {
 /// can be read and to which incoming packets can be transmitted).
 #[cfg(feature = "std")]
 pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
-    let (pipe1, pipe2) = WakingPipe::unbounded();
+    piped_observed(config, None, None)
+}
+
+/// Like [`piped`], but reports the depth of the queue of packets leaving the netstack to `egress`,
+/// and of those entering it to `ingress`.
+#[cfg(feature = "std")]
+pub fn piped_observed(
+    config: netcore::Config,
+    egress: Option<alloc::sync::Arc<dyn DepthObserver>>,
+    ingress: Option<alloc::sync::Arc<dyn DepthObserver>>,
+) -> (Netstack<WakingPipeDev>, WakingPipe) {
+    let (pipe1, pipe2) = WakingPipe::unbounded_observed(egress, ingress);
 
     let dev = WakingPipeDev {
         pipe: pipe1,

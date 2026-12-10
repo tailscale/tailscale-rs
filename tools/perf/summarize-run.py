@@ -53,6 +53,26 @@ M_TCP_FAST = "tsrs_netstack_tcp_fast_retransmits"
 M_TCP_RETX_BYTES = "tsrs_netstack_tcp_retransmitted_bytes"
 M_TCP_OOO_DROP = "tsrs_netstack_tcp_dropped_out_of_order"
 
+# Dataplane step accounting and direct UDP actor timing (see pipeline()).
+DP_STEP = "tsrs_dataplane_"
+DIRECT = "tsrs_direct_"
+
+# Queue depth gauges in tsperf's `pipeline_samples`, in data path order, with short labels: out
+# of the netstack, through the dataplane, to the UDP socket; then back from the socket, through
+# the dataplane, into the netstack.
+QUEUES = [
+    ("netstack_egress_pkts", "ns_tx"),
+    ("overlay_down_batches", "dp_ov"),
+    ("underlay_egress_pkts", "udp_tx"),
+    ("direct_mailbox_msgs", "mbox"),
+    ("underlay_ingress_pkts", "dp_ul"),
+    ("overlay_up_batches", "relay"),
+    ("netstack_ingress_pkts", "ns_rx"),
+]
+
+# How long tsperf keeps counting after the deadline; `metrics_cutoff` covers duration + this.
+DRAIN_SECS = 1.0
+
 FIELDS = [
     "date", "label", "sha", "rig", "tool", "protocol", "kernel", "streams", "bidir", "mtu",
     "duration", "fwd_gbps", "rev_gbps", "total_gbps", "fwd_loss_pct", "rev_loss_pct",
@@ -67,6 +87,7 @@ FIELDS = [
     "rev_tcp_fast_rexmits", "fwd_tcp_retx_pct", "rev_tcp_retx_pct", "fwd_tcp_ooo_drops",
     "rev_tcp_ooo_drops", "fwd_srtt_p50_ms", "rev_srtt_p50_ms", "fwd_srtt_p90_ms",
     "rev_srtt_p90_ms", "fwd_cwnd_p50_kb", "rev_cwnd_p50_kb",
+    "client_pipeline", "server_pipeline",
 ]
 
 MD_COLUMNS = [
@@ -78,6 +99,7 @@ MD_COLUMNS = [
     ("gbps_per_busy_vcpu", "Gb/s per busy vCPU"), ("drops", "drops"),
     ("fwd_stages", "fwd stage loss"), ("rev_stages", "rev stage loss"),
     ("fwd_tcp", "fwd tcp recovery"), ("rev_tcp", "rev tcp recovery"),
+    ("client_pipeline", "client pipeline"), ("server_pipeline", "server pipeline"),
     ("client_top_threads", "client top threads %"), ("server_top_threads", "server top threads %"),
     ("client_rss_peak_mb", "client RSS MB"), ("server_rss_peak_mb", "server RSS MB"),
     ("udp_client", "kernel UDP client"), ("udp_server", "kernel UDP server"),
@@ -331,6 +353,56 @@ def tcp_recovery(sender, receiver, samples, reverse, sent_bytes):
     return out
 
 
+def pipeline(metrics, wall, samples):
+    """One host's pipeline: where its dataplane task and direct UDP actor spent the test, and how
+    deep each queue on the data path got.
+
+    `metrics` is the host's metrics delta and `wall` the seconds it covers, or None if unknown
+    (then shares are of the dataplane's total step time). `samples` is the host's
+    `pipeline_samples`.
+
+    dp: the dataplane task's share of wall time idle in select!, processing, waiting on its
+    locks and writing to its output queues, then packets per step. A dataplane near 0% idle is
+    saturated; one mostly idle is starved by something upstream.
+    udp: the direct UDP actor's share handling tx batches (blk: of which waiting for socket
+    writability) and rx batches.
+    peak: each queue's highest depth over the test (see QUEUES), in packets except dp_ov and
+    relay (batches) and mbox (messages).
+
+    Returns None if there's nothing to report, as for runs from before these were recorded.
+    """
+    parts = []
+    m = metrics or {}
+    step_ns = m.get(DP_STEP + "step_ns", 0)
+    if step_ns:
+        denom = wall * 1e9 if wall else step_ns
+
+        def share(*keys, prefix=DP_STEP):
+            return f"{100.0 * sum(m.get(prefix + k, 0) for k in keys) / denom:.0f}%"
+
+        steps = m.get(DP_STEP + "steps", 0)
+        pkts = m.get(DP_STEP + "overlay_down_pkts", 0) + m.get(DP_STEP + "underlay_up_pkts", 0)
+        per_step = f" {pkts / steps:.1f}pkt/step" if steps else ""
+        approx = "" if wall else "~"
+        idle, proc = share("idle_ns"), share("process_ns")
+        lock = share("lock_core_ns", "lock_poll_ns")
+        wr = share("write_underlay_ns", "write_overlay_ns")
+        parts.append(f"dp{approx} idle={idle} proc={proc} lock={lock} wr={wr}{per_step}")
+        if m.get(DIRECT + "tx_batches") or m.get(DIRECT + "rx_batches"):
+            tx, blk, rx = (share(k, prefix=DIRECT) for k in ("tx_ns", "tx_blocked_ns", "rx_ns"))
+            parts.append(f"udp tx={tx} blk={blk} rx={rx}")
+
+    peaks = {}
+    for sample in samples or []:
+        for name, v in (sample.get("gauges") or {}).items():
+            if name.endswith("_peak"):
+                peaks[name] = max(peaks.get(name, 0), v)
+    if peaks:
+        depths = (f"{label}={peaks.get('tsrs_queue_' + q + '_peak', 0)}" for q, label in QUEUES)
+        parts.append("peak " + " ".join(depths))
+    return " | ".join(parts) or None
+
+
 def parse_ena(run_dir, side):
     def read(name):
         out = {}
@@ -509,6 +581,18 @@ def summarize(args):
                                (end.get(sent_key) or {}).get("bytes"))
             for k, v in (rec or {}).items():
                 row[f"{prefix}_{k}"] = v
+
+    # Where each host's dataplane spent its time, and its queue peaks. The cutoff snapshot covers
+    # a known span (the test plus the drain); the end-of-test one includes an unknown wait for
+    # streams to finish.
+    cutoff = report.get("metrics_cutoff") or {}
+    pipeline_samples = report.get("pipeline_samples") or {}
+    for side, key in (("client", "local"), ("server", "remote")):
+        if cutoff.get(key):
+            m, wall = cutoff[key], (dur + DRAIN_SECS if dur else None)
+        else:
+            m, wall = metrics.get(key), None
+        row[f"{side}_pipeline"] = pipeline(m, wall, pipeline_samples.get(key))
 
     for side in ("client", "server"):
         udp = parse_snmp(run_dir, side)

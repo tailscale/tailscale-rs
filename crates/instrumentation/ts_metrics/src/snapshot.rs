@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 
 /// All of the metric types supported by this crate.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// A monotonic counter.
     Counter,
+    /// A level that goes up and down, or the peak of one; see
+    /// [`Gauge`](crate::metrics::Gauge). Differences between snapshots of a gauge are
+    /// meaningless, so delta-based exporters should skip these.
+    Gauge,
 }
 
 /// A measurement of a metric. `kind` and `id` are stable for different snapshots from the same
@@ -24,8 +28,14 @@ pub struct Point {
 pub trait Snapshot: Send {
     /// Add a point to a snapshot. The caller must ensure that `p.id` is valid.
     fn add_point(&mut self, p: Point);
+
+    /// Whether taking this snapshot resets the peaks of gauges.
+    fn resets_peaks(&self) -> bool {
+        false
+    }
 }
 
+/// Values folded in from dropped shards. Only counters persist: a dropped gauge's queue is gone.
 pub(crate) struct PartialSnapshot(BTreeMap<u32, u64>);
 
 impl PartialSnapshot {
@@ -37,21 +47,32 @@ impl PartialSnapshot {
 impl Snapshot for PartialSnapshot {
     fn add_point(&mut self, p: Point) {
         match p.kind {
-            Kind::Counter => self
-                .0
-                .entry(p.id)
-                .and_modify(|v| *v += p.value)
-                .or_insert(p.value),
-        };
+            Kind::Counter => {
+                self.0
+                    .entry(p.id)
+                    .and_modify(|v| *v += p.value)
+                    .or_insert(p.value);
+            }
+            Kind::Gauge => {}
+        }
     }
 }
 
 /// A snapshot of all metrics known to the [crate::registry::MetricsRegistry] at the time of creation.
-pub struct FullSnapshot(Vec<u64>);
+pub struct FullSnapshot {
+    values: Vec<u64>,
+    /// The kind of each metric, indexed by id like `values`.
+    kinds: Vec<Kind>,
+    reset_peaks: bool,
+}
 
 impl FullSnapshot {
-    pub(crate) fn new(len: usize) -> Self {
-        Self(vec![0; len])
+    pub(crate) fn new(kinds: Vec<Kind>, reset_peaks: bool) -> Self {
+        Self {
+            values: vec![0; kinds.len()],
+            kinds,
+            reset_peaks,
+        }
     }
 
     pub(crate) fn add_partial(&mut self, other: &PartialSnapshot) {
@@ -66,22 +87,36 @@ impl FullSnapshot {
 
     /// Create a copy of the points stored in this snapshot.
     pub fn points(&self) -> Vec<Point> {
-        self.0[1..]
+        self.values
             .iter()
+            .zip(&self.kinds)
             .enumerate()
-            .map(|(id, v)| Point {
-                kind: Kind::Counter,
-                id: (id + 1) as u32,
+            .skip(1)
+            .map(|(id, (v, kind))| Point {
+                kind: *kind,
+                id: id as u32,
                 value: *v,
             })
             .collect()
+    }
+
+    /// Like [`Self::points`], but only counters. Gauges are levels, not totals, so anything that
+    /// reports differences between snapshots should use this.
+    pub fn counter_points(&self) -> Vec<Point> {
+        let mut points = self.points();
+        points.retain(|p| p.kind == Kind::Counter);
+        points
     }
 }
 
 impl Snapshot for FullSnapshot {
     fn add_point(&mut self, p: Point) {
-        match p.kind {
-            Kind::Counter => self.0.get_mut(p.id as usize).map(|v| *v += p.value),
-        };
+        if let Some(v) = self.values.get_mut(p.id as usize) {
+            *v += p.value;
+        }
+    }
+
+    fn resets_peaks(&self) -> bool {
+        self.reset_peaks
     }
 }
