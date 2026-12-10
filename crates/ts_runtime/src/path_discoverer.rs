@@ -145,11 +145,8 @@ impl Message<PeerBestPath> for PathDiscoverer {
         PeerBestPath { peer, ep }: PeerBestPath,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let changed = match ep {
-            Some(ep) => {
-                let ret = self.best_paths.insert(peer, ep.clone());
-                ret != Some(ep)
-            }
+        let changed = match &ep {
+            Some(ep) => self.best_paths.insert(peer, ep.clone()).as_ref() != Some(ep),
             None => self.best_paths.remove(&peer).is_some(),
         };
 
@@ -157,6 +154,9 @@ impl Message<PeerBestPath> for PathDiscoverer {
             return;
         }
 
+        // Switching paths can change the path MTU and loss under a live flow, so make switches
+        // visible without trace logging.
+        tracing::info!(peer_id = ?peer, ?ep, "best path changed");
         self.publish_best_paths().await;
     }
 }
