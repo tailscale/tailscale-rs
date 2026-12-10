@@ -166,7 +166,8 @@ impl core::str::FromStr for Bitrate {
 }
 
 /// Settings that change what's measured: the runtime's hidden `TS_RS_BENCH_*` variables, tokio's
-/// worker count, and whether this is a tailscale-rs or kernel run.
+/// worker count, smoltcp's build-time TCP reassembly limit, and whether this is a tailscale-rs or
+/// kernel run.
 pub fn settings() -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| k.starts_with("TS_RS_BENCH_") || k == "TOKIO_WORKER_THREADS")
@@ -177,6 +178,10 @@ pub fn settings() -> BTreeMap<String, String> {
             .metrics()
             .num_workers()
             .to_string(),
+    );
+    out.insert(
+        "tcp_reassembly_max_holes".into(),
+        tailscale::bench::TCP_REASSEMBLY_MAX_HOLES.to_string(),
     );
     out
 }

@@ -75,6 +75,12 @@ The runtime reads these hidden, unsupported settings from the environment
 | `TOKIO_WORKER_THREADS` | Tokio worker threads (tokio's own variable; `tsperf --workers` overrides it) | one per CPU |
 
 `tsperf -J` records the values each side ran with under `.start.tsperf.settings`.
+
+Some limits are fixed when smoltcp is built rather than read at run time. The main one is how
+many out-of-order holes a TCP socket can buffer: 4 by default. A segment that would open another
+hole is dropped without an ACK, and `tsrs_netstack_tcp_dropped_out_of_order` counts those drops.
+Set `SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT` at build time to change the limit. tsperf records the
+value it was built with as `tcp_reassembly_max_holes` in its settings.
 `e5-baseline.sh` sets `TS_RS_BENCH_MTU` for each point and keeps anything else in `TSPERF_ENV`.
 
 ## Examples
@@ -95,6 +101,16 @@ TSPERF_ENV='TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=1048576' \
 for rto in 1000 200 50 20; do
     TSPERF_ENV="TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=4194304 TS_RS_BENCH_TCP_MIN_RTO_MS=$rto" \
         tools/perf/run-matrix.sh -l tcp32-8900-4m-minrto-$rto -m 8900 -- -P 32 --bidir
+done
+
+# Compare reassembly limits: build a second binary under its own target dir (on both hosts), then
+# point TSPERF_BIN at it.
+SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT=32 CARGO_TARGET_DIR=target/holes32 \
+    cargo build --profile profiling -p ts_devtools --bin tsperf
+for rto in 1000 50; do
+    TSPERF_BIN=$PWD/target/holes32/profiling/tsperf \
+    TSPERF_ENV="TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=4194304 TS_RS_BENCH_TCP_MIN_RTO_MS=$rto" \
+        tools/perf/run-matrix.sh -l tcp32-8900-4m-holes32-minrto-$rto -m 8900 -- -P 32 --bidir
 done
 
 # The same tool over the bare network (E6), and iperf3 for comparison.

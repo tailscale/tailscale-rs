@@ -419,6 +419,11 @@ pub mod bench {
     pub use ts_netstack_smoltcp::netcore::stack_control::TcpSocketInfo;
     pub use ts_packet::PacketMut;
     pub use ts_runtime::raw_overlay::{RawOverlay, RawOverlayReceiver, RawOverlaySender};
+
+    /// Most out-of-order holes a TCP socket can buffer before it drops segments, fixed when
+    /// smoltcp is built (`SMOLTCP_ASSEMBLER_MAX_SEGMENT_COUNT`).
+    pub const TCP_REASSEMBLY_MAX_HOLES: usize =
+        ts_netstack_smoltcp::smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT;
 }
 
 /// Command-channel-driven userspace network stack.
