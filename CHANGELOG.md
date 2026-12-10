@@ -13,6 +13,10 @@ Put changes for the upcoming release here!
   gauge points, and `FullSnapshot::counter_points` returns only counters (the logtail exporter
   uses it). `MetricIdRegistry::id_for` takes the metric's `Kind`. `Registered::registry` returns
   a shard's registry.
+- Added (metrics): queue depth gauges along the data path (`tsrs_queue_*`), dataplane step
+  accounting (`tsrs_dataplane_*`: steps by kind, packets per step, and time idle, waiting on
+  locks, processing and writing out), and direct UDP batch and timing counters
+  (`tsrs_direct_{tx,rx}_batches`, `tx_ns`, `tx_blocked_ns`, `rx_ns`).
 - Added (ts_netstack_smoltcp): `DepthObserver`, attached with `WakingPipe::unbounded_observed` or
   `piped_observed`, is told about every packet queued and taken in one direction of a pipe.
 

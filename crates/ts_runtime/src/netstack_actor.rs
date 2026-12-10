@@ -11,7 +11,7 @@ use netstack::{
 };
 use tokio::{sync::Mutex, time::MissedTickBehavior};
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_metrics::{metric_set, registry::Registered};
+use ts_metrics::{metric_set, metrics::Gauge, registry::Registered};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
@@ -23,6 +23,8 @@ const SYNC_TCP_METRICS_INTERVAL: Duration = Duration::from_secs(5);
 pub struct NetstackActor {
     channel: Channel,
     metrics: Registered<NetstackMetrics>,
+    /// Held so the queue gauges stay registered; the relay tasks and pipe hold clones.
+    _queues: Registered<NetstackQueueMetrics>,
     /// The netstack's TCP totals when they were last copied into `metrics`.
     synced_tcp: RecoveryStats,
 }
@@ -45,6 +47,33 @@ metric_set! {
     }
 }
 
+metric_set! {
+    /// Depths of the queues between the netstack and the dataplane. Each is also exported with a
+    /// `_peak` suffix.
+    struct NetstackQueueMetrics: "queue" {
+        /// Packets the netstack has sent that the relay to the dataplane hasn't taken yet.
+        netstack_egress_pkts: Gauge,
+        /// Packets relayed from the dataplane that the netstack hasn't taken yet.
+        netstack_ingress_pkts: Gauge,
+        /// Batches from the dataplane waiting for the relay to the netstack, read from the channel
+        /// before each receive.
+        overlay_up_batches: Gauge,
+    }
+}
+
+/// Reports a netstack pipe's depth to a gauge.
+struct PipeDepth(Gauge);
+
+impl netstack::DepthObserver for PipeDepth {
+    fn pushed(&self, n: usize) {
+        self.0.add(n);
+    }
+
+    fn popped(&self, n: usize) {
+        self.0.sub(n);
+    }
+}
+
 impl kameo::Actor for NetstackActor {
     type Args = (
         Env,
@@ -61,13 +90,20 @@ impl kameo::Actor for NetstackActor {
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
+        let queues = env.metrics.register::<NetstackQueueMetrics>();
+        let overlay_up_depth = queues.overlay_up_batches.clone();
+
         let (
             mut netstack,
             netstack::WakingPipe {
                 rx: mut netstack_down_rx,
                 tx: netstack_down_tx,
             },
-        ) = netstack::piped(config);
+        ) = netstack::piped_observed(
+            config,
+            Some(Arc::new(PipeDepth(queues.netstack_egress_pkts.clone()))),
+            Some(Arc::new(PipeDepth(queues.netstack_ingress_pkts.clone()))),
+        );
         let channel = netstack.command_channel();
 
         Task::spawn_link(&slf, async move {
@@ -92,7 +128,11 @@ impl kameo::Actor for NetstackActor {
             // relying on the Drop of this future to clean it up when the owning joinset drops.
             let mut netstack_down = netstack_down.lock().await;
 
-            while let Some(bufs) = netstack_down.recv().await {
+            loop {
+                overlay_up_depth.set(netstack_down.len());
+                let Some(bufs) = netstack_down.recv().await else {
+                    break;
+                };
                 for buf in bufs {
                     let buf: PacketMut = buf;
                     netstack_down_tx.send_async(buf.as_ref()).await;
@@ -119,6 +159,7 @@ impl kameo::Actor for NetstackActor {
         Ok(Self {
             channel,
             metrics: env.metrics.register(),
+            _queues: queues,
             synced_tcp: RecoveryStats::default(),
         })
     }

@@ -25,6 +25,7 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Instant,
 };
 
 use bytes::BytesMut;
@@ -63,13 +64,26 @@ pub struct DirectActor {
     env: Env,
 
     metrics: Registered<DirectMetrics>,
+    queues: Registered<DirectQueueMetrics>,
 }
 
 metric_set! {
     /// Metrics written by the [`DirectActor`].
     ///
-    /// Packets per syscall in each direction is `_pkts` divided by `_syscalls`.
+    /// Packets per syscall in each direction is `_pkts` divided by `_syscalls`, and per batch is
+    /// `_pkts` divided by `_batches`. Time not in `tx_ns` or `rx_ns` is the actor idle or handling
+    /// other messages; time in `tx_ns` but not `tx_blocked_ns` is spent in syscalls and overhead.
     struct DirectMetrics: "direct" {
+        /// Batches of datagrams from the dataplane to send.
+        tx_batches: Counter,
+        /// Time spent handling `tx_batches`, including `tx_blocked_ns`.
+        tx_ns: Counter,
+        /// Time spent waiting for a socket to become writable after a send would have blocked.
+        tx_blocked_ns: Counter,
+        /// Batches of received datagrams handed to the dataplane.
+        rx_batches: Counter,
+        /// Time spent handing `rx_batches` to the dataplane.
+        rx_ns: Counter,
         /// Receive syscalls (`recvfrom`), including the final one of each batch that would block.
         rx_syscalls: Counter,
         /// Datagrams received.
@@ -78,7 +92,7 @@ metric_set! {
         rx_bytes: Counter,
         /// Receive errors, other than would-block.
         rx_errors: Counter,
-        /// Send syscalls (`sendto`), including failed ones.
+        /// Send syscalls (`sendto`), including failed ones and ones that would block.
         tx_syscalls: Counter,
         /// Datagrams sent.
         tx_pkts: Counter,
@@ -86,6 +100,16 @@ metric_set! {
         tx_bytes: Counter,
         /// Send errors.
         tx_errors: Counter,
+    }
+}
+
+metric_set! {
+    /// Depth of the [`DirectActor`]'s mailbox, also exported with a `_peak` suffix.
+    struct DirectQueueMetrics: "queue" {
+        /// Messages waiting in the actor's mailbox (its own send and receive batches, plus control
+        /// messages), read as each batch is handled. The mailbox is bounded, so a full one stalls
+        /// both the dataplane's egress queue and the socket reader.
+        direct_mailbox_msgs: Gauge,
     }
 }
 
@@ -121,9 +145,24 @@ impl DirectActor {
     }
 
     /// Sends one datagram, recording metrics.
+    ///
+    /// Equivalent to [`UdpSocket::send_to`], but separates the time spent waiting for the socket
+    /// to become writable.
     async fn send_to(&self, sock: &UdpSocket, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
-        self.metrics.tx_syscalls.inc();
-        let res = sock.send_to(buf, addr).await;
+        let res = loop {
+            self.metrics.tx_syscalls.inc();
+            match sock.try_send_to(buf, addr) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let start = Instant::now();
+                    let ready = sock.writable().await;
+                    self.metrics.tx_blocked_ns.add(elapsed_ns(start));
+                    if let Err(e) = ready {
+                        break Err(e);
+                    }
+                }
+                res => break res,
+            }
+        };
         match &res {
             Ok(n) => {
                 self.metrics.tx_pkts.inc();
@@ -132,6 +171,16 @@ impl DirectActor {
             Err(_) => self.metrics.tx_errors.inc(),
         }
         res
+    }
+
+    /// Record the mailbox depth.
+    fn record_mailbox(&self, slf: &ActorRef<Self>) {
+        let mailbox = slf.mailbox_sender();
+        if let Some(max) = mailbox.max_capacity() {
+            self.queues
+                .direct_mailbox_msgs
+                .set(max.saturating_sub(mailbox.capacity().unwrap_or(max)));
+        }
     }
 
     fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
@@ -188,6 +237,7 @@ impl kameo::Actor for DirectActor {
         Ok(Self {
             transport_id: id,
             metrics: env.metrics.register(),
+            queues: env.metrics.register(),
             sock4,
             sock6,
             env,
@@ -314,6 +364,10 @@ impl Message<SendDisco> for DirectActor {
             tracing::trace!(?ep, "sent disco msg");
         }
     }
+}
+
+fn elapsed_ns(start: Instant) -> usize {
+    start.elapsed().as_nanos() as usize
 }
 
 const CGNAT_RANGE: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
@@ -450,11 +504,15 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
+        self.record_mailbox(ctx.actor_ref());
+        let start = Instant::now();
         for pkt in pkts {
             if let Err(e) = self.send_to(sock, &pkt, addr).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }
+        self.metrics.tx_batches.inc();
+        self.metrics.tx_ns.add(elapsed_ns(start));
     }
 }
 
@@ -464,7 +522,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let msg = match msg {
             StreamMessage::Next(msg) => msg.0,
@@ -487,6 +545,8 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 pkts,
                 bytes,
             }) => {
+                self.record_mailbox(ctx.actor_ref());
+                let start = Instant::now();
                 self.metrics.rx_syscalls.add(syscalls);
                 self.metrics.rx_pkts.add(pkts);
                 self.metrics.rx_bytes.add(bytes);
@@ -498,6 +558,8 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                         .send((self.transport_id, DynEndpoint::udp(ep), pkts))
                         .unwrap();
                 }
+                self.metrics.rx_batches.inc();
+                self.metrics.rx_ns.add(elapsed_ns(start));
             }
             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
                 self.metrics.rx_errors.inc();

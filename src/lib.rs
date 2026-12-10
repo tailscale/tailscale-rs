@@ -382,6 +382,20 @@ impl Device {
             .map_err(Into::into)
     }
 
+    #[cfg(feature = "metrics")]
+    #[doc(hidden)]
+    /// Experimental interface for internal use. It will change in the future.
+    ///
+    /// Snapshots the gauges, such as queue depths, and restarts their peaks: each `_peak` value is
+    /// the highest level since the previous call. Only one caller should poll this.
+    pub async fn gauge_snapshot(&self) -> Result<std::collections::BTreeMap<String, u64>, Error> {
+        self.runtime
+            .ask(ts_runtime::GaugeSnapshot)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     #[cfg(feature = "bench-hooks")]
     #[doc(hidden)]
     /// Experimental interface for internal benchmarks. It will change in the future.
