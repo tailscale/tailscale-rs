@@ -1,7 +1,7 @@
 //! Socket command handler implementations for [`Netstack`][crate::Netstack].
 
 /// Unwrap an optional handle or log an error and return
-/// [`Error::BadRequest`][crate::command::Error::BadRequest].
+/// [`Error::BadRequest`][crate::netcore::Error::BadRequest].
 macro_rules! unwrap_handle {
     ($handle:expr) => {{
         let handle = $handle;

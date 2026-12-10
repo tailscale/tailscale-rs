@@ -1,8 +1,10 @@
+use core::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use smoltcp::{iface::SocketHandle, socket::tcp};
 
 use crate::netcore::{
-    Netstack,
+    Netstack, WARN_PENDING_CLOSES,
     command::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
@@ -100,14 +102,26 @@ impl Netstack {
                 }
             }
 
-            TcpStreamCommand::Close => {
+            TcpStreamCommand::Drop { abort, dropped } => {
+                if dropped.swap(true, Ordering::Relaxed) {
+                    return Response::Ok;
+                }
+
                 let handle = handle.unwrap();
 
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
-                sock.close();
-
+                if abort {
+                    sock.abort();
+                } else {
+                    sock.close();
+                }
                 self.pending_tcp_closes.push(handle);
+                Response::Ok
+            }
 
+            TcpStreamCommand::Shutdown => {
+                let handle = handle.unwrap();
+                self.socket_set.get_mut::<tcp::Socket>(handle).close();
                 Response::Ok
             }
         }
@@ -117,25 +131,41 @@ impl Netstack {
     #[tracing::instrument(skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self) {
         self.pending_tcp_closes.retain(|&handle| {
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
-
-            let should_remove = state == tcp::State::Closed;
+            let sock = self.socket_set.get::<tcp::Socket>(handle);
+            // We have to check sock.remote_endpoint() to ensure RST packets are properly sent on
+            // abort(). As of smoltcp 0.14.0, calling sock.abort() sets the socket state to Closed,
+            // but doesn't clear the 4-tuple (including the remote endpoint) because it needs the
+            // peer's address to send a RST on a later poll. If we only verified the socket state
+            // was Closed, we'd potentially remove the socket from the socket set before the RST
+            // was sent, meaning the peer wouldn't be notified of the abort. This doesn't matter as
+            // much for chatty streams, where the Closed state would cause a RST to be sent in
+            // response to any packets from the peer. It matters more if the peer is silent unless
+            // it receives data from us; if the RST isn't sent, the peer might wait forever without
+            // realizing this side of the stream had gone away.
+            let should_remove =
+                sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none();
             if should_remove {
                 self.socket_set.remove(handle);
             }
 
             !should_remove
         });
+
+        let num_pending_closes = self.pending_tcp_closes.len();
+        let excessive = num_pending_closes > WARN_PENDING_CLOSES;
+        if excessive && !self.excessive_pending_warned {
+            tracing::warn!(num_pending_closes, "excessive number of pending tcp closes");
+        }
+        self.excessive_pending_warned = excessive;
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
         let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
 
         match sock.state() {
-            tcp::State::Established => {
+            // CLOSE-WAIT means the peer sent a FIN after the handshake completed, but there may be
+            // data to read from the connection, so return Connected.
+            tcp::State::Established | tcp::State::CloseWait => {
                 tracing::trace!("connection succeeded");
                 TcpStreamResponse::Connected { handle }.into()
             }
