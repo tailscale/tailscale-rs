@@ -1378,6 +1378,39 @@ mod test {
         assert_eq!(repr.header_len() % 4, 0); // Should e.g. be 28 instead of 27.
     }
 
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn test_three_sack_blocks_and_timestamp_fit() {
+        let repr = Repr {
+            control: Control::None,
+            ack_number: Some(SeqNumber(1)),
+            sack_ranges: [Some((10, 20)), Some((30, 40)), Some((50, 60))],
+            timestamp: Some(TcpTimestampRepr::new(1, 2)),
+            payload: &[],
+            ..packet_repr()
+        };
+        // 20 bytes of header, then 26 of SACK option and 10 of timestamp option: within the
+        // 40 bytes of option space.
+        assert_eq!(repr.header_len(), 56);
+        let mut bytes = vec![0xa5; repr.buffer_len()];
+        let mut packet = Packet::new_unchecked(&mut bytes);
+        repr.emit(
+            &mut packet,
+            &SRC_ADDR.into(),
+            &DST_ADDR.into(),
+            &ChecksumCapabilities::default(),
+        );
+        let packet = Packet::new_checked(&bytes[..]).unwrap();
+        let parsed = Repr::parse(
+            &packet,
+            &SRC_ADDR.into(),
+            &DST_ADDR.into(),
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed, repr);
+    }
+
     macro_rules! assert_option_parses {
         ($opt:expr, $data:expr) => {{
             assert_eq!(TcpOption::parse($data), Ok((&[][..], $opt)));

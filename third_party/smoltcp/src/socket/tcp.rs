@@ -516,6 +516,9 @@ pub struct Socket<'a> {
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
     local_rx_last_seq: Option<TcpSeqNumber>,
+    /// The first blocks of the most recent SACK options we sent, most recent first, so later
+    /// options can repeat them (RFC 2018 section 4).
+    sack_reported: [Option<(TcpSeqNumber, TcpSeqNumber)>; 3],
     /// The ACK number of the last packet received.
     local_rx_last_ack: Option<TcpSeqNumber>,
     /// The number of packets received directly after
@@ -620,6 +623,7 @@ impl<'a> Socket<'a> {
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
+            sack_reported: [None; 3],
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
             in_fast_recovery: false,
@@ -937,6 +941,7 @@ impl<'a> Socket<'a> {
         self.pending_fast_retransmit = false;
         self.in_fast_recovery = false;
         self.recover = None;
+        self.sack_reported = [None; 3];
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -1546,44 +1551,77 @@ impl<'a> Socket<'a> {
         // segment.
         if self.remote_has_sack {
             net_debug!("sending sACK option with current assembler ranges");
-
-            // RFC 2018: The first SACK block (i.e., the one immediately following the kind and
-            // length fields in the option) MUST specify the contiguous block of data containing
-            // the segment which triggered this ACK, unless that segment advanced the
-            // Acknowledgment Number field in the header.
-            reply_repr.sack_ranges[0] = None;
-
             let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
-
-            if let Some(last_seg_seq) = self.local_rx_last_seq {
-                reply_repr.sack_ranges[0] = self
-                    .assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-                    .find(|&(left, right)| left <= last_seg_seq && right >= last_seg_seq)
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
-            }
-
-            if reply_repr.sack_ranges[0].is_none() {
-                // The matching segment was removed from the assembler, meaning the acknowledgement
-                // number has advanced, or there was no previous sACK.
-                //
-                // While the RFC says we SHOULD keep a list of reported sACK ranges, and iterate
-                // through those, that is currently infeasible. Instead, we offer the range with
-                // the lowest sequence number (if one exists) to hint at what segments would
-                // most quickly advance the acknowledgement number.
-                reply_repr.sack_ranges[0] = self
-                    .assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-                    .next()
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
-            }
+            reply_repr.sack_ranges = self
+                .sack_blocks(ack)
+                .map(|block| block.map(|(left, right)| (left.0 as u32, right.0 as u32)));
         }
 
         // Since the sACK option may have changed the length of the payload, update that.
         ip_reply_repr.set_payload_len(reply_repr.buffer_len());
         (ip_reply_repr, reply_repr)
+    }
+
+    /// Choose up to three SACK blocks to report with an ACK of `ack`, following RFC 2018
+    /// section 4, and remember the first for later options. Three blocks and a timestamp take 36
+    /// of the 40 bytes of option space; ACKs carry no other options.
+    fn sack_blocks(&mut self, ack: TcpSeqNumber) -> [Option<(TcpSeqNumber, TcpSeqNumber)>; 3] {
+        let assembler = &self.assembler;
+        let blocks = || {
+            assembler
+                .iter_data()
+                .map(move |(left, right)| (ack + left, ack + right))
+        };
+        let block_containing =
+            |seq: TcpSeqNumber| blocks().find(|&(left, right)| left <= seq && seq < right);
+
+        let mut sack = [None; 3];
+        let mut n = 0;
+        let mut add = |block| {
+            if n < sack.len() && !sack[..n].contains(&Some(block)) {
+                sack[n] = Some(block);
+                n += 1;
+            }
+        };
+
+        // The first block MUST contain the segment that triggered this ACK, unless that
+        // segment advanced the ACK number.
+        if let Some(last_seg_seq) = self.local_rx_last_seq
+            && let Some(block) =
+                blocks().find(|&(left, right)| left <= last_seg_seq && last_seg_seq <= right)
+        {
+            add(block);
+        }
+        // Then SHOULD come the most recently reported blocks, each as it is now: it may have
+        // grown or merged with others since. Blocks now acknowledged are gone from the assembler.
+        for &(left, _) in self.sack_reported.iter().flatten() {
+            if let Some(block) = block_containing(left) {
+                add(block);
+            }
+        }
+        // Fill any remaining space with the other blocks, lowest first: those are the ones
+        // that would most quickly advance the ACK number.
+        for block in blocks() {
+            add(block);
+        }
+
+        // Remember the first block, dropping older entries that it now covers.
+        match sack[0] {
+            Some(first @ (left, right)) => {
+                let mut reported = [Some(first), None, None];
+                let older = self
+                    .sack_reported
+                    .iter()
+                    .flatten()
+                    .filter(|&&(l, _)| !(left <= l && l < right));
+                for (slot, &old) in reported[1..].iter_mut().zip(older) {
+                    *slot = Some(old);
+                }
+                self.sack_reported = reported;
+            }
+            None => self.sack_reported = [None; 3],
+        }
+        sack
     }
 
     fn challenge_ack_reply(
@@ -4799,6 +4837,114 @@ mod test {
                 })
             );
         }
+    }
+
+    #[test]
+    fn test_established_rfc2018_case_3() {
+        // RFC 2018 section 5, case 3: the 2nd, 4th, 6th, and 8th (last) segments are dropped.
+        // Each ACK reports up to three blocks, the one holding the triggering segment first and
+        // then the most recently reported ones. When the 4th segment arrives late, it joins the
+        // first two reported blocks, and the third follows.
+        //
+        //   Triggering    ACK    First Block    2nd Block     3rd Block
+        //   Segment              Left   Right   Left   Right  Left   Right
+        //
+        //   5000         5500
+        //   5500         (lost)
+        //   6000         5500    6000   6500
+        //   6500         (lost)
+        //   7000         5500    7000   7500    6000   6500
+        //   7500         (lost)
+        //   8000         5500    8000   8500    7000   7500   6000   6500
+        //   8500         (lost)
+        //
+        //   6500         5500    6000   7500    8000   8500
+        let (mut s, segment) = setup_rfc2018_cases();
+        let seq = |offset: usize| REMOTE_SEQ.0 as u32 + 1 + offset as u32;
+        let block = |left: usize, right: usize| Some((seq(left), seq(right)));
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 5000,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &segment,
+                ..SEND_TEMPL
+            }
+        );
+        let cases = [
+            (6000, [block(6000, 6500), None, None]),
+            (7000, [block(7000, 7500), block(6000, 6500), None]),
+            (
+                8000,
+                [block(8000, 8500), block(7000, 7500), block(6000, 6500)],
+            ),
+            (6500, [block(6000, 7500), block(8000, 8500), None]),
+        ];
+        for (offset, sack_ranges) in cases {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + offset,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &segment,
+                    ..SEND_TEMPL
+                },
+                Some(TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1 + 5500),
+                    window_len: 3500,
+                    sack_ranges,
+                    ..RECV_TEMPL
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_established_sack_fills_with_unreported_blocks() {
+        // Blocks that were never the first block of an option (here, because they were received
+        // before the remote negotiated SACK) fill the remaining slots, lowest first.
+        let mut s = socket_established();
+        let at = |offset: usize| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + offset,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &b"x"[..],
+            ..SEND_TEMPL
+        };
+        let ack = |acked: usize, window_len: u16, sack_ranges| {
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + acked),
+                window_len,
+                sack_ranges,
+                ..RECV_TEMPL
+            })
+        };
+        let seq = |offset: usize| REMOTE_SEQ.0 as u32 + 1 + offset as u32;
+        let block = |left: usize, right: usize| Some((seq(left), seq(right)));
+
+        send!(s, at(10), ack(0, 64, [None, None, None]));
+        send!(s, at(20), ack(0, 64, [None, None, None]));
+        s.remote_has_sack = true;
+        send!(
+            s,
+            at(30),
+            ack(0, 64, [block(30, 31), block(10, 11), block(20, 21)])
+        );
+        send!(
+            s,
+            at(40),
+            ack(0, 64, [block(40, 41), block(30, 31), block(10, 11)])
+        );
+        assert_eq!(
+            s.sack_reported,
+            [
+                Some((REMOTE_SEQ + 1 + 40, REMOTE_SEQ + 1 + 41)),
+                Some((REMOTE_SEQ + 1 + 30, REMOTE_SEQ + 1 + 31)),
+                None
+            ]
+        );
     }
 
     #[test]
