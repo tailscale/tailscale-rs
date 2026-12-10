@@ -236,8 +236,26 @@ finish_perf() {
         cd $rd
         for i in \$(seq 120); do kill -0 \$(cat perf.pid) 2>/dev/null || break; sleep 1; done
         rm -f perf.pid
-        [ -f perf.data ] && $perf_cmd script -i perf.data 2>/dev/null | gzip >perf.script.gz
+        [ -f perf.data ] || exit 0
+        # Resolving inlined frames dominates perf script's run time and is single-threaded, so
+        # decode one time slice per CPU in parallel. gzip members concatenate into one stream.
+        n=\$(nproc)
+        for i in \$(seq \$n); do
+            range=\$(awk -v n=\$n -v i=\$i 'BEGIN { printf \"%.6f%%-%.6f%%\", 100 * (i - 1) / n, i == n ? 100 : 100 * i / n }')
+            $perf_cmd script -i perf.data --time \$range 2>/dev/null </dev/null | gzip >perf.script.\$i.gz &
+        done
+        wait
+        for i in \$(seq \$n); do cat perf.script.\$i.gz; done >perf.script.gz
+        rm -f perf.script.*.gz
         true"
+}
+
+# Both hosts decode their profiles at the same time.
+finish_perf_both() {
+    finish_perf "$client" "$rd_client" &
+    local pid=$!
+    finish_perf "$server" "$rd_server"
+    wait "$pid"
 }
 
 start_collectors "$client" "$rd_client"
@@ -268,8 +286,7 @@ log "client finished"
 stop_collectors "$client" "$rd_client"
 stop_collectors "$server" "$rd_server"
 if [[ $perf == 1 ]]; then
-    finish_perf "$client" "$rd_client"
-    finish_perf "$server" "$rd_server"
+    finish_perf_both
 fi
 
 # The one-off server exits after the test; don't wait forever if it doesn't.
