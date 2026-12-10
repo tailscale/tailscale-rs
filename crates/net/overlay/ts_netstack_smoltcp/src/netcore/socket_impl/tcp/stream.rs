@@ -1,3 +1,5 @@
+use core::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use smoltcp::{iface::SocketHandle, socket::tcp};
 
@@ -100,7 +102,11 @@ impl Netstack {
                 }
             }
 
-            TcpStreamCommand::Drop { abort } => {
+            TcpStreamCommand::Drop { abort, dropped } => {
+                if dropped.swap(true, Ordering::Relaxed) {
+                    return Response::Ok;
+                }
+
                 let handle = handle.unwrap();
 
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
@@ -116,12 +122,6 @@ impl Netstack {
             TcpStreamCommand::Shutdown => {
                 let handle = handle.unwrap();
                 self.socket_set.get_mut::<tcp::Socket>(handle).close();
-                Response::Ok
-            }
-
-            TcpStreamCommand::Abort => {
-                let handle = handle.unwrap();
-                self.socket_set.get_mut::<tcp::Socket>(handle).abort();
                 Response::Ok
             }
         }

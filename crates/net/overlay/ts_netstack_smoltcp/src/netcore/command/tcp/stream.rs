@@ -1,8 +1,10 @@
 //! Messages for TCP streams.
 
+use alloc::sync::Arc;
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
+    sync::atomic::AtomicBool,
 };
 
 use bytes::Bytes;
@@ -68,6 +70,11 @@ pub enum Command {
         /// direction is dropped and a `RST` is sent to the remote. Either way, the socket is freed
         /// after it reaches the `CLOSED` state.
         abort: bool,
+
+        /// Set to `true` once the netstack processes a `Drop` command for the sending `TcpStream`.
+        /// Prevents a potential panic or close/abort of the incorrect socket due to a
+        /// double-delivery of a `Drop` command. See `TcpStream::dropped` for details.
+        dropped: Arc<AtomicBool>,
     },
 
     /// Half-close this connection.
@@ -75,11 +82,6 @@ pub enum Command {
     /// Closes the write-half of this connection but leaves the read-half open, allowing bytes to
     /// be received from, but not sent to, the remote.
     Shutdown,
-
-    /// Abort this connection.
-    ///
-    /// Discards any data queued in either direction and sends a `RST` to the remote.
-    Abort,
 }
 
 impl Debug for Command {
@@ -95,9 +97,12 @@ impl Debug for Command {
                 .finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
             Self::Send { buf } => f.debug_struct("Send").field("buf_len", &buf.len()).finish(),
-            Self::Drop { abort } => f.debug_struct("Drop").field("abort", abort).finish(),
+            Self::Drop { abort, dropped } => f
+                .debug_struct("Drop")
+                .field("abort", abort)
+                .field("dropped", dropped)
+                .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
-            Self::Abort => f.write_str("Abort"),
         }
     }
 }
