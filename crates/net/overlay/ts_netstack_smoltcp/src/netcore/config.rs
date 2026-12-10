@@ -20,6 +20,10 @@ pub struct Config {
     /// The default size of buffer allocated for each TCP socket created.
     pub tcp_buffer_size: usize,
 
+    /// The lower bound on each TCP socket's retransmission timeout. `None` keeps smoltcp's
+    /// default of 1 second.
+    pub tcp_min_rto: Option<core::time::Duration>,
+
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
     /// The default number of pending messages supported for each raw socket.
@@ -39,6 +43,7 @@ impl Default for Config {
             udp_message_count: 32,
 
             tcp_buffer_size: 1024 * 16,
+            tcp_min_rto: None,
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,

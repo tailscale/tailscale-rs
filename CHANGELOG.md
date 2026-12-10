@@ -31,6 +31,16 @@ Put changes for the upcoming release here!
   `stack_control::Command::TcpSockets` list every TCP socket, including ones that have been dropped
   and are still closing, as `stack_control::TcpSocketInfo`. It's meant for debugging stuck
   connections, and includes smoltcp's sequence, window and timer state in `internals`. `netcore::Response` gains a `StackControl` variant for the reply.
+- **Breaking** (ts_netstack_smoltcp): TCP loss recovery is now counted. The vendored smoltcp
+  counts each socket's retransmission timeouts, fast retransmits, retransmitted segments and
+  bytes, and out-of-order segments dropped for lack of reassembly space
+  (`tcp::Socket::recovery_stats`). The new `NetstackControl::tcp_recovery_stats` and
+  `stack_control::Command::TcpRecoveryStats` total them over every socket, including closed ones,
+  and `stack_control::Response` gains a `TcpRecoveryStats` variant. `TcpSocketInfo` adds each
+  socket's smoothed RTT, RTO, congestion window, bytes in flight, peer window and counters. The
+  runtime exports the totals as `tsrs_netstack_tcp_*` metrics.
+- **Breaking** (ts_netstack_smoltcp): `Config` has a new `tcp_min_rto` field, a lower bound on
+  each TCP socket's retransmission timeout. `None` keeps smoltcp's 1 second.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

@@ -11,7 +11,17 @@ pub use listener::{ListenerHandle, TcpListenerState};
 pub(crate) use stream::EPHEMERAL_PORTS;
 
 impl netcore::Netstack {
-    fn tcp_buffer(&self) -> tcp::SocketBuffer<'static> {
-        tcp::SocketBuffer::new(vec![0; self.config.tcp_buffer_size])
+    fn new_tcp_socket(&self) -> tcp::Socket<'static> {
+        new_tcp_socket(&self.config)
     }
+}
+
+/// A new TCP socket with the buffers and options in `config`.
+fn new_tcp_socket(config: &netcore::Config) -> tcp::Socket<'static> {
+    let buffer = || tcp::SocketBuffer::new(vec![0; config.tcp_buffer_size]);
+    let mut sock = tcp::Socket::new(buffer(), buffer());
+    if let Some(min_rto) = config.tcp_min_rto {
+        sock.set_min_rto(min_rto.into());
+    }
+    sock
 }

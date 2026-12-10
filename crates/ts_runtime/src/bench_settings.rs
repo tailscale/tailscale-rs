@@ -8,6 +8,7 @@
 //! |---|---|---|
 //! | `TS_RS_BENCH_MTU` | Netstack MTU (1280–65535) | 1280 |
 //! | `TS_RS_BENCH_TCP_BUFFER_SIZE` | Per-socket TCP buffer, bytes | 65536 |
+//! | `TS_RS_BENCH_TCP_MIN_RTO_MS` | Lower bound on each TCP socket's retransmission timeout, ms (1–60000) | 1000 |
 //! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
 //! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
@@ -25,6 +26,7 @@ use ts_netstack_smoltcp::netcore::Config;
 
 const MTU: &str = "TS_RS_BENCH_MTU";
 const TCP_BUFFER_SIZE: &str = "TS_RS_BENCH_TCP_BUFFER_SIZE";
+const TCP_MIN_RTO_MS: &str = "TS_RS_BENCH_TCP_MIN_RTO_MS";
 const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
 const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
 const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
@@ -74,6 +76,9 @@ fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
     }
     if let Some(size) = parse(TCP_BUFFER_SIZE, 1024..=1 << 30) {
         config.tcp_buffer_size = size;
+    }
+    if let Some(ms) = parse(TCP_MIN_RTO_MS, 1..=60_000) {
+        config.tcp_min_rto = Some(core::time::Duration::from_millis(ms as u64));
     }
     if let Some(cap) = parse(COMMAND_CHANNEL_CAPACITY, 0..=1 << 20) {
         config.command_channel_capacity = (cap > 0).then_some(cap);
@@ -141,12 +146,14 @@ mod tests {
         let c = config(&[
             (MTU, "8900"),
             (TCP_BUFFER_SIZE, "1048576"),
+            (TCP_MIN_RTO_MS, "20"),
             (COMMAND_CHANNEL_CAPACITY, "0"),
             (UDP_MESSAGE_COUNT, "256"),
         ]);
 
         assert_eq!(c.mtu, 8900);
         assert_eq!(c.tcp_buffer_size, 1 << 20);
+        assert_eq!(c.tcp_min_rto, Some(core::time::Duration::from_millis(20)));
         assert_eq!(c.command_channel_capacity, None);
         assert_eq!(c.udp_message_count, 256);
         // Raised to fit a full-size datagram.
@@ -166,6 +173,7 @@ mod tests {
         let c = config(&[
             (MTU, "576"),
             (TCP_BUFFER_SIZE, "lots"),
+            (TCP_MIN_RTO_MS, "0"),
             (UDP_MESSAGE_COUNT, "0"),
         ]);
         assert_eq!(c, default_config());

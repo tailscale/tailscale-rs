@@ -179,7 +179,16 @@ impl kameo::Actor for Runtime {
 impl Runtime {
     /// Returns a name->value snapshot of all metrics tracked by the runtime
     #[message]
-    pub fn metrics_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+    pub async fn metrics_snapshot(&self) -> std::collections::BTreeMap<String, u64> {
+        // The netstack keeps its TCP counters itself; bring the metrics up to date first.
+        if let Err(e) = self
+            .env
+            .ask::<NetstackActor, _>(None, netstack_actor::SyncTcpMetrics, false)
+            .await
+        {
+            tracing::debug!(error = %e, "syncing netstack tcp metrics");
+        }
+
         self.env
             .metrics
             .snapshot()

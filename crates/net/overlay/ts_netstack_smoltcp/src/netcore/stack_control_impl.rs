@@ -53,8 +53,25 @@ pub trait NetstackControl: HasChannel {
 
         async move {
             let resp = netcore::request(channel, None, stack_control::Command::TcpSockets).await?;
-            let stack_control::Response::TcpSockets(sockets) = resp.try_into()?;
+            let stack_control::Response::TcpSockets(sockets) = resp.try_into()? else {
+                return Err(Error::wrong_type());
+            };
             Ok(sockets)
+        }
+    }
+
+    /// Total the loss recovery counters of every TCP socket the netstack has had, including
+    /// ones that have closed.
+    fn tcp_recovery_stats(&self) -> impl Future<Output = Result<tcp::RecoveryStats, Error>> + Send {
+        let channel = self.command_channel();
+
+        async move {
+            let resp =
+                netcore::request(channel, None, stack_control::Command::TcpRecoveryStats).await?;
+            let stack_control::Response::TcpRecoveryStats(stats) = resp.try_into()? else {
+                return Err(Error::wrong_type());
+            };
+            Ok(stats)
         }
     }
 }
@@ -62,6 +79,17 @@ pub trait NetstackControl: HasChannel {
 impl<T> NetstackControl for T where T: HasChannel {}
 
 impl Netstack {
+    /// Loss recovery counters totalled over every TCP socket, open or closed.
+    pub fn total_tcp_recovery_stats(&self) -> tcp::RecoveryStats {
+        let mut total = self.closed_tcp_recovery_stats;
+        for (_, s) in self.socket_set.iter() {
+            if let Some(sock) = tcp::Socket::downcast(s) {
+                total += sock.recovery_stats();
+            }
+        }
+        total
+    }
+
     #[tracing::instrument(skip(self), level = "debug")]
     pub(crate) fn process_stack_control(&mut self, command: stack_control::Command) -> Response {
         match command {
@@ -92,11 +120,21 @@ impl Netstack {
                         send_queue: sock.send_queue(),
                         recv_queue: sock.recv_queue(),
                         closing: self.pending_tcp_closes.contains(&handle),
+                        srtt: sock.smoothed_rtt().map(Into::into),
+                        rto: sock.retransmission_timeout().into(),
+                        cwnd: sock.congestion_window(),
+                        bytes_in_flight: sock.bytes_in_flight(),
+                        remote_window: sock.remote_window(),
+                        recovery: sock.recovery_stats(),
                         internals: alloc::format!("{}", sock.internals()),
                     })
                     .collect::<Vec<_>>();
 
                 stack_control::Response::TcpSockets(sockets).into()
+            }
+
+            stack_control::Command::TcpRecoveryStats => {
+                stack_control::Response::TcpRecoveryStats(self.total_tcp_recovery_stats()).into()
             }
         }
     }

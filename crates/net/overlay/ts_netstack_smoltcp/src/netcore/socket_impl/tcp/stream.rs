@@ -64,7 +64,7 @@ impl Netstack {
                 };
                 let local_endpoint = SocketAddr::new(local_ip, port);
 
-                let mut sock = tcp::Socket::new(self.tcp_buffer(), self.tcp_buffer());
+                let mut sock = self.new_tcp_socket();
 
                 if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
                 {
@@ -151,8 +151,11 @@ impl Netstack {
             };
 
             let should_remove = state == tcp::State::Closed;
-            if should_remove {
-                self.socket_set.remove(handle);
+            // Keep the counts of sockets that are gone in the netstack's totals.
+            if should_remove
+                && let smoltcp::socket::Socket::Tcp(sock) = self.socket_set.remove(handle)
+            {
+                self.closed_tcp_recovery_stats += sock.recovery_stats();
             }
 
             !should_remove

@@ -805,3 +805,101 @@ async fn eof_survives_lost_window_update_after_close() {
         );
     }
 }
+
+/// The length of an IPv4 TCP packet's payload, if it's TCP.
+fn tcp_payload_len(pkt: &[u8]) -> Option<usize> {
+    let ihl = usize::from(pkt.first()? & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([*pkt.get(2)?, *pkt.get(3)?]));
+    let data_offset = usize::from(pkt.get(ihl + 12)? >> 4) * 4;
+    (*pkt.get(9)? == 6).then(|| total.saturating_sub(ihl + data_offset))
+}
+
+/// Drop the first packet in this direction that carries TCP payload, counting it in `dropped`.
+fn drop_first_data(dropped: Arc<AtomicUsize>) -> Filter {
+    Box::new(move |pkt| {
+        let hit =
+            tcp_payload_len(pkt).is_some_and(|n| n > 0) && dropped.load(Ordering::Relaxed) == 0;
+        if hit {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    })
+}
+
+/// The retransmission timeout of the client's socket to the server.
+async fn client_rto(client_ch: &Channel) -> Duration {
+    let sockets = client_ch.tcp_sockets().await.unwrap();
+    let sock = sockets
+        .iter()
+        .find(|s| s.remote == Some(SERVER))
+        .expect("the client socket");
+    sock.rto
+}
+
+/// The client's only data segment is lost, so nothing but the retransmission timer resends it.
+/// The netstack counts the timer firing and the resent segment, and keeps counting them after the
+/// socket is gone. With `tcp_min_rto` set, the RTO drops below smoltcp's 1 second floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn rto_is_counted_and_min_rto_applies() {
+    for min_rto in [None, Some(Duration::from_millis(50))] {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let config = ts_netstack_smoltcp::netcore::Config {
+            tcp_min_rto: min_rto,
+            ..Default::default()
+        };
+        let (client_ch, server_ch) =
+            connect_through_with(drop_first_data(dropped.clone()), keep_all(), 1500, config).await;
+        let listener = server_ch.tcp_listen(SERVER).await.unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await });
+        let client = step(
+            "connecting",
+            client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+        )
+        .await
+        .unwrap();
+        let server = step("accepting", accept).await.unwrap().unwrap();
+
+        // The handshake gave an RTT sample, so the RTO is the floor: a local RTT is far below it.
+        let rto = client_rto(&client_ch).await;
+        match min_rto {
+            None => assert_eq!(rto, Duration::from_secs(1)),
+            Some(min_rto) => assert!(
+                rto >= min_rto && rto < Duration::from_secs(1),
+                "rto {rto:?} with min_rto {min_rto:?}"
+            ),
+        }
+
+        step("sending", client.send(b"request")).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = step("reading the data", server.recv(&mut buf))
+            .await
+            .unwrap();
+        assert_eq!(&buf[..n], b"request");
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "the data wasn't dropped"
+        );
+
+        let stats = client_ch.tcp_recovery_stats().await.unwrap();
+        assert_eq!(stats.rto_expirations, 1, "{stats:?}");
+        assert_eq!(stats.fast_retransmits, 0, "{stats:?}");
+        assert_eq!(stats.retransmitted_segments, 1, "{stats:?}");
+        assert_eq!(stats.retransmitted_octets, 7, "{stats:?}");
+
+        // Close server first, so the client's socket skips TIME-WAIT and is removed promptly.
+        drop(server);
+        let n = step("reading until EOF", client.recv(&mut buf))
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF");
+        drop(client);
+        step("removing the client socket", async {
+            while !client_ch.tcp_sockets().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert_eq!(client_ch.tcp_recovery_stats().await.unwrap(), stats);
+    }
+}

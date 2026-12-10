@@ -70,6 +70,9 @@ pub struct Netstack {
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
     next_tcp_listener_id: usize,
+
+    /// Loss recovery counters of TCP sockets that have been removed from `socket_set`.
+    closed_tcp_recovery_stats: smoltcp::socket::tcp::RecoveryStats,
 }
 
 impl Netstack {
@@ -114,6 +117,7 @@ impl Netstack {
             next_ephemeral_port: *socket_impl::tcp::EPHEMERAL_PORTS.start(),
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
+            closed_tcp_recovery_stats: Default::default(),
         }
     }
 
