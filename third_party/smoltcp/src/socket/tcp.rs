@@ -173,6 +173,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    /// Lower bound on the computed RTO, in milliseconds.
+    min_rto: u32,
 }
 
 impl Default for RttEstimator {
@@ -185,6 +187,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            min_rto: RTTE_MIN_RTO,
         }
     }
 }
@@ -214,7 +217,7 @@ impl RttEstimator {
 
         // RFC 6298 (2.2), (2.3)
         let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
+        self.rto = (self.srtt + margin).clamp(self.min_rto, RTTE_MAX_RTO);
 
         self.rto_count = 0;
 
@@ -447,6 +450,37 @@ impl Display for Tuple {
     }
 }
 
+/// Counters of a socket's loss recovery, for diagnostics.
+///
+/// The counters cover the socket's whole lifetime, across reconnects. See
+/// [`Socket::recovery_stats`].
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub struct RecoveryStats {
+    /// Times the retransmission timer expired and the socket resent from the last ACK.
+    pub rto_expirations: u64,
+    /// Times three duplicate ACKs triggered a fast retransmit.
+    pub fast_retransmits: u64,
+    /// Segments sent that resent sequence space already sent once.
+    pub retransmitted_segments: u64,
+    /// Sequence space resent, in octets (SYN and FIN count as one each).
+    pub retransmitted_octets: u64,
+    /// Out-of-order segments dropped, without an ACK, because the reassembly buffer had no room
+    /// for another hole.
+    pub dropped_out_of_order: u64,
+}
+
+impl core::ops::AddAssign for RecoveryStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.rto_expirations += rhs.rto_expirations;
+        self.fast_retransmits += rhs.fast_retransmits;
+        self.retransmitted_segments += rhs.retransmitted_segments;
+        self.retransmitted_octets += rhs.retransmitted_octets;
+        self.dropped_out_of_order += rhs.dropped_out_of_order;
+    }
+}
+
 /// A congestion control algorithm.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -539,6 +573,9 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
+    /// Loss recovery counters. Not cleared by `reset`.
+    recovery_stats: RecoveryStats,
+
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
 
@@ -621,6 +658,7 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
+            recovery_stats: RecoveryStats::default(),
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -806,6 +844,21 @@ impl<'a> Socket<'a> {
         self.ack_delay = duration
     }
 
+    /// Return the lower bound on the retransmission timeout.
+    ///
+    /// See also the [set_min_rto](#method.set_min_rto) method.
+    pub fn min_rto(&self) -> Duration {
+        Duration::from_millis(self.rtte.min_rto as _)
+    }
+
+    /// Set the lower bound on the retransmission timeout computed from RTT measurements.
+    ///
+    /// By default, it is 1 second, as RFC 6298 (2.4) recommends. Values above the 60 second
+    /// maximum RTO are capped. The RTO before the first RTT measurement stays 1 second.
+    pub fn set_min_rto(&mut self, duration: Duration) {
+        self.rtte.min_rto = duration.total_millis().min(RTTE_MAX_RTO as u64) as u32;
+    }
+
     /// Enable or disable Nagle's Algorithm.
     ///
     /// Also known as "tinygram prevention". By default, it is enabled.
@@ -907,7 +960,10 @@ impl<'a> Socket<'a> {
 
         self.state = State::Closed;
         self.timer = Timer::new();
-        self.rtte = RttEstimator::default();
+        self.rtte = RttEstimator {
+            min_rto: self.rtte.min_rto,
+            ..RttEstimator::default()
+        };
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1398,6 +1454,40 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    /// Return the socket's loss recovery counters.
+    pub fn recovery_stats(&self) -> RecoveryStats {
+        self.recovery_stats
+    }
+
+    /// Return the smoothed round-trip time, or `None` before the first measurement.
+    pub fn smoothed_rtt(&self) -> Option<Duration> {
+        self.rtte
+            .have_measurement
+            .then(|| Duration::from_millis(self.rtte.srtt as _))
+    }
+
+    /// Return the current retransmission timeout, including any backoff.
+    pub fn retransmission_timeout(&self) -> Duration {
+        self.rtte.retransmission_timeout()
+    }
+
+    /// Return the congestion window, in octets.
+    pub fn congestion_window(&self) -> usize {
+        self.congestion_controller.inner().window()
+    }
+
+    /// Return the number of octets sent but not yet acknowledged (SND.NXT - SND.UNA).
+    ///
+    /// After a retransmission timeout this counts only what has been resent since.
+    pub fn bytes_in_flight(&self) -> usize {
+        self.flight_size()
+    }
+
+    /// Return the window the remote last advertised, in octets.
+    pub fn remote_window(&self) -> usize {
+        self.remote_win_len
+    }
+
     fn cwnd_remaining(&self) -> usize {
         self.congestion_controller
             .inner()
@@ -1415,8 +1505,9 @@ impl<'a> Socket<'a> {
                 write!(
                     f,
                     "snd_una={} snd_nxt={} rcv_nxt={} last_ack_sent={:?} tx={} rx={} \
-                     remote_win={} last_win_sent={} cwnd={} rto={} dup_acks={} \
-                     fast_rexmit={} timer={:?} ack_delay={:?} timeout={:?} keep_alive={:?}",
+                     remote_win={} last_win_sent={} cwnd={} srtt={:?} rto={} dup_acks={} \
+                     fast_rexmit={} timer={:?} ack_delay={:?} timeout={:?} keep_alive={:?} \
+                     {:?}",
                     s.local_seq_no,
                     s.remote_last_seq,
                     s.remote_seq_no,
@@ -1426,6 +1517,7 @@ impl<'a> Socket<'a> {
                     s.remote_win_len,
                     s.remote_last_win,
                     s.congestion_controller.inner().window(),
+                    s.smoothed_rtt(),
                     s.rtte.retransmission_timeout(),
                     s.local_rx_dup_acks,
                     s.pending_fast_retransmit,
@@ -1433,6 +1525,7 @@ impl<'a> Socket<'a> {
                     s.ack_delay_timer,
                     s.timeout,
                     s.keep_alive,
+                    s.recovery_stats,
                 )
             }
         }
@@ -2265,6 +2358,7 @@ impl<'a> Socket<'a> {
                 payload_len,
                 payload_offset
             );
+            self.recovery_stats.dropped_out_of_order += 1;
             return None;
         };
 
@@ -2538,6 +2632,8 @@ impl<'a> Socket<'a> {
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
+
+                self.recovery_stats.rto_expirations += 1;
             } else {
                 // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
                 net_debug!("retransmitting for fast-retransmit");
@@ -2549,6 +2645,8 @@ impl<'a> Socket<'a> {
                     .on_loss(cx.now(), in_flight);
 
                 self.pending_fast_retransmit = true;
+
+                self.recovery_stats.fast_retransmits += 1;
             }
 
             // Clear the `should_retransmit` state. If we can't retransmit right
@@ -2877,6 +2975,14 @@ impl<'a> Socket<'a> {
         self.remote_last_win = repr.window_len;
 
         if repr.segment_len() > 0 {
+            // Count sequence space below the highest sent so far as resent.
+            if let Some(max_seq_sent) = self.rtte.max_seq_sent
+                && repr.seq_number < max_seq_sent
+            {
+                let end = max_seq_sent.min(repr.seq_number + repr.segment_len());
+                self.recovery_stats.retransmitted_segments += 1;
+                self.recovery_stats.retransmitted_octets += (end - repr.seq_number) as u64;
+            }
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
             self.congestion_controller
@@ -6486,6 +6592,76 @@ mod test {
     }
 
     #[test]
+    fn test_data_retransmit_counts_rto() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.recovery_stats(), RecoveryStats::default());
+        recv!(s, time 2000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        let stats = s.recovery_stats();
+        assert_eq!(stats.rto_expirations, 1);
+        assert_eq!(stats.fast_retransmits, 0);
+        assert_eq!(stats.retransmitted_segments, 1);
+        assert_eq!(stats.retransmitted_octets, 6);
+    }
+
+    #[test]
+    fn test_min_rto() {
+        let mut s = socket_established();
+        assert_eq!(s.min_rto(), Duration::from_millis(1000));
+        s.set_min_rto(Duration::from_millis(20));
+        assert_eq!(s.min_rto(), Duration::from_millis(20));
+
+        // A 10 ms RTT sample gives an RTO of srtt + 4 * rttvar = 30 ms, under the default floor.
+        s.send_slice(b"abc").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abc"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 1010, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 3),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.smoothed_rtt(), Some(Duration::from_millis(10)));
+        assert_eq!(s.retransmission_timeout(), Duration::from_millis(30));
+
+        s.send_slice(b"def").unwrap();
+        recv!(s, time 1020, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"def"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 1049);
+        recv!(s, time 1050, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"def"[..],
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.recovery_stats().rto_expirations, 1);
+
+        // The floor survives a reset, and is capped at the maximum RTO.
+        s.reset();
+        assert_eq!(s.min_rto(), Duration::from_millis(20));
+        s.set_min_rto(Duration::from_secs(1000));
+        assert_eq!(s.min_rto(), Duration::from_millis(RTTE_MAX_RTO as _));
+    }
+
+    #[test]
     #[cfg(feature = "socket-tcp-reno")]
     fn test_congestion_window_limits_data_in_flight() {
         let mut s = socket_established_with_buffer_sizes(8192, 64);
@@ -7070,6 +7246,12 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (3 * 5)),
             ..SEND_TEMPL
         });
+
+        let stats = s.recovery_stats();
+        assert_eq!(stats.fast_retransmits, 1);
+        assert_eq!(stats.rto_expirations, 0);
+        assert_eq!(stats.retransmitted_segments, 1);
+        assert_eq!(stats.retransmitted_octets, 3);
     }
 
     #[test]
