@@ -13,6 +13,21 @@ use smoltcp::{
 
 use crate::{netcore, netcore::Pipe};
 
+/// Observes how many packets are queued in one direction of a [`WakingPipe`], for example to
+/// export the depth as a metric.
+///
+/// Called once per packet on both ends of the pipe, so implementations should be cheap (an atomic
+/// add) and must tolerate `popped` being seen before the matching `pushed`.
+pub trait DepthObserver: Send + Sync {
+    /// `n` packets were queued.
+    fn pushed(&self, n: usize);
+    /// `n` packets were taken from the queue.
+    fn popped(&self, n: usize);
+}
+
+/// An optional [`DepthObserver`], shared by the two ends of one direction of a pipe.
+type Observer = Option<Arc<dyn DepthObserver>>;
+
 /// Bidirectional pipe carrying byte buffer payloads.
 ///
 /// This is like [`netcore::Pipe`], except that it also implements
@@ -44,6 +59,9 @@ pub struct WakingPipeReceiver {
     /// We wake this when we receive a packet (i.e. make room in the pipe). That only
     /// matters if `rx` is a bounded channel.
     remote_waker: Arc<AtomicWaker>,
+
+    /// Told about each packet received.
+    observer: Observer,
 }
 
 /// A [`flume::Sender`] that wakes a remote [`WakingPipeReceiver`] when a message is sent.
@@ -64,6 +82,9 @@ pub struct WakingPipeSender {
     ///
     /// We wake this when we send a packet.
     remote_waker: Arc<AtomicWaker>,
+
+    /// Told about each packet sent.
+    observer: Observer,
 }
 
 impl WakingPipe {
@@ -78,19 +99,28 @@ impl WakingPipe {
 
     /// Construct a new unbounded pipe.
     pub fn unbounded() -> (Self, Self) {
+        Self::unbounded_observed(None, None)
+    }
+
+    /// Construct a new unbounded pipe whose queue depths are reported to observers: `first_tx`
+    /// for packets the first returned end sends to the second, `second_tx` for the reverse.
+    pub fn unbounded_observed(
+        first_tx: Option<Arc<dyn DepthObserver>>,
+        second_tx: Option<Arc<dyn DepthObserver>>,
+    ) -> (Self, Self) {
         let (pipe1, pipe2) = Pipe::unbounded();
 
-        Self::_new(pipe1, pipe2)
+        Self::_new(pipe1, pipe2, first_tx, second_tx)
     }
 
     /// Construct a new pipe that can carry at most `limit` packets.
     pub fn bounded(limit: usize) -> (Self, Self) {
         let (pipe1, pipe2) = Pipe::bounded(limit);
 
-        Self::_new(pipe1, pipe2)
+        Self::_new(pipe1, pipe2, None, None)
     }
 
-    fn _new(pipe1: Pipe, pipe2: Pipe) -> (Self, Self) {
+    fn _new(pipe1: Pipe, pipe2: Pipe, first_tx: Observer, second_tx: Observer) -> (Self, Self) {
         let pipe1_rx_waker = Arc::new(AtomicWaker::new());
         let pipe2_rx_waker = Arc::new(AtomicWaker::new());
 
@@ -104,11 +134,13 @@ impl WakingPipe {
                     buffered_rx: None,
                     self_waker: pipe1_rx_waker.clone(),
                     remote_waker: pipe2_tx_waker.clone(),
+                    observer: second_tx.clone(),
                 },
                 tx: WakingPipeSender {
                     tx: pipe1.tx,
                     remote_waker: pipe2_rx_waker.clone(),
                     self_waker: pipe1_tx_waker.clone(),
+                    observer: first_tx.clone(),
                 },
             },
             Self {
@@ -117,11 +149,13 @@ impl WakingPipe {
                     buffered_rx: None,
                     self_waker: pipe2_rx_waker,
                     remote_waker: pipe1_tx_waker,
+                    observer: first_tx,
                 },
                 tx: WakingPipeSender {
                     tx: pipe2.tx,
                     remote_waker: pipe1_rx_waker,
                     self_waker: pipe2_tx_waker,
+                    observer: second_tx,
                 },
             },
         )
@@ -136,6 +170,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv().ok();
+        self.popped(&ret);
         self.remote_waker.wake();
 
         ret
@@ -148,6 +183,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv_async().await.ok();
+        self.popped(&ret);
         self.remote_waker.wake();
 
         ret
@@ -160,6 +196,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv().ok();
+        self.popped(&ret);
         self.remote_waker.wake();
 
         ret
@@ -168,6 +205,13 @@ impl WakingPipeReceiver {
     /// Report whether there is a packet ready to be received.
     pub fn rx_ready(&self) -> bool {
         self.buffered_rx.is_some() || !self.rx.is_empty()
+    }
+
+    #[inline]
+    fn popped(&self, received: &Option<Bytes>) {
+        if let (Some(observer), Some(_)) = (&self.observer, received) {
+            observer.popped(1);
+        }
     }
 }
 
@@ -179,6 +223,7 @@ impl WakingPipeSender {
             return;
         }
 
+        self.pushed();
         self.remote_waker.wake();
     }
 
@@ -189,6 +234,7 @@ impl WakingPipeSender {
             return;
         }
 
+        self.pushed();
         self.remote_waker.wake();
     }
 
@@ -198,6 +244,7 @@ impl WakingPipeSender {
     pub fn try_send(&self, buf: &[u8]) -> bool {
         match self.tx.try_send(Bytes::copy_from_slice(buf)) {
             Ok(()) => {
+                self.pushed();
                 self.remote_waker.wake();
                 true
             }
@@ -215,6 +262,13 @@ impl WakingPipeSender {
     /// Report whether we can currently transmit.
     pub fn tx_ready(&self) -> bool {
         !self.tx.is_full()
+    }
+
+    #[inline]
+    fn pushed(&self) {
+        if let Some(observer) = &self.observer {
+            observer.pushed(1);
+        }
     }
 }
 
@@ -262,6 +316,8 @@ impl smoltcp::phy::TxToken for WakingPipeSender {
         let ret = f(&mut b);
         if self.tx.send(b.freeze()).is_err() {
             tracing::warn!("remote end of dropped on send");
+        } else {
+            self.pushed();
         }
 
         self.remote_waker.wake();
@@ -321,7 +377,11 @@ impl smoltcp::phy::Device for WakingPipeDev {
         let b = if let Some(buf) = self.pipe.rx.buffered_rx.take() {
             buf
         } else {
-            self.pipe.rx.rx.try_recv().ok()?
+            let b = self.pipe.rx.rx.try_recv().ok()?;
+            if let Some(observer) = &self.pipe.rx.observer {
+                observer.popped(1);
+            }
+            b
         };
 
         Some((RxToken(b), tx))
@@ -344,5 +404,68 @@ impl smoltcp::phy::Device for WakingPipeDev {
         caps.checksum = ChecksumCapabilities::ignored();
 
         caps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicIsize, Ordering};
+
+    use smoltcp::phy::{Device, RxToken as _, TxToken as _};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Depth(AtomicIsize);
+
+    impl DepthObserver for Depth {
+        fn pushed(&self, n: usize) {
+            self.0.fetch_add(n as isize, Ordering::Relaxed);
+        }
+
+        fn popped(&self, n: usize) {
+            self.0.fetch_sub(n as isize, Ordering::Relaxed);
+        }
+    }
+
+    impl Depth {
+        fn get(&self) -> isize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Each direction reports its own depth, whichever way packets go in and out.
+    #[test]
+    fn observers_track_depth() {
+        let out = Arc::new(Depth::default());
+        let inn = Arc::new(Depth::default());
+        let (dev_end, mut far_end) = WakingPipe::unbounded_observed(
+            Some(out.clone() as Arc<dyn DepthObserver>),
+            Some(inn.clone() as Arc<dyn DepthObserver>),
+        );
+        let mut dev = WakingPipeDev {
+            pipe: dev_end,
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        let now = Instant::from_millis(0);
+
+        // The device transmits two packets; the far end takes one.
+        for _ in 0..2 {
+            dev.transmit(now).unwrap().consume(4, |b| b.fill(1));
+        }
+        assert_eq!((out.get(), inn.get()), (2, 0));
+        assert!(far_end.rx.try_recv().is_some());
+        assert_eq!(out.get(), 1);
+
+        // The far end sends three packets; the device receives them all.
+        for _ in 0..3 {
+            far_end.tx.send(&[2; 4]);
+        }
+        assert_eq!(inn.get(), 3);
+        while let Some((rx, _tx)) = dev.receive(now) {
+            rx.consume(|b| assert_eq!(b, [2; 4]));
+        }
+        assert_eq!((out.get(), inn.get()), (1, 0));
     }
 }
