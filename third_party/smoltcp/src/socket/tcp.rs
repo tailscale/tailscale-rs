@@ -1405,6 +1405,40 @@ impl<'a> Socket<'a> {
             .saturating_sub(self.flight_size())
     }
 
+    /// Describe the socket's internal sequence, window and timer state, for debugging stuck
+    /// connections. The format isn't stable.
+    pub fn internals(&self) -> impl fmt::Display + '_ {
+        struct Internals<'s, 'a>(&'s Socket<'a>);
+        impl fmt::Display for Internals<'_, '_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let s = self.0;
+                write!(
+                    f,
+                    "snd_una={} snd_nxt={} rcv_nxt={} last_ack_sent={:?} tx={} rx={} \
+                     remote_win={} last_win_sent={} cwnd={} rto={} dup_acks={} \
+                     fast_rexmit={} timer={:?} ack_delay={:?} timeout={:?} keep_alive={:?}",
+                    s.local_seq_no,
+                    s.remote_last_seq,
+                    s.remote_seq_no,
+                    s.remote_last_ack.map(|a| a.0),
+                    s.tx_buffer.len(),
+                    s.rx_buffer.len(),
+                    s.remote_win_len,
+                    s.remote_last_win,
+                    s.congestion_controller.inner().window(),
+                    s.rtte.retransmission_timeout(),
+                    s.local_rx_dup_acks,
+                    s.pending_fast_retransmit,
+                    s.timer,
+                    s.ack_delay_timer,
+                    s.timeout,
+                    s.keep_alive,
+                )
+            }
+        }
+        Internals(self)
+    }
+
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
     /// the slice read by the next `recv` or `peek` call because it includes all queued octets,
     /// and not only the octets that may be returned as a contiguous slice.

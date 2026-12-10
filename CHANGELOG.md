@@ -30,7 +30,7 @@ Put changes for the upcoming release here!
 - **Breaking** (ts_netstack_smoltcp): new `NetstackControl::tcp_sockets` and
   `stack_control::Command::TcpSockets` list every TCP socket, including ones that have been dropped
   and are still closing, as `stack_control::TcpSocketInfo`. It's meant for debugging stuck
-  connections. `netcore::Response` gains a `StackControl` variant for the reply.
+  connections, and includes smoltcp's sequence, window and timer state in `internals`. `netcore::Response` gains a `StackControl` variant for the reply.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

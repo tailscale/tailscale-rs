@@ -92,6 +92,7 @@ impl Netstack {
                         send_queue: sock.send_queue(),
                         recv_queue: sock.recv_queue(),
                         closing: self.pending_tcp_closes.contains(&handle),
+                        internals: alloc::format!("{}", sock.internals()),
                     })
                     .collect::<Vec<_>>();
 

@@ -63,6 +63,8 @@ pub struct TcpSocketInfo {
     pub recv_queue: usize,
     /// Whether the socket's user has closed it and the netstack is finishing the close.
     pub closing: bool,
+    /// smoltcp's internal sequence, window and timer state. The format isn't stable.
+    pub internals: alloc::string::String,
 }
 
 impl core::fmt::Display for TcpSocketInfo {
@@ -70,13 +72,14 @@ impl core::fmt::Display for TcpSocketInfo {
         let ep = |e: Option<SocketAddr>| e.map_or("-".into(), |e| alloc::format!("{e}"));
         write!(
             f,
-            "{} -> {} {}{} send_queue={} recv_queue={}",
+            "{} -> {} {}{} send_queue={} recv_queue={} {}",
             ep(self.local),
             ep(self.remote),
             self.state,
             if self.closing { " (closing)" } else { "" },
             self.send_queue,
-            self.recv_queue
+            self.recv_queue,
+            self.internals,
         )
     }
 }
