@@ -35,6 +35,7 @@ mod proto;
 mod raw;
 mod report;
 mod server;
+mod tcpinfo;
 
 use net::Net;
 use proto::Mode;

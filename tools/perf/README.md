@@ -67,6 +67,7 @@ The runtime reads these hidden, unsupported settings from the environment
 |---|---|---|
 | `TS_RS_BENCH_MTU` | Netstack MTU (1280–65535); set the same on both nodes | 1280 |
 | `TS_RS_BENCH_TCP_BUFFER_SIZE` | Per-socket TCP buffer, bytes | 65536 |
+| `TS_RS_BENCH_TCP_MIN_RTO_MS` | Lower bound on each TCP socket's retransmission timeout, ms (1–60000) | 1000 |
 | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel (0 = unbounded) | 128 |
 | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length | 32 |
@@ -89,6 +90,12 @@ tools/perf/run-matrix.sh -l raw-1280 -m 1280 --perf -- -m raw -P 4 --bidir -l 12
 # TCP with a jumbo netstack MTU and bigger socket buffers.
 TSPERF_ENV='TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=1048576' \
     tools/perf/run-matrix.sh -l tcp32-8900-1m -m 8900 -- -P 32 --bidir
+
+# Sweep the minimum TCP retransmission timeout.
+for rto in 1000 200 50 20; do
+    TSPERF_ENV="TS_RS_BENCH_MTU=8900 TS_RS_BENCH_TCP_BUFFER_SIZE=4194304 TS_RS_BENCH_TCP_MIN_RTO_MS=$rto" \
+        tools/perf/run-matrix.sh -l tcp32-8900-4m-minrto-$rto -m 8900 -- -P 32 --bidir
+done
 
 # The same tool over the bare network (E6), and iperf3 for comparison.
 TSPERF_TARGET=10.0.0.2 tools/perf/run-matrix.sh -l kernel-tcp32 -k -m 9001 -- -P 32 --bidir
@@ -160,6 +167,15 @@ the G2 fields:
   These come from the `.metrics_cutoff` snapshots, taken at the deadline plus the drain time, so
   whatever is still queued at that point shows up as `queued`. Control-connection packets are
   counted too, so values under about 0.1% are noise.
+- **TCP recovery (tailscale-rs TCP only):** `fwd_tcp` and `rev_tcp` summarize each direction's
+  loss recovery. `rtos` (`*_tcp_rtos`), `fr` (`*_tcp_fast_rexmits`) and `retx%`
+  (`*_tcp_retx_pct`, bytes retransmitted as a % of bytes sent) come from the sending host's
+  `tsrs_netstack_tcp_*` metrics, which count every socket on the host, and `ooo`
+  (`*_tcp_ooo_drops`) is out-of-order segments the receiving host dropped unacknowledged because
+  its reassembly buffer had no room for another hole. The rest comes from the sender's
+  once-a-second socket samples in the client JSON's `.tcp_samples`: median/p90 smoothed RTT
+  (`*_srtt_p50_ms`, `*_srtt_p90_ms`), and median RTO, cwnd (`*_cwnd_p50_kb`), bytes in flight
+  and peer window, and how many streams saw at least one RTO.
 - **Threads and memory:** from `pidstat`, for the `tsperf` or `iperf3` process.
   `*_top_threads` lists the four busiest threads' mean %CPU over the same window (`rt` is a
   tokio worker). `*_hot_threads` counts threads at 90% or more, and `*_rss_peak_mb` is the peak

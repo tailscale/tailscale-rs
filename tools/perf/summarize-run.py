@@ -47,6 +47,12 @@ M_TO_OVERLAY = "tsrs_network_to_overlay_pkts"
 M_INGRESS_DROP = "tsrs_network_drop_ingress_full"
 M_EGRESS_DROP = "tsrs_network_drop_egress_full"
 
+# Netstack TCP loss recovery metrics (see tcp_recovery()).
+M_TCP_RTO = "tsrs_netstack_tcp_rto_expirations"
+M_TCP_FAST = "tsrs_netstack_tcp_fast_retransmits"
+M_TCP_RETX_BYTES = "tsrs_netstack_tcp_retransmitted_bytes"
+M_TCP_OOO_DROP = "tsrs_netstack_tcp_dropped_out_of_order"
+
 FIELDS = [
     "date", "label", "sha", "rig", "tool", "protocol", "kernel", "streams", "bidir", "mtu",
     "duration", "fwd_gbps", "rev_gbps", "total_gbps", "fwd_loss_pct", "rev_loss_pct",
@@ -57,6 +63,10 @@ FIELDS = [
     "fwd_late_pkts", "rev_late_pkts", "fwd_stages", "rev_stages",
     "client_top_threads", "server_top_threads", "client_hot_threads", "server_hot_threads",
     "client_rss_peak_mb", "server_rss_peak_mb", "udp_client", "udp_server",
+    "fwd_tcp", "rev_tcp", "fwd_tcp_rtos", "rev_tcp_rtos", "fwd_tcp_fast_rexmits",
+    "rev_tcp_fast_rexmits", "fwd_tcp_retx_pct", "rev_tcp_retx_pct", "fwd_tcp_ooo_drops",
+    "rev_tcp_ooo_drops", "fwd_srtt_p50_ms", "rev_srtt_p50_ms", "fwd_srtt_p90_ms",
+    "rev_srtt_p90_ms", "fwd_cwnd_p50_kb", "rev_cwnd_p50_kb",
 ]
 
 MD_COLUMNS = [
@@ -67,6 +77,7 @@ MD_COLUMNS = [
     ("client_cpu_avg_pct", "client cpu avg/max %"), ("server_cpu_avg_pct", "server cpu avg/max %"),
     ("gbps_per_busy_vcpu", "Gb/s per busy vCPU"), ("drops", "drops"),
     ("fwd_stages", "fwd stage loss"), ("rev_stages", "rev stage loss"),
+    ("fwd_tcp", "fwd tcp recovery"), ("rev_tcp", "rev tcp recovery"),
     ("client_top_threads", "client top threads %"), ("server_top_threads", "server top threads %"),
     ("client_rss_peak_mb", "client RSS MB"), ("server_rss_peak_mb", "server RSS MB"),
     ("udp_client", "kernel UDP client"), ("udp_server", "kernel UDP server"),
@@ -256,6 +267,70 @@ def stages(sender, receiver, app_pkts):
     return " ".join(f"{k}={100.0 * max(v, 0) / tx:.1f}%" for k, v in out)
 
 
+def percentile(values, q):
+    """The nearest-rank q-th percentile (0-100) of values, or None if there are none."""
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return None
+    return values[min(len(values) - 1, max(0, round(q / 100.0 * len(values)) - 1))]
+
+
+def tcp_recovery(sender, receiver, samples, reverse, sent_bytes):
+    """One TCP direction's loss recovery, from the sending end's netstack metrics (`sender`),
+    the receiving end's (`receiver`) and the sending end's periodic socket samples of the
+    direction's streams (tsperf's `tcp_samples`).
+
+    The metrics count every socket on the host, so the sender's also include the few
+    retransmissions on its receiving streams (lone FINs, say), and the control connection.
+
+    Returns the row fields, keyed without the fwd_/rev_ prefix, or None if there's nothing.
+    """
+    out = {}
+    if sender:
+        out["tcp_rtos"] = sender.get(M_TCP_RTO, 0)
+        out["tcp_fast_rexmits"] = sender.get(M_TCP_FAST, 0)
+        if sent_bytes:
+            out["tcp_retx_pct"] = r(100.0 * sender.get(M_TCP_RETX_BYTES, 0) / sent_bytes, 3)
+    if receiver:
+        out["tcp_ooo_drops"] = receiver.get(M_TCP_OOO_DROP, 0)
+
+    mine = [s for s in samples or [] if s.get("sender") and bool(s.get("reverse")) == reverse]
+    if mine:
+        srtt = [s.get("srtt_ms") for s in mine]
+        out["srtt_p50_ms"] = r(percentile(srtt, 50), 1)
+        out["srtt_p90_ms"] = r(percentile(srtt, 90), 1)
+        cwnd = percentile([s.get("cwnd") for s in mine], 50)
+        out["cwnd_p50_kb"] = round(cwnd / 1024.0) if cwnd is not None else None
+    if not out:
+        return None
+
+    parts = []
+    for key, label in (("tcp_rtos", "rtos"), ("tcp_fast_rexmits", "fr"),
+                       ("tcp_retx_pct", "retx%"), ("tcp_ooo_drops", "ooo")):
+        if out.get(key) is not None:
+            parts.append(f"{label}={out[key]}")
+    if mine:
+        rto = percentile([s.get("rto_ms") for s in mine], 50)
+        inflight = percentile([s.get("in_flight") for s in mine], 50)
+        rwin = percentile([s.get("remote_win") for s in mine], 50)
+        # Streams that saw a timeout, from each stream's last sample.
+        last = {}
+        for s in mine:
+            last[s.get("stream")] = s
+        rto_streams = sum(1 for s in last.values() if s.get("rto_expirations"))
+        parts.append(f"srtt={out['srtt_p50_ms']}/{out['srtt_p90_ms']}ms")
+        if rto is not None:
+            parts.append(f"rto={round(rto)}ms")
+        parts.append(f"cwnd={out['cwnd_p50_kb']}KB")
+        if inflight is not None:
+            parts.append(f"inflight={round(inflight / 1024.0)}KB")
+        if rwin is not None:
+            parts.append(f"rwin={round(rwin / 1024.0)}KB")
+        parts.append(f"rto_streams={rto_streams}/{len(last)}")
+    out["tcp"] = " ".join(parts)
+    return out
+
+
 def parse_ena(run_dir, side):
     def read(name):
         out = {}
@@ -418,6 +493,22 @@ def summarize(args):
                 continue
             app = end[key].get("packets") if datagram else None
             row[col] = stages(snap[snd], snap[rcv], app)
+
+    # TCP loss recovery per direction: the sender's metrics and samples, the receiver's drops.
+    # Older tsperf versions record neither, and the metrics deltas leave out zeros, so without
+    # `tcp_samples` there's no telling "no retransmissions" from "not counted".
+    if row["protocol"] == "TCP" and not row["kernel"] and "tcp_samples" in report:
+        samples = report["tcp_samples"] or {}
+        primary = ("remote", "local") if test.get("reverse") else ("local", "remote")
+        for prefix, (snd, rcv), reverse, sent_key in (
+                ("fwd", primary, bool(test.get("reverse")), "sum_sent"),
+                ("rev", primary[::-1], True, "sum_sent_bidir_reverse")):
+            if prefix == "rev" and "sum_received_bidir_reverse" not in end:
+                continue
+            rec = tcp_recovery(metrics.get(snd), metrics.get(rcv), samples.get(snd), reverse,
+                               (end.get(sent_key) or {}).get("bytes"))
+            for k, v in (rec or {}).items():
+                row[f"{prefix}_{k}"] = v
 
     for side in ("client", "server"):
         udp = parse_snmp(run_dir, side)

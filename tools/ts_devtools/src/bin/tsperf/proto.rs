@@ -122,6 +122,10 @@ pub struct Results {
     /// Set if the server's side of the test didn't finish cleanly; the rest is what it has.
     #[serde(default)]
     pub error: Option<String>,
+    /// Periodic samples of the server's TCP sockets for the test streams (TCP mode over
+    /// tailscale-rs only).
+    #[serde(default)]
+    pub tcp_samples: Option<Vec<crate::tcpinfo::TcpSample>>,
 }
 
 /// Messages on the control connection, after the [`Hello`].

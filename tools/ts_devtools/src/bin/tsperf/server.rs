@@ -23,6 +23,7 @@ use crate::{
     proto::{self, Hello, Mode, Msg, Params, Results, StreamStats},
     raw::{self, RawPort},
     setup_step,
+    tcpinfo::{self, Sampler, StreamId},
 };
 
 /// How long to wait for a test's TCP data streams to connect.
@@ -34,7 +35,9 @@ const DONE_EOF_GRACE: Duration = Duration::from_secs(1);
 /// How long to wait for the client to close the control connection after sending results.
 const RESULTS_LINGER: Duration = Duration::from_secs(5);
 
-type DataConn = (u32, bool, BoxConn);
+/// A test's data stream: its id, whether the server sends on it, the client's endpoint and the
+/// connection.
+type DataConn = (u32, bool, SocketAddr, BoxConn);
 
 struct State {
     net: Net,
@@ -91,7 +94,7 @@ async fn handle_conn(state: &Arc<State>, mut conn: BoxConn, addr: SocketAddr) ->
             let tx = state.pending.lock().unwrap().get(&cookie).cloned();
             match tx {
                 Some(tx) => {
-                    if tx.send((stream, reverse, conn)).is_err() {
+                    if tx.send((stream, reverse, addr, conn)).is_err() {
                         tracing::warn!(remote = %addr, cookie, "data stream for a finished test");
                     }
                 }
@@ -239,6 +242,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     let mut senders: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut counters = None;
+    let mut sampler = None;
     let _raw_guard = RawGuard(raw.as_deref());
 
     let inflight = match params.mode {
@@ -260,13 +264,21 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             let expected = params.streams as usize
                 * (usize::from(params.forward) + usize::from(params.reverse));
             let mut got = 0;
+            let mut streams = HashMap::new();
             while got < expected {
-                let (id, reverse, conn) =
+                let (id, reverse, addr, conn) =
                     tokio::time::timeout(DATA_CONNECT_TIMEOUT, data_rx.recv())
                         .await
                         .map_err(|_| format!("only {got} of {expected} data streams connected"))?
                         .ok_or("data stream channel closed")?;
                 got += 1;
+                streams.insert(
+                    addr,
+                    StreamId {
+                        stream: id,
+                        reverse,
+                    },
+                );
 
                 let (len, rate) = (params.len, dgram.rate_bps);
                 if reverse {
@@ -275,6 +287,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
                     receivers.spawn(load::tcp_recv(conn, id, len, start, finish_deadline));
                 }
             }
+            sampler = Sampler::start(net, streams, true, start);
         }
         Mode::Udp => {
             if params.forward {
@@ -366,6 +379,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
         None => tcp_received,
     };
     received.sort_by_key(|s| s.id);
+    let tcp_samples = tcpinfo::finish(sampler).await;
 
     let cpu = cpu.usage();
     let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
@@ -384,6 +398,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             cpu,
             settings: crate::settings(),
             error,
+            tcp_samples,
         }),
     )
     .await?;

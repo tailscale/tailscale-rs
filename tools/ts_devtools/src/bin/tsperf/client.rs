@@ -1,7 +1,7 @@
 //! `tsperf client`: runs one test against a server and reports the results.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -18,6 +18,7 @@ use crate::{
     raw,
     report::Report,
     setup_step,
+    tcpinfo::{self, Sampler, StreamId},
 };
 
 /// How long to wait for the server's results past the finish deadline. The server can take until
@@ -140,6 +141,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     // Open TCP data streams before starting, so connection setup isn't timed.
     let mut fwd_tcp = vec![];
     let mut rev_tcp = vec![];
+    let mut tcp_streams = HashMap::new();
     if mode == Mode::Tcp {
         for (dir_reverse, enabled) in [(false, forward), (true, reverse)] {
             if !enabled {
@@ -149,16 +151,23 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
                 let dir = if dir_reverse { "reverse" } else { "forward" };
                 let step = format!("opening {dir} data stream {stream}");
                 let conn = async {
-                    let mut conn = net.connect(server).await?;
+                    let (mut conn, local) = net.connect_local(server).await?;
                     let hello = Hello::Data {
                         cookie,
                         stream,
                         reverse: dir_reverse,
                     };
                     proto::write_frame(&mut conn, &hello).await?;
-                    std::io::Result::Ok(conn)
+                    std::io::Result::Ok((conn, local))
                 };
-                let conn = setup_step(step, SETUP_TIMEOUT, conn).await?;
+                let (conn, local) = setup_step(step, SETUP_TIMEOUT, conn).await?;
+                tcp_streams.insert(
+                    local,
+                    StreamId {
+                        stream,
+                        reverse: dir_reverse,
+                    },
+                );
                 if dir_reverse {
                     rev_tcp.push((stream, conn));
                 } else {
@@ -186,6 +195,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     let deadline = start + Duration::from_secs_f64(args.time);
     let finish_deadline = deadline + load::FINISH_TIMEOUT;
     let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
+    let sampler = Sampler::start(&net, tcp_streams, false, start);
 
     let inflight = match mode {
         Mode::Tcp => None,
@@ -287,6 +297,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         received = c.stats();
     }
     received.sort_by_key(|s| s.id);
+    let tcp_samples = tcpinfo::finish(sampler).await;
 
     let cpu = cpu.usage();
     let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
@@ -339,6 +350,8 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         local_metrics_cutoff: metrics_cutoff,
         remote_metrics_cutoff: results.as_ref().and_then(|r| r.metrics_cutoff.clone()),
         local_settings: crate::settings(),
+        local_tcp_samples: tcp_samples,
+        remote_tcp_samples: results.as_ref().and_then(|r| r.tcp_samples.clone()),
         remote_settings: results.map(|r| r.settings).unwrap_or_default(),
         error,
     })

@@ -55,13 +55,23 @@ impl Net {
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<BoxConn> {
+        Ok(self.connect_local(addr).await?.0)
+    }
+
+    /// [`Net::connect`], also returning the connection's local address.
+    pub async fn connect_local(&self, addr: SocketAddr) -> io::Result<(BoxConn, SocketAddr)> {
         match self {
             Net::Kernel => {
                 let sock = tokio::net::TcpStream::connect(addr).await?;
                 sock.set_nodelay(true)?;
-                Ok(Box::new(sock))
+                let local = sock.local_addr()?;
+                Ok((Box::new(sock), local))
             }
-            Net::Ts(dev) => Ok(Box::new(dev.tcp_connect(addr).await.map_err(ts_err)?)),
+            Net::Ts(dev) => {
+                let sock = dev.tcp_connect(addr).await.map_err(ts_err)?;
+                let local = sock.local_addr();
+                Ok((Box::new(sock), local))
+            }
         }
     }
 

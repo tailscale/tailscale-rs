@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     cpu::CpuUsage,
     proto::{Params, StreamStats},
+    tcpinfo::TcpSample,
 };
 
 pub struct Report {
@@ -31,6 +32,9 @@ pub struct Report {
     pub remote_metrics_cutoff: Option<BTreeMap<String, u64>>,
     pub local_settings: BTreeMap<String, String>,
     pub remote_settings: BTreeMap<String, String>,
+    /// Periodic TCP socket samples of each test stream; see [`TcpSample`].
+    pub local_tcp_samples: Option<Vec<TcpSample>>,
+    pub remote_tcp_samples: Option<Vec<TcpSample>>,
     /// Why the test didn't finish cleanly, if it didn't. The report then has only what arrived.
     pub error: Option<String>,
 }
@@ -240,6 +244,11 @@ impl Report {
                 "local": self.local_metrics_cutoff,
                 "remote": self.remote_metrics_cutoff,
             },
+            // About once a second, each end's view of each TCP test stream's socket.
+            "tcp_samples": {
+                "local": self.local_tcp_samples,
+                "remote": self.remote_tcp_samples,
+            },
         });
         // iperf3 reports failures in a top-level `error` field.
         if let Some(e) = &self.error {
@@ -374,6 +383,8 @@ mod tests {
             remote_metrics_cutoff: None,
             local_settings: Default::default(),
             remote_settings: Default::default(),
+            local_tcp_samples: None,
+            remote_tcp_samples: None,
             error: Some("no results from the server: timed out".into()),
         }
     }
