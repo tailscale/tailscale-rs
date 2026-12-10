@@ -77,6 +77,12 @@ int main(int argc, char** argv) {
     );
     assert(dev);
 
+    static uint8_t URL[128];
+    if (!ts_is_authorized(dev, URL, 128)) {
+        printf("machine is not authorized, please visit: %s\n", (const char*) URL);
+        return EXIT_FAILURE;
+    }
+
     struct ts_sockaddr addr = {
         .sa_family = TS_AF_INET,
         .sa_data = {

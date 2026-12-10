@@ -86,6 +86,9 @@ pub extern "C" fn ts_init_tracing() {
 /// device if required. If you pass `NULL`, the credentials in `config_path` must already be
 /// authorized to make a successful connection.
 ///
+/// The device connects to the Tailscale control plane in the background, so success doesn't mean
+/// that your keys have been accepted. Call `ts_is_authorized` to check this.
+///
 /// # Safety
 ///
 /// `auth_token`  must be able to be read according to [`CStr`] rules, i.e.
@@ -127,6 +130,9 @@ pub unsafe extern "C" fn ts_init(
 /// device if required. If you pass `NULL`, the credentials in `key_file` must already be
 /// authorized to make a successful connection.
 ///
+/// The device connects to the Tailscale control plane in the background, so success doesn't mean
+/// that your keys have been accepted. Call `ts_is_authorized` to check this.
+///
 /// # Safety
 ///
 /// `auth_token` and `key_file` must be able to be read according to [`CStr`] rules, i.e.
@@ -151,6 +157,68 @@ pub unsafe extern "C" fn ts_init_from_key_file(
     // SAFETY: `auth_token` meets the CStr invariants by this function precondition. `config` is
     // safely default-initialized, except for key state, which has no safety requirements.
     unsafe { ts_init(Some(&config), auth_token) }
+}
+
+/// Report whether the device is authorized to connect to its tailnet. Blocks until the control-plane connection
+/// reports a result.
+///
+/// If the function returns false, we may populate `url` (a UTF-8 buffer up to byte-length `url_len`) if it is
+/// non-null, `url_len` is greater than zero, and the control server provided an interactive auth url. If these
+/// conditions are satisfied and the returned URL length is zero, there was an error communicating with the
+/// control server or you provided an auth key which was not accepted (expired, revoked, or invalid).
+///
+/// The URL may be truncated if it doesn't fit in the provided buffer (with trailing NUL).
+///
+/// # Safety
+///
+/// If `url` is non-null, it must be convertible to a rust `u8` slice of length `url_len`, i.e. it must
+/// come from a contiguous, initialized allocation of length at least `url_len` which we can read from
+/// and write to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ts_is_authorized(dev: &device, url: *mut u8, url_len: usize) -> bool {
+    let url_to_slice = || {
+        if url.is_null() {
+            return None;
+        }
+
+        // SAFETY: slice validity by the function contract, and we've checked for nullity.
+        // It's fine to cast u8 <=> i8 (if c_char is i8) because any bitpattern is valid
+        // for either type. The lifetime materialized here is scoped by usage to just
+        // `ts_is_authorized` (doesn't leak).
+        Some(unsafe { core::slice::from_raw_parts_mut(url as *mut _, url_len) })
+    };
+
+    match TOKIO_RUNTIME.block_on(dev.0.is_authorized()) {
+        Ok(tailscale::AuthState::Authorized) => true,
+        Ok(tailscale::AuthState::NotAuthorized(u)) => {
+            let Some(url) = url_to_slice() else {
+                return false;
+            };
+
+            let u = u.as_str().as_bytes();
+            let copy_len = u.len().min(url_len.saturating_sub(1)); // for the trailing nul
+
+            url[..copy_len].copy_from_slice(&u[..copy_len]);
+            if !url.is_empty() {
+                url[copy_len] = 0;
+            }
+
+            false
+        }
+        Err(e) => {
+            tracing::error!(err = %e, "ts_is_authorized failed");
+
+            let Some(url) = url_to_slice() else {
+                return false;
+            };
+
+            if !url.is_empty() {
+                url[0] = 0;
+            }
+
+            false
+        }
+    }
 }
 
 /// Deinitialize and shut down a Tailscale device.
