@@ -314,7 +314,7 @@ impl DataPlane {
     }
 
     /// Processes packets originating from the local device.
-    #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
+    #[tracing::instrument(level = "trace", skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
         let n_in = packets.len();
         if n_in > 0 {

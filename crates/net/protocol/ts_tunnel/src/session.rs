@@ -225,7 +225,7 @@ impl ReceiveSession {
     }
 
     /// Decrypt a wireguard transport data message in place.
-    #[tracing::instrument(skip_all, fields(session_id = ?self.session_handle))]
+    #[tracing::instrument(level = "trace", skip_all, fields(session_id = ?self.session_handle))]
     fn decrypt_one(&mut self, pkt: &mut PacketMut) -> Result<(), DecryptError> {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
             tracing::warn!("decode as transport packet failed");
