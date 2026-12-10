@@ -95,18 +95,29 @@ impl CommonArgs {
     }
 }
 
+/// The log filter used when `RUST_LOG` is unset or empty.
+///
+/// kameo's `tracing` feature opens an INFO span for every message an actor handles, which costs
+/// about a fifth of a busy actor's CPU time under the fmt layer, so its spans and events below
+/// WARN are off by default.
+const DEFAULT_LOG_FILTER: &str = "info,kameo=warn";
+
 /// Init [`tracing`] with a [`tracing_subscriber::Registry`] and a stdout fmt layer.
 ///
-/// The stdout layer makes use of [`tracing_subscriber::EnvFilter`]: default level is
-/// `INFO`, overrideable via `env_logger`-style `RUST_LOG` env var.
+/// The stdout layer makes use of [`tracing_subscriber::EnvFilter`]: the default is `INFO` (with
+/// kameo at `WARN`), overrideable via `env_logger`-style `RUST_LOG` env var.
 pub fn init_tracing() {
     let mut layers = vec![];
 
     // stdout fmt layer:
     {
+        let directives = std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string());
         let log_env = tracing_subscriber::EnvFilter::builder()
             .with_default_directive(LevelFilter::INFO.into())
-            .from_env_lossy();
+            .parse_lossy(directives);
 
         let fmt_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
 
