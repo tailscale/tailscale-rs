@@ -126,6 +126,9 @@ pub struct Results {
     /// tailscale-rs only).
     #[serde(default)]
     pub tcp_samples: Option<Vec<crate::tcpinfo::TcpSample>>,
+    /// Periodic samples of the server's queue depth gauges (tailscale-rs only).
+    #[serde(default)]
+    pub pipeline_samples: Option<Vec<crate::pipeline::PipelineSample>>,
 }
 
 /// Messages on the control connection, after the [`Hello`].

@@ -192,6 +192,22 @@ the G2 fields:
   once-a-second socket samples in the client JSON's `.tcp_samples`: median/p90 smoothed RTT
   (`*_srtt_p50_ms`, `*_srtt_p90_ms`), and median RTO, cwnd (`*_cwnd_p50_kb`), bytes in flight
   and peer window, and how many streams saw at least one RTO.
+- **Pipeline (tailscale-rs only):** `client_pipeline` and `server_pipeline` show where each
+  host's single-task stages spent the test, and how deep its queues got. Blank for older runs.
+  - `dp idle= proc= lock= wr=`: the dataplane task's share of wall time (the test plus the drain,
+    from `.metrics_cutoff`'s `tsrs_dataplane_*_ns`) idle in `select!`, processing, waiting on
+    its mutexes, and writing to its output queues, then packets per step. Near 0% idle means
+    the dataplane is the bottleneck; mostly idle means it's waiting on something upstream. `dp~`
+    means there was no cutoff snapshot, so the shares are of total step time instead.
+  - `udp tx= blk= rx=`: the direct UDP actor's share handling send batches (`blk`: of which
+    waiting for the socket to become writable) and receive batches. It's one task for both.
+  - `peak`: the highest depth of each queue on the data path over the test, from the
+    once-a-second `.pipeline_samples` (each sample's `tsrs_queue_*_peak` is the peak since the
+    previous one). In path order: `ns_tx` (netstack to relay, packets), `dp_ov` (relay to
+    dataplane, batches), `udp_tx` (dataplane to UDP actor, packets), `mbox` (UDP actor mailbox,
+    messages, bounded at 64), `dp_ul` (UDP actor to dataplane, packets, bounded by the ingress
+    limit), `relay` (dataplane to relay, batches) and `ns_rx` (relay to netstack, packets). The
+    full queue sits before the slow stage.
 - **Threads and memory:** from `pidstat`, for the `tsperf` or `iperf3` process.
   `*_top_threads` lists the four busiest threads' mean %CPU over the same window (`rt` is a
   tokio worker). `*_hot_threads` counts threads at 90% or more, and `*_rss_peak_mb` is the peak

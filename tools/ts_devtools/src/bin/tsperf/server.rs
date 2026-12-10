@@ -20,6 +20,7 @@ use crate::{
     load::{self, DatagramSend, Inflight, RecvCounters},
     metrics_delta, metrics_delta_at,
     net::{BoxConn, Net},
+    pipeline,
     proto::{self, Hello, Mode, Msg, Params, Results, StreamStats},
     raw::{self, RawPort},
     setup_step,
@@ -237,6 +238,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     let deadline = start + Duration::from_secs_f64(params.duration_secs);
     let finish_deadline = deadline + load::FINISH_TIMEOUT;
     let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
+    let pipeline_sampler = pipeline::Sampler::start(net, start);
 
     let mut receivers: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
     let mut senders: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
@@ -380,6 +382,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     };
     received.sort_by_key(|s| s.id);
     let tcp_samples = tcpinfo::finish(sampler).await;
+    let pipeline_samples = pipeline::finish(pipeline_sampler).await;
 
     let cpu = cpu.usage();
     let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
@@ -399,6 +402,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
             settings: crate::settings(),
             error,
             tcp_samples,
+            pipeline_samples,
         }),
     )
     .await?;

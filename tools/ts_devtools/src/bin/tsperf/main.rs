@@ -31,6 +31,7 @@ mod client;
 mod cpu;
 mod load;
 mod net;
+mod pipeline;
 mod proto;
 mod raw;
 mod report;

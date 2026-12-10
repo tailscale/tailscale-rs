@@ -14,6 +14,7 @@ use crate::{
     load::{self, DatagramSend, Inflight, RecvCounters},
     metrics_delta, metrics_delta_at,
     net::{BoxConn, Net},
+    pipeline,
     proto::{self, Hello, Mode, Msg, Params, StreamStats},
     raw,
     report::Report,
@@ -196,6 +197,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     let finish_deadline = deadline + load::FINISH_TIMEOUT;
     let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
     let sampler = Sampler::start(&net, tcp_streams, false, start);
+    let pipeline_sampler = pipeline::Sampler::start(&net, start);
 
     let inflight = match mode {
         Mode::Tcp => None,
@@ -298,6 +300,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
     }
     received.sort_by_key(|s| s.id);
     let tcp_samples = tcpinfo::finish(sampler).await;
+    let pipeline_samples = pipeline::finish(pipeline_sampler).await;
 
     let cpu = cpu.usage();
     let metrics_cutoff = metrics_delta_at(&metrics_start, cutoff_snapshot).await;
@@ -352,6 +355,8 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         local_settings: crate::settings(),
         local_tcp_samples: tcp_samples,
         remote_tcp_samples: results.as_ref().and_then(|r| r.tcp_samples.clone()),
+        local_pipeline_samples: pipeline_samples,
+        remote_pipeline_samples: results.as_ref().and_then(|r| r.pipeline_samples.clone()),
         remote_settings: results.map(|r| r.settings).unwrap_or_default(),
         error,
     })
