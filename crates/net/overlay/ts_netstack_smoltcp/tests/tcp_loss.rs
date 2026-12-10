@@ -413,13 +413,120 @@ fn drop_random(p: f64, mut seed: u64, dropped: Arc<AtomicUsize>) -> Filter {
     })
 }
 
+/// One TCP segment's header fields, for tracing: `(client port, server port)` and a summary.
+fn tcp_summary(pkt: &[u8], to_server: bool) -> Option<((u16, u16), String)> {
+    let ihl = usize::from(pkt.first()? & 0x0f) * 4;
+    if *pkt.get(9)? != 6 {
+        return None;
+    }
+    let be16 = |i: usize| Some(u16::from_be_bytes([*pkt.get(i)?, *pkt.get(i + 1)?]));
+    let be32 = |i: usize| Some(u32::from_be_bytes(pkt.get(i..i + 4)?.try_into().ok()?));
+    let tcp = ihl;
+    let (src, dst) = (be16(tcp)?, be16(tcp + 2)?);
+    let data_off = usize::from(pkt.get(tcp + 12)? >> 4) * 4;
+    let len = usize::from(be16(2)?).saturating_sub(ihl + data_off);
+    let flags = *pkt.get(tcp + 13)?;
+    let names: String = [
+        (TCP_SYN, 'S'),
+        (TCP_FIN, 'F'),
+        (0x04, 'R'),
+        (0x08, 'P'),
+        (TCP_ACK, '.'),
+    ]
+    .iter()
+    .filter(|(bit, _)| flags & bit != 0)
+    .map(|&(_, c)| c)
+    .collect();
+    let ports = if to_server { (src, dst) } else { (dst, src) };
+    let summary = format!(
+        "{} [{names}] seq={} ack={} len={len} win={}",
+        if to_server { "c>s" } else { "s>c" },
+        be32(tcp + 4)?,
+        be32(tcp + 8)?,
+        be16(tcp + 14)?,
+    );
+    Some((ports, summary))
+}
+
+/// One flow's most recent packets, oldest first.
+type FlowLog = std::collections::VecDeque<String>;
+
+/// The last packets of each flow through the middlebox, keyed by `(client port, server port)`.
+#[derive(Clone)]
+struct Trace {
+    start: std::time::Instant,
+    flows: Arc<std::sync::Mutex<std::collections::HashMap<(u16, u16), FlowLog>>>,
+}
+
+impl Trace {
+    /// Packets kept per flow.
+    const DEPTH: usize = 64;
+
+    fn new() -> Self {
+        Trace {
+            start: std::time::Instant::now(),
+            flows: Default::default(),
+        }
+    }
+
+    /// Wrap `filter` to record every packet it sees in this direction, and whether it dropped it.
+    fn record(&self, to_server: bool, mut filter: Filter) -> Filter {
+        let trace = self.clone();
+        Box::new(move |pkt| {
+            let dropped = filter(pkt);
+            if let Some((flow, summary)) = tcp_summary(pkt, to_server) {
+                let ms = trace.start.elapsed().as_secs_f64() * 1e3;
+                let mark = if dropped { " DROPPED" } else { "" };
+                let mut flows = trace.flows.lock().unwrap();
+                let log = flows.entry(flow).or_default();
+                if log.len() == Self::DEPTH {
+                    log.pop_front();
+                }
+                log.push_back(format!("{ms:10.3}ms {summary}{mark}"));
+            }
+            dropped
+        })
+    }
+
+    /// The recorded packets for the flow from client port `port`.
+    fn flow(&self, port: u16) -> Vec<String> {
+        let flows = self.flows.lock().unwrap();
+        flows
+            .get(&(port, SERVER.port()))
+            .map(|log| log.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Both netstacks' view of the TCP socket on client port `port`, one line per stack.
+async fn socket_state(client_ch: &Channel, server_ch: &Channel, port: u16) -> Vec<String> {
+    let mut out = vec![];
+    for (side, ch) in [("client", client_ch), ("server", server_ch)] {
+        match ch.tcp_sockets().await {
+            Ok(sockets) => out.extend(
+                sockets
+                    .iter()
+                    .filter(|s| {
+                        [s.local, s.remote]
+                            .iter()
+                            .any(|e| e.is_some_and(|e| e.ip() == CLIENT.ip() && e.port() == port))
+                    })
+                    .map(|s| format!("{side}: {s}")),
+            ),
+            Err(e) => out.push(format!("{side}: listing sockets failed: {e}")),
+        }
+    }
+    out
+}
+
 /// The benchmark's shape: many streams in both directions at once over a slightly lossy link,
 /// each sending for a while, then closing. Every stream must connect, and every reader must see
 /// EOF after all its data.
 ///
 /// Slow, so ignored by default. `TCP_LOSS_SEEDS` (default 4) sets how many seeds to try,
-/// `TCP_LOSS_P` (default 0.002) the loss rate per packet, and `TCP_LOSS_STREAMS` (default 32)
-/// the streams in each direction.
+/// `TCP_LOSS_P` (default 0.002) the loss rate per packet, `TCP_LOSS_STREAMS` (default 32)
+/// the streams in each direction, and `TCP_LOSS_GRACE` (default 10) how many seconds after the
+/// senders stop each reader may wait for EOF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn many_lossy_streams() {
@@ -434,6 +541,7 @@ async fn many_lossy_streams() {
         env("TCP_LOSS_P", 0.002),
         env("TCP_LOSS_STREAMS", 32.0) as u16,
     );
+    let grace = Duration::from_secs_f64(env("TCP_LOSS_GRACE", STEP_TIMEOUT.as_secs_f64()));
     // Drive the streams the way tsperf does: tokio's AsyncWrite/AsyncRead, with each sender's
     // in-flight write cancelled by its deadline.
     let io_traits = std::env::var("TCP_LOSS_IO_TRAITS").is_ok();
@@ -448,9 +556,10 @@ async fn many_lossy_streams() {
             command_channel_capacity: Some(128),
             ..Default::default()
         };
+        let trace = Trace::new();
         let (client_ch, server_ch) = connect_through_with(
-            drop_random(p, seed * 2 + 1, dropped.clone()),
-            drop_random(p, seed * 2 + 2, dropped.clone()),
+            trace.record(true, drop_random(p, seed * 2 + 1, dropped.clone())),
+            trace.record(false, drop_random(p, seed * 2 + 2, dropped.clone())),
             MTU,
             config(),
         )
@@ -534,7 +643,7 @@ async fn many_lossy_streams() {
             readers.spawn(async move {
                 let mut got = 0;
                 let mut buf = vec![0u8; 64 << 10];
-                let deadline = tokio::time::Instant::now() + SEND_FOR + STEP_TIMEOUT;
+                let deadline = tokio::time::Instant::now() + SEND_FOR + grace;
                 let mut rx = rx;
                 let res = loop {
                     let read = async {
@@ -576,6 +685,18 @@ async fn many_lossy_streams() {
                 failures.push(format!(
                     "seed {seed} stream {id} ({dir}): {e} (got {got} of {sent})"
                 ));
+                // Show how a stream went wrong: each stack's socket state, and the last packets
+                // of the flow.
+                {
+                    let port = 40000 + id;
+                    let mut detail = socket_state(&client_ch, &server_ch, port).await;
+                    detail.push(format!("last {} packets:", Trace::DEPTH));
+                    detail.extend(trace.flow(port));
+                    eprintln!(
+                        "seed {seed} stream {id} ({dir}) failed:\n  {}",
+                        detail.join("\n  ")
+                    );
+                }
             }
         }
         eprintln!(
