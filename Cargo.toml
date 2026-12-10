@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["third_party"]
 members = [
     "crates/bindings/ts_elixir/native/ts_elixir",
     "crates/bindings/ts_ffi",
@@ -299,3 +300,7 @@ name = "tcp_echo"
 [[example]]
 name = "ssh_peer_lookup"
 required-features = ["ssh"]
+
+# Patched copies of crates.io packages; see third_party/README.md.
+[patch.crates-io]
+smoltcp = { path = "third_party/smoltcp" }

@@ -30,6 +30,8 @@ pub fn run(_args: &Args) -> BoxResult<()> {
             "!.github",
             "!.direnv",
             "!result",
+            // Vendored crates.io packages aren't workspace members.
+            "!third_party",
         ],
     )
     .build()?;
