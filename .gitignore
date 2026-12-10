@@ -16,4 +16,10 @@ ts_python/python/tailscale/*.so
 *.dll
 *.lib
 tailscale.h
-/results/
+
+**/results/summary.csv
+**/results/summary.md
+**/results/*/params.txt
+**/results/*/summary.json
+**/results/*/client
+**/results/*/server
