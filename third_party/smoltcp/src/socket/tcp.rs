@@ -2297,8 +2297,12 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
-        // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        // Fast retransmits should always send, even if later congestion checks would disallow.
+        // That includes a FIN with no data left to send: `dispatch` has already stopped the
+        // retransmit timer, so if nothing is sent here, nothing ever resends the FIN.
+        if self.pending_fast_retransmit
+            && (!self.tx_buffer.is_empty() || self.remote_last_seq != self.local_seq_no)
+        {
             return true;
         }
 
@@ -7237,6 +7241,41 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (6 * 4)),
             ..SEND_TEMPL
         });
+    }
+
+    #[test]
+    fn test_fast_retransmit_fin_only() {
+        // All data is acknowledged and only the FIN is outstanding. Three duplicate ACKs for the
+        // end of the data must retransmit the FIN rather than stall with the timer stopped.
+        let mut s = socket_fin_wait_1();
+        recv!(s, time 0, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        for t in [10, 11, 12, 13] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        assert_eq!(s.local_rx_dup_acks, 3);
+        recv!(s, time 14, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        assert!(s.timer.is_retransmit(), "retransmit timer not running: {:?}", s.timer);
+
+        send!(s, time 20, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 1),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.state, State::FinWait2);
     }
 
     #[test]

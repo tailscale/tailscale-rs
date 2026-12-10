@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_netstack_smoltcp): a TCP connection could hang forever in FIN-WAIT-1 when its FIN was
+  lost and three duplicate ACKs then arrived. The peer never saw EOF. smoltcp 0.14 is now patched
+  through a vendored copy in `third_party/smoltcp` until the fix is upstream.
 - Changed (ts_netstack_smoltcp): TCP sockets now use CUBIC congestion control (smoltcp's
   `socket-tcp-cubic` feature). Previously smoltcp ran with no congestion control, so a sender kept
   its whole receive window in flight and resent all of it at once after a retransmission timeout.

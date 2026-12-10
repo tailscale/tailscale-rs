@@ -193,11 +193,10 @@ async fn eof_survives_lost_fin() {
 /// client's last ACK arrive. That arms smoltcp's fast retransmit with nothing left in the send
 /// buffer; the server must still retransmit the FIN, so the client sees EOF.
 ///
-/// Ignored because smoltcp 0.14 fails it: `dispatch` idles the retransmit timer for the fast
+/// Unpatched smoltcp 0.14 fails this: `dispatch` stops the retransmit timer for the fast
 /// retransmit, but `seq_to_transmit` only honors one when there's unsent data, so the FIN is never
-/// resent and the connection hangs in FIN-WAIT-1.
+/// resent and the connection hangs in FIN-WAIT-1. The copy in `third_party/smoltcp` fixes it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "smoltcp 0.14 never resends a FIN after fast retransmit with an empty send buffer"]
 async fn eof_survives_lost_fin_then_dup_acks() {
     let fin_dropped = Arc::new(AtomicUsize::new(0));
     let last_ack = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
