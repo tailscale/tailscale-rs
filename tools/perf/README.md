@@ -192,6 +192,12 @@ the G2 fields:
   once-a-second socket samples in the client JSON's `.tcp_samples`: median/p90 smoothed RTT
   (`*_srtt_p50_ms`, `*_srtt_p90_ms`), and median RTO, cwnd (`*_cwnd_p50_kb`), bytes in flight
   and peer window, and how many streams saw at least one RTO.
+- **Stalls (tailscale-rs TCP only):** `fwd stalled s` and `rev stalled s` (`*_stalled_s`, also
+  `stalled=` in `*_tcp`) count the once-a-second sample rounds in which a direction's streams
+  together had less than 10% of their usual bytes in flight (the test's 90th percentile),
+  leaving out the first second and anything after the deadline. A nonzero count usually means
+  every stream sat in RTO backoff at once, after a burst of loss; it's why identical
+  configurations' totals can differ by gigabits. Blank for runs without `.tcp_samples`.
 - **Pipeline (tailscale-rs only):** `client_pipeline` and `server_pipeline` show where each
   host's single-task stages spent the test, and how deep its queues got. Blank for older runs.
   - `dp idle= proc= lock= wr=`: the dataplane task's share of wall time (the test plus the drain,

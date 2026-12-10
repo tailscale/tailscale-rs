@@ -14,6 +14,7 @@ status, and the exit status is 4.
 
 import argparse
 import calendar
+import collections
 import csv
 import json
 import os
@@ -86,7 +87,7 @@ FIELDS = [
     "fwd_tcp", "rev_tcp", "fwd_tcp_rtos", "rev_tcp_rtos", "fwd_tcp_fast_rexmits",
     "rev_tcp_fast_rexmits", "fwd_tcp_retx_pct", "rev_tcp_retx_pct", "fwd_tcp_ooo_drops",
     "rev_tcp_ooo_drops", "fwd_srtt_p50_ms", "rev_srtt_p50_ms", "fwd_srtt_p90_ms",
-    "rev_srtt_p90_ms", "fwd_cwnd_p50_kb", "rev_cwnd_p50_kb",
+    "rev_srtt_p90_ms", "fwd_cwnd_p50_kb", "rev_cwnd_p50_kb", "fwd_stalled_s", "rev_stalled_s",
     "client_pipeline", "server_pipeline",
 ]
 
@@ -94,6 +95,7 @@ MD_COLUMNS = [
     ("label", "label"), ("date", "date"), ("sha", "sha"), ("tool", "tool"),
     ("protocol", "mode"), ("streams", "streams"), ("bidir", "bidir"), ("mtu", "MTU"),
     ("fwd_gbps", "fwd Gb/s"), ("rev_gbps", "rev Gb/s"), ("total_gbps", "total Gb/s"),
+    ("fwd_stalled_s", "fwd stalled s"), ("rev_stalled_s", "rev stalled s"),
     ("fwd_loss_pct", "fwd loss %"), ("rev_loss_pct", "rev loss %"),
     ("client_cpu_avg_pct", "client cpu avg/max %"), ("server_cpu_avg_pct", "server cpu avg/max %"),
     ("gbps_per_busy_vcpu", "Gb/s per busy vCPU"), ("drops", "drops"),
@@ -297,7 +299,32 @@ def percentile(values, q):
     return values[min(len(values) - 1, max(0, round(q / 100.0 * len(values)) - 1))]
 
 
-def tcp_recovery(sender, receiver, samples, reverse, sent_bytes):
+# A sample round counts as stalled when the direction's total bytes in flight is under this
+# fraction of its usual level (the 90th percentile over the test).
+STALL_FRACTION = 0.1
+
+
+def stalled_seconds(mine, duration):
+    """Sample rounds (one a second) in which a direction's streams had almost nothing in flight.
+
+    `mine` is the direction's sender samples; streams sampled together share a `t`. The first
+    second (slow start) and anything after `duration` (the drain and close) are left out, so this
+    counts stalls mid-test, such as every stream backing off after a retransmission timeout.
+    A level relative to the test's own p90 works whatever the buffer size.
+    """
+    rounds = collections.defaultdict(int)
+    for s in mine:
+        t = s.get("t")
+        if t is not None and s.get("in_flight") is not None:
+            rounds[t] += s["in_flight"]
+    window = [v for t, v in rounds.items() if t >= 1.5 and (not duration or t <= duration)]
+    usual = percentile(window, 90)
+    if not usual:
+        return None
+    return sum(1 for v in window if v < STALL_FRACTION * usual)
+
+
+def tcp_recovery(sender, receiver, samples, reverse, sent_bytes, duration=None):
     """One TCP direction's loss recovery, from the sending end's netstack metrics (`sender`),
     the receiving end's (`receiver`) and the sending end's periodic socket samples of the
     direction's streams (tsperf's `tcp_samples`).
@@ -323,6 +350,7 @@ def tcp_recovery(sender, receiver, samples, reverse, sent_bytes):
         out["srtt_p90_ms"] = r(percentile(srtt, 90), 1)
         cwnd = percentile([s.get("cwnd") for s in mine], 50)
         out["cwnd_p50_kb"] = round(cwnd / 1024.0) if cwnd is not None else None
+        out["stalled_s"] = stalled_seconds(mine, duration)
     if not out:
         return None
 
@@ -349,6 +377,8 @@ def tcp_recovery(sender, receiver, samples, reverse, sent_bytes):
         if rwin is not None:
             parts.append(f"rwin={round(rwin / 1024.0)}KB")
         parts.append(f"rto_streams={rto_streams}/{len(last)}")
+        if out["stalled_s"] is not None:
+            parts.append(f"stalled={out['stalled_s']}s")
     out["tcp"] = " ".join(parts)
     return out
 
@@ -578,7 +608,7 @@ def summarize(args):
             if prefix == "rev" and "sum_received_bidir_reverse" not in end:
                 continue
             rec = tcp_recovery(metrics.get(snd), metrics.get(rcv), samples.get(snd), reverse,
-                               (end.get(sent_key) or {}).get("bytes"))
+                               (end.get(sent_key) or {}).get("bytes"), dur)
             for k, v in (rec or {}).items():
                 row[f"{prefix}_{k}"] = v
 
