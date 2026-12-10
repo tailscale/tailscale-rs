@@ -78,10 +78,24 @@ async fn connect_through_with(
     mtu: usize,
     config: ts_netstack_smoltcp::netcore::Config,
 ) -> (Channel, Channel) {
+    let (client_ch, server_ch, _) =
+        connect_through_injecting(to_server, to_client, mtu, config).await;
+    (client_ch, server_ch)
+}
+
+/// [`connect_through_with`], also returning a sender that injects packets into the server's
+/// side of the middlebox.
+async fn connect_through_injecting(
+    to_server: Filter,
+    to_client: Filter,
+    mtu: usize,
+    config: ts_netstack_smoltcp::netcore::Config,
+) -> (Channel, Channel, ts_netstack_smoltcp::WakingPipeSender) {
     let (client_end, mid_client) = WakingPipe::new(None);
     let (mid_server, server_end) = WakingPipe::new(None);
 
     let (client_tx, server_tx) = (mid_client.tx.clone(), mid_server.tx.clone());
+    let inject = server_tx.clone();
     forward(mid_client, server_tx, to_server);
     forward(mid_server, client_tx, to_client);
 
@@ -99,7 +113,7 @@ async fn connect_through_with(
 
     client_ch.set_ips([CLIENT.ip()]).await.unwrap();
     server_ch.set_ips([SERVER.ip()]).await.unwrap();
-    (client_ch, server_ch)
+    (client_ch, server_ch, inject)
 }
 
 const CLIENT: SocketAddr = SocketAddr::new(
@@ -173,6 +187,77 @@ async fn eof_survives_lost_fin() {
     }
     assert_eq!(got, b"response");
     assert_eq!(dropped.load(Ordering::Relaxed), 1, "the FIN wasn't dropped");
+}
+
+/// The server's FIN is lost after all its data is acknowledged, and then three duplicates of the
+/// client's last ACK arrive. That arms smoltcp's fast retransmit with nothing left in the send
+/// buffer; the server must still retransmit the FIN, so the client sees EOF.
+///
+/// Ignored because smoltcp 0.14 fails it: `dispatch` idles the retransmit timer for the fast
+/// retransmit, but `seq_to_transmit` only honors one when there's unsent data, so the FIN is never
+/// resent and the connection hangs in FIN-WAIT-1.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "smoltcp 0.14 never resends a FIN after fast retransmit with an empty send buffer"]
+async fn eof_survives_lost_fin_then_dup_acks() {
+    let fin_dropped = Arc::new(AtomicUsize::new(0));
+    let last_ack = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+    let record_acks: Filter = {
+        let last_ack = last_ack.clone();
+        Box::new(move |pkt| {
+            if tcp_flags(pkt) == Some(TCP_ACK) {
+                *last_ack.lock().unwrap() = Some(pkt.to_vec());
+            }
+            false
+        })
+    };
+    let fin = |f| f & TCP_FIN != 0;
+    let (client_ch, server_ch, inject) = connect_through_injecting(
+        record_acks,
+        drop_first(1, fin_dropped.clone(), fin),
+        1500,
+        Default::default(),
+    )
+    .await;
+
+    let listener = server_ch.tcp_listen(SERVER).await.unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await });
+    let client = step(
+        "connecting",
+        client_ch.tcp_connect(CLIENT.ip(), Some(CLIENT.port()), SERVER),
+    )
+    .await
+    .unwrap();
+    let server = step("accepting", accept).await.unwrap().unwrap();
+
+    // Deliver and acknowledge the data before closing, so the FIN travels alone.
+    step("sending", server.send(b"response")).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = step("reading the data", client.recv(&mut buf))
+        .await
+        .unwrap();
+    assert_eq!(&buf[..n], b"response");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    drop(server);
+    step("dropping the FIN", async {
+        while fin_dropped.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let ack = last_ack
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the client sent an ACK");
+    for _ in 0..3 {
+        inject.send(&ack);
+    }
+
+    let n = step("reading until EOF", client.recv(&mut buf))
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF");
 }
 
 /// Drop the `i`th packet (counting from 0) in this direction, recording it in `dropped`.
