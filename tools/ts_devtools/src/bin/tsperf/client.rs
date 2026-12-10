@@ -20,11 +20,8 @@ use crate::{
     setup_step,
 };
 
-/// How long after the deadline to keep waiting for TCP streams to finish.
-const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How long to wait for the server's results after sending `Done`. Separate from
-/// [`FINISH_TIMEOUT`], so a stream that stalls until that deadline doesn't also cost us the
+/// [`load::FINISH_TIMEOUT`], so a stream that stalls until that deadline doesn't also cost us the
 /// results. The server waits up to `FINISH_TIMEOUT` for our `Done`, so this must be longer than
 /// its 5 s linger and long enough for a backlogged control connection to drain.
 const RESULTS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -187,7 +184,7 @@ pub async fn run(net: Net, args: &ClientArgs) -> Result<Report> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let deadline = start + Duration::from_secs_f64(args.time);
-    let finish_deadline = deadline + FINISH_TIMEOUT;
+    let finish_deadline = deadline + load::FINISH_TIMEOUT;
     let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
 
     let inflight = match mode {

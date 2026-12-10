@@ -38,6 +38,11 @@ const INFLIGHT_POLL: Duration = Duration::from_millis(1);
 /// later are counted as late, not received: they were queued somewhere, not delivered in time.
 pub const DRAIN: Duration = Duration::from_secs(1);
 
+/// How long after the deadline to keep waiting for TCP streams to finish, and for the server to
+/// wait for the client's `Done`. smoltcp backs off its retransmission timeout up to 60 s, so a
+/// stream whose FIN is lost late in a lossy run can take nearly that long to see EOF.
+pub const FINISH_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Datagram senders yield to the scheduler at least this often.
 const YIELD_EVERY: u64 = 64;
 

@@ -28,9 +28,6 @@ use crate::{
 /// How long to wait for a test's TCP data streams to connect.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long after the deadline to keep waiting for TCP streams or the client's `Done`.
-const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How long to wait for the client to close the control connection after sending results.
 const RESULTS_LINGER: Duration = Duration::from_secs(5);
 
@@ -232,7 +229,7 @@ async fn run_test(state: &Arc<State>, ctrl: &mut BoxConn, client: SocketAddr) ->
     let cpu = CpuMark::now();
     let start = Instant::now();
     let deadline = start + Duration::from_secs_f64(params.duration_secs);
-    let finish_deadline = deadline + FINISH_TIMEOUT;
+    let finish_deadline = deadline + load::FINISH_TIMEOUT;
     let cutoff_snapshot = net.metrics_at(deadline + load::DRAIN);
 
     let mut receivers: JoinSet<std::io::Result<StreamStats>> = JoinSet::new();
