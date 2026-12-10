@@ -40,7 +40,8 @@ features = [
     "proto-ipv4-fragmentation",
     "medium-ip",
     "socket-tcp",
-    "socket-tcp-cubic",
+    # Congestion control. CUBIC needs floating point from std; see the `std` feature.
+    "socket-tcp-reno",
     "socket-udp",
     "socket-icmp",
     "socket-raw",
@@ -84,7 +85,8 @@ features = [
 ]
 
 [features]
-std = []
+# smoltcp picks CUBIC over Reno when both are enabled.
+std = ["smoltcp/std", "smoltcp/socket-tcp-cubic"]
 
 tokio = ["dep:tokio", "std"]
 futures-io = ["dep:futures-io", "std"]
