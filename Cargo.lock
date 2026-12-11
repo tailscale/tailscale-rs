@@ -6454,6 +6454,7 @@ dependencies = [
  "ts_time",
  "ts_transport",
  "ts_tunnel",
+ "ts_udp",
 ]
 
 [[package]]

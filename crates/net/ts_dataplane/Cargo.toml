@@ -42,8 +42,9 @@ divan.workspace = true
 ipnet.workspace = true
 loom.workspace = true
 ts_bart_packetfilter.workspace = true
+ts_udp.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 ts_metrics = { workspace = true, features = ["metrics"] }
 
 [lints]
@@ -60,5 +61,10 @@ required-features = ["async_tokio"]
 
 [[bench]]
 name = "crypto_workers"
+harness = false
+required-features = ["async_tokio"]
+
+[[bench]]
+name = "crypto_send"
 harness = false
 required-features = ["async_tokio"]
