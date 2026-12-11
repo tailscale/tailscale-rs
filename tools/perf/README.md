@@ -215,13 +215,15 @@ the G2 fields:
     part). Then the socket readers' share handing receive batches to the dataplane (`rx`) and
     waiting for room in it (`rxwait`); since 5c20de7 the readers are separate tasks. `gso` is
     segments per GSO super-datagram (about 7 at an 8800-byte MTU), and `gso_fb` counts sends
-    that fell back to plain datagrams.
+    that fell back to plain datagrams. On receive: `rmsg` is messages per `recvmmsg`, `gro`
+    datagrams per GRO-coalesced message, `slab_new` the share of those that needed a freshly
+    allocated buffer (high means consumers hold buffers long), and `gro_fb` fallbacks.
   - `peak`: the highest depth of each queue on the data path over the test, from the
     once-a-second `.pipeline_samples` (each sample's `tsrs_queue_*_peak` is the peak since the
     previous one). In path order: `ns_tx` (netstack to relay, packets), `dp_ov` (relay to
     dataplane, batches), `udp_tx` (dataplane to UDP actor, packets), `mbox` (UDP actor mailbox,
     messages, bounded at 64), `dp_ul` (UDP actor to dataplane, packets, bounded by the ingress
-    limit), `relay` (dataplane to relay, batches) and `ns_rx` (relay to netstack, packets). The
+    limit), `dp_ul_over` (how far a GRO read took `dp_ul` past its limit), `relay` (dataplane to relay, batches) and `ns_rx` (relay to netstack, packets). The
     full queue sits before the slow stage.
   - `tasks ns= rdown= dp= rup= rx=`: for each monitored tokio task (the netstack, the relay
     from it to the dataplane, the dataplane, the relay back, and the direct UDP socket readers),

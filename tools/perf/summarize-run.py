@@ -76,6 +76,7 @@ QUEUES = [
     ("underlay_egress_pkts", "udp_tx"),
     ("direct_mailbox_msgs", "mbox"),
     ("underlay_ingress_pkts", "dp_ul"),
+    ("underlay_ingress_over_pkts", "dp_ul_over"),
     ("crypto_ring_pkts", "ring"),
     ("overlay_up_batches", "relay"),
     ("netstack_ingress_pkts", "ns_rx"),
@@ -453,6 +454,18 @@ def pipeline(metrics, wall, samples):
                 udp += f" gso={m.get(DIRECT + 'tx_gso_pkts', 0) / gso_msgs:.1f}seg"
             if m.get(DIRECT + "tx_gso_fallbacks"):
                 udp += f" gso_fb={m[DIRECT + 'tx_gso_fallbacks']}"
+            # Receive with recvmmsg (+ GRO): messages per syscall, segments per GRO message, the
+            # share of GRO messages that needed a fresh slab, and fallbacks.
+            rx_msgs = m.get(DIRECT + "rx_msgs", 0)
+            if rx_msgs:
+                udp += f" rmsg={rx_msgs / max(m.get(DIRECT + 'rx_syscalls', 0), 1):.1f}/call"
+                gro_msgs = m.get(DIRECT + "rx_gro_msgs", 0)
+                if gro_msgs:
+                    udp += f" gro={m.get(DIRECT + 'rx_gro_pkts', 0) / gro_msgs:.1f}seg"
+                    allocs = m.get(DIRECT + "rx_slab_allocs", 0)
+                    udp += f" slab_new={100.0 * allocs / gro_msgs:.0f}%"
+            if m.get(DIRECT + "rx_fallbacks"):
+                udp += f" gro_fb={m[DIRECT + 'rx_fallbacks']}"
             parts.append(udp)
         crypto = crypto_summary(m, wall, samples, steps)
         if crypto:
