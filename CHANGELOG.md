@@ -17,6 +17,19 @@ Put changes for the upcoming release here!
   accounting (`tsrs_dataplane_*`: steps by kind, packets per step, and time idle, waiting on
   locks, processing and writing out), and direct UDP batch and timing counters
   (`tsrs_direct_{tx,rx}_batches`, `tx_ns`, `tx_blocked_ns`, `rx_ns`).
+- Changed (ts_dataplane): WireGuard encryption and decryption of data on established sessions
+  now run on a pool of dedicated crypto worker threads (`ts-crypto-N`), so the dataplane is no
+  longer limited to one core of cipher throughput. By default there are half as many workers as
+  CPUs, at most 4, and none below 4 CPUs. `async_tokio::DataPlane::with_crypto` takes a
+  `CryptoConfig` (`workers: 0` keeps the old single-task behaviour); `DataPlane::new` uses the
+  default. Received data is still delivered in arrival order. New metrics: `tsrs_crypto_*`
+  (worker busy time, chunk sizes, fallbacks), `tsrs_network_{rx,tx}_{fast,slow}_pkts`, queue
+  gauges `tsrs_queue_crypto_{ring,tx}_pkts` and `tsrs_queue_crypto_jobs`, and more step kinds.
+  `ts_runtime` reads `TS_RS_BENCH_CRYPTO_{WORKERS,RING_PACKETS,TX_PACKETS,SPIN_US}`.
+- Added (ts_tunnel, hidden): `Endpoint::set_doorbell_waker`, called when the fast path rings a
+  doorbell.
+- Added (ts_dataplane): `DataPlane::process_doorbells`, `DataPlane::set_clock` and
+  `DataPlane::now`.
 - Added (ts_netstack_smoltcp): `DepthObserver`, attached with `WakingPipe::unbounded_observed` or
   `piped_observed`, is told about every packet queued and taken in one direction of a pipe.
 
