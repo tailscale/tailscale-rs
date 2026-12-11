@@ -67,6 +67,11 @@ Put changes for the upcoming release here!
   `tsrs_queue_netstack_egress_pkts` now counts packets the netstack has transmitted but not yet
   handed to the dataplane (at most 64), and `tsrs_queue_netstack_ingress_pkts` packets it has
   taken from the dataplane but not processed. `TS_RS_BENCH_NETSTACK_RELAYS=1` restores the relays.
+- Changed (ts_netstack_smoltcp): a TCP send (`TcpStream::send`, `send_blocking`, `AsyncWrite`
+  and `Write`, and `tcp::stream::Command::Send`) now waits until the socket's send buffer has
+  room for all of the data, or for a quarter of the buffer if that's less, instead of going ahead
+  as soon as there's room for one byte. With a full buffer, each ACK used to let through one
+  segment's worth, at the cost of a command round trip and the caller copying the rest again.
 
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one

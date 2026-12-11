@@ -80,8 +80,8 @@ impl TcpStream {
 
     /// Send bytes to the remote.
     ///
-    /// Blocks until at least one byte can be queued. The return value is the number of
-    /// bytes actually sent.
+    /// Blocks until the socket's send buffer has room for all of `b`, or a quarter of the buffer
+    /// if that's less. The return value is the number of bytes actually queued (at least one).
     pub fn send_blocking(&self, b: &[u8]) -> Result<usize, netcore::Error> {
         let resp = self.request_blocking(tcp::stream::Command::Send {
             buf: Bytes::copy_from_slice(b),
@@ -92,8 +92,8 @@ impl TcpStream {
 
     /// Send bytes to the remote.
     ///
-    /// Blocks until at least one byte can be queued. The return value is the number of
-    /// bytes actually sent.
+    /// Blocks until the socket's send buffer has room for all of `b`, or a quarter of the buffer
+    /// if that's less. The return value is the number of bytes actually queued (at least one).
     pub async fn send(&self, b: &[u8]) -> Result<usize, netcore::Error> {
         let resp = self
             .request(tcp::stream::Command::Send {

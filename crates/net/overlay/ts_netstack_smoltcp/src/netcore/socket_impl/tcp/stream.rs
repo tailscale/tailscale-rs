@@ -17,8 +17,9 @@ use crate::netcore::{
 };
 
 /// Whether retrying the blocked stream command `cmd` on `handle` would block again, without
-/// running it: a send to a full buffer, or a receive from an empty one on a connection that can
-/// still receive. Mirrors the checks in [`Netstack::process_tcp_stream`].
+/// running it: a send to a buffer without enough room ([`send_must_wait`]), or a receive from an
+/// empty one on a connection that can still receive. Mirrors the checks in
+/// [`Netstack::process_tcp_stream`].
 pub(crate) fn stream_still_blocked(
     sockets: &SocketSet<'_>,
     handle: SocketHandle,
@@ -26,12 +27,25 @@ pub(crate) fn stream_still_blocked(
 ) -> bool {
     let sock = sockets.get::<tcp::Socket>(handle);
     match cmd {
-        TcpStreamCommand::Send { .. } => {
-            sock.may_send() && sock.send_queue() == sock.send_capacity()
-        }
+        TcpStreamCommand::Send { buf } => send_must_wait(sock, buf.len()),
         TcpStreamCommand::Recv { .. } => sock.may_recv() && sock.recv_queue() == 0,
         TcpStreamCommand::Connect { .. } | TcpStreamCommand::Close => false,
     }
+}
+
+/// Whether a send of `len` bytes on `sock` should wait for more room in its buffer.
+///
+/// It waits until the buffer has room for all of `len`, or a quarter of the buffer if that's less
+/// (much as Linux wakes a blocked writer only once a third of its buffer is free). Taking
+/// whatever little room there is instead, a segment's worth each time an ACK frees one, means a
+/// command, a response and a wakeup per segment, and the caller copying the rest of its data
+/// again for the next try.
+///
+/// A socket that can't send at all doesn't wait: the send goes ahead and reports the error.
+fn send_must_wait(sock: &tcp::Socket<'_>, len: usize) -> bool {
+    let room = sock.send_capacity() - sock.send_queue();
+    let want = len.min(sock.send_capacity() / 4).max(1);
+    sock.may_send() && room < want
 }
 
 /// The ports the netstack picks from for a TCP connect that doesn't ask for one: the IANA
@@ -106,6 +120,13 @@ impl Netstack {
             TcpStreamCommand::Send { buf } => {
                 let handle = handle.unwrap();
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
+
+                if send_must_wait(sock, buf.len()) {
+                    return Response::WouldBlock {
+                        handle: Some(handle),
+                        command: TcpStreamCommand::Send { buf }.into(),
+                    };
+                }
 
                 match sock.send_slice(&buf) {
                     Ok(0) => Response::WouldBlock {

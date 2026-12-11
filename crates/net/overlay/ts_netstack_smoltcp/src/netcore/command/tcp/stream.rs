@@ -58,7 +58,8 @@ pub enum Command {
 
     /// Send bytes over the connection.
     ///
-    /// Blocks until at least one byte can be sent.
+    /// Blocks until the socket's send buffer has room for all of `buf`, or for a quarter of the
+    /// buffer if that's less, then queues as much of `buf` as fits (at least one byte).
     Send {
         /// Bytes to send over the connection.
         buf: Bytes,
