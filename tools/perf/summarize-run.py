@@ -57,6 +57,10 @@ M_TCP_OOO_DROP = "tsrs_netstack_tcp_dropped_out_of_order"
 # Dataplane step accounting and direct UDP actor timing (see pipeline()).
 DP_STEP = "tsrs_dataplane_"
 DIRECT = "tsrs_direct_"
+# Dataplane crypto workers (see pipeline()). Per-worker busy counters exist for the first 8.
+CRYPTO = "tsrs_crypto_"
+NET = "tsrs_network_"
+CRYPTO_BUSY_COUNTERS = 8
 
 # Queue depth gauges in tsperf's `pipeline_samples`, in data path order, with short labels: out
 # of the netstack, through the dataplane, to the UDP socket; then back from the socket, through
@@ -64,9 +68,11 @@ DIRECT = "tsrs_direct_"
 QUEUES = [
     ("netstack_egress_pkts", "ns_tx"),
     ("overlay_down_batches", "dp_ov"),
+    ("crypto_tx_pkts", "seal"),
     ("underlay_egress_pkts", "udp_tx"),
     ("direct_mailbox_msgs", "mbox"),
     ("underlay_ingress_pkts", "dp_ul"),
+    ("crypto_ring_pkts", "ring"),
     ("overlay_up_batches", "relay"),
     ("netstack_ingress_pkts", "ns_rx"),
 ]
@@ -396,6 +402,11 @@ def pipeline(metrics, wall, samples):
     saturated; one mostly idle is starved by something upstream.
     udp: the direct UDP actor's share handling tx batches (blk: of which waiting for socket
     writability) and rx batches.
+    crypto: the crypto worker pool, if it ran: workers, their mean and busiest busy share (a
+    worker near 100% is saturated; a busiest far above the mean means flows hash unevenly),
+    packets per decrypted chunk, the share of WireGuard packets on the fast path each way,
+    packets handed back to the slow path (fb), and the share of dataplane steps that found the
+    ring or tx queue full (backpressure).
     peak: each queue's highest depth over the test (see QUEUES), in packets except dp_ov and
     relay (batches) and mbox (messages).
 
@@ -421,6 +432,9 @@ def pipeline(metrics, wall, samples):
         if m.get(DIRECT + "tx_batches") or m.get(DIRECT + "rx_batches"):
             tx, blk, rx = (share(k, prefix=DIRECT) for k in ("tx_ns", "tx_blocked_ns", "rx_ns"))
             parts.append(f"udp tx={tx} blk={blk} rx={rx}")
+        crypto = crypto_summary(m, wall, samples, steps)
+        if crypto:
+            parts.append(crypto)
 
     peaks = {}
     for sample in samples or []:
@@ -431,6 +445,37 @@ def pipeline(metrics, wall, samples):
         depths = (f"{label}={peaks.get('tsrs_queue_' + q + '_peak', 0)}" for q, label in QUEUES)
         parts.append("peak " + " ".join(depths))
     return " | ".join(parts) or None
+
+
+def crypto_summary(m, wall, samples, steps):
+    """The crypto line of pipeline(), or None if the host had no workers busy."""
+    busy = m.get(CRYPTO + "busy_ns", 0)
+    if not busy:
+        return None
+    per = [m.get(f"{CRYPTO}worker{i}_busy_ns", 0) for i in range(CRYPTO_BUSY_COUNTERS)]
+    workers = max(
+        (s.get("gauges", {}).get(CRYPTO + "workers", 0) for s in samples or []), default=0
+    ) or sum(1 for b in per if b)
+    denom = wall * 1e9 if wall else None
+    if denom and workers:
+        shares = f"busy={100.0 * busy / (workers * denom):.0f}% max={100.0 * max(per) / denom:.0f}%"
+    else:
+        shares = f"busy~{busy / 1e9:.1f}s"
+    chunks = m.get(CRYPTO + "open_chunks", 0)
+    chunk = f" chunk={m.get(CRYPTO + 'open_pkts', 0) / chunks:.1f}" if chunks else ""
+
+    def fast(direction):
+        f, s = m.get(f"{NET}{direction}_fast_pkts", 0), m.get(f"{NET}{direction}_slow_pkts", 0)
+        return f"{100.0 * f / (f + s):.0f}%" if f + s else "-"
+
+    full = ""
+    if steps:
+        ring, tx = (100.0 * m.get(DP_STEP + k, 0) / steps for k in ("steps_ring_full", "steps_tx_full"))
+        full = f" full ring={ring:.0f}% tx={tx:.0f}%"
+    fb = m.get(CRYPTO + "seal_fallback_pkts", 0)
+    return (
+        f"crypto w={workers} {shares}{chunk} fast rx={fast('rx')} tx={fast('tx')} fb={fb}{full}"
+    )
 
 
 def parse_ena(run_dir, side):
