@@ -24,4 +24,12 @@ pub trait AsyncWakeDevice {
     /// token. Callers may assume that they can call `.unwrap()` without panicking in this
     /// case.
     fn poll_tx(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()>;
+
+    /// Hand over anything transmitted that the device is still holding.
+    ///
+    /// A device may batch the packets it transmits rather than passing each one on as it's
+    /// written. The netstack calls this whenever it has finished a round of I/O (each time
+    /// [`IoPoller`][super::IoPoller] is polled), so a batch never waits for more work. The
+    /// default does nothing, for devices that pass packets on immediately.
+    fn flush(self: Pin<&mut Self>) {}
 }

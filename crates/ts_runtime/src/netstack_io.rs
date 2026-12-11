@@ -3,10 +3,20 @@
 //! Not a supported API: public only so that benchmarks can build the runtime's netstack path
 //! without the rest of the runtime. It may change at any time.
 
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+    task::{Context, Poll},
+    time::Instant,
+};
 
-use netstack::{HasChannel, netcore::Channel};
-use tokio::sync::Mutex;
+use netstack::{
+    HasChannel,
+    netcore::Channel,
+    smoltcp::phy::{DeviceCapabilities, Medium},
+};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
 use ts_metrics::{
     metric_set,
@@ -26,12 +36,13 @@ metric_set! {
     /// Depths of the queues between the netstack and the dataplane. Each is also exported with a
     /// `_peak` suffix.
     pub struct NetstackQueueMetrics: "queue" {
-        /// Packets the netstack has sent that the relay to the dataplane hasn't taken yet.
+        /// Packets the netstack has sent that haven't been handed to the dataplane yet: those the
+        /// netstack is collecting into a batch, or with relays, those the relay hasn't taken.
         pub netstack_egress_pkts: Gauge,
-        /// Packets relayed from the dataplane that the netstack hasn't taken yet.
+        /// Packets from the dataplane that the netstack hasn't processed yet: the rest of the
+        /// batch it's working through, or with relays, those relayed into its pipe.
         pub netstack_ingress_pkts: Gauge,
-        /// Batches from the dataplane waiting for the relay to the netstack, read from the channel
-        /// before each receive.
+        /// Batches from the dataplane waiting in its channel, read before each one is taken.
         pub overlay_up_batches: Gauge,
     }
 }
@@ -75,6 +86,22 @@ pub fn runtime_config() -> netstack::netcore::Config {
 /// `down` is locked for as long as the tasks run, so that a supervisor can hand it to a new
 /// netstack once the old tasks are dropped.
 pub fn connect(
+    config: netstack::netcore::Config,
+    id: OverlayTransportId,
+    up: Tx<FromOverlay>,
+    down: Arc<Mutex<Rx<ToOverlay>>>,
+    metrics: &MetricsRegistry,
+) -> NetstackIo {
+    if crate::bench_settings::netstack_relays() {
+        connect_relays(config, id, up, down, metrics)
+    } else {
+        connect_direct(config, id, up, down, metrics)
+    }
+}
+
+/// [`connect`] through the netstack's own [`WakingPipe`][netstack::WakingPipe], with a relay task
+/// for each direction between the pipe and the dataplane's channels.
+fn connect_relays(
     config: netstack::netcore::Config,
     id: OverlayTransportId,
     up: Tx<FromOverlay>,
@@ -143,5 +170,413 @@ pub fn connect(
         channel,
         queues,
         tasks: vec![Box::pin(run), Box::pin(relay_down), Box::pin(relay_up)],
+    }
+}
+
+/// [`connect`] with an [`OverlayDev`]: the netstack task reads the dataplane's channel and writes
+/// to it itself, with no relay tasks in between.
+fn connect_direct(
+    config: netstack::netcore::Config,
+    id: OverlayTransportId,
+    up: Tx<FromOverlay>,
+    down: Arc<Mutex<Rx<ToOverlay>>>,
+    metrics: &MetricsRegistry,
+) -> NetstackIo {
+    let queues = metrics.register::<NetstackQueueMetrics>();
+    let mtu = config.mtu;
+    let mut core = netstack::CoreStack::new(config, now());
+    let channel = core.command_channel();
+
+    let gauges = Gauges {
+        egress: queues.netstack_egress_pkts.clone(),
+        ingress: queues.netstack_ingress_pkts.clone(),
+        overlay_up: queues.overlay_up_batches.clone(),
+    };
+    let run = monitored(Monitored::Netstack, metrics.register(), async move {
+        // The same channel may be handed to another netstack if this one's owner is restarted.
+        // Hold the lock for as long as this future lives; dropping it releases the channel.
+        let down = down.lock_owned().await;
+        let mut dev = OverlayDev {
+            id,
+            up,
+            out: Vec::with_capacity(TX_BATCH),
+            down,
+            inbox: Vec::new().into_iter(),
+            mtu,
+            gauges,
+        };
+        netstack::run(&mut core, &mut dev, now, tokio::time::sleep).await;
+    });
+
+    NetstackIo {
+        channel,
+        queues,
+        tasks: vec![Box::pin(run)],
+    }
+}
+
+/// The netstack's clock.
+fn now() -> netstack::smoltcp::time::Instant {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    netstack::smoltcp::time::Instant::from_micros(START.elapsed().as_micros() as i64)
+}
+
+/// Most packets [`OverlayDev`] collects before handing them to the dataplane, matching how many
+/// the dataplane coalesces per step.
+const TX_BATCH: usize = 64;
+
+/// The queue gauges an [`OverlayDev`] keeps.
+struct Gauges {
+    /// Transmitted packets not yet sent to the dataplane (`netstack_egress_pkts`).
+    egress: Gauge,
+    /// Packets taken from the dataplane that the netstack hasn't processed yet
+    /// (`netstack_ingress_pkts`).
+    ingress: Gauge,
+    /// Batches waiting in the dataplane's channel, read when the device takes the next one
+    /// (`overlay_up_batches`).
+    overlay_up: Gauge,
+}
+
+/// A netstack device on the dataplane's overlay channels.
+///
+/// Received packets are taken straight from the dataplane's channel. Transmitted ones are
+/// collected and sent to the dataplane in batches of up to [`TX_BATCH`], and whenever the
+/// netstack finishes a round of I/O ([`AsyncWakeDevice::flush`]).
+///
+/// [`AsyncWakeDevice::flush`]: netstack::netcore::AsyncWakeDevice::flush
+struct OverlayDev {
+    id: OverlayTransportId,
+    up: Tx<FromOverlay>,
+    /// Transmitted packets not yet sent to the dataplane.
+    out: Vec<PacketMut>,
+    down: OwnedMutexGuard<Rx<ToOverlay>>,
+    /// The rest of the batch last taken from `down`.
+    inbox: std::vec::IntoIter<PacketMut>,
+    mtu: usize,
+    gauges: Gauges,
+}
+
+impl OverlayDev {
+    /// Make sure `inbox` has a packet, taking the next batch from the dataplane if it's empty.
+    /// With `cx`, registers for a wakeup when there's none.
+    fn refill(&mut self, cx: Option<&mut Context<'_>>) -> bool {
+        if self.inbox.len() > 0 {
+            return true;
+        }
+        self.gauges.overlay_up.set(self.down.len());
+        let batch = match cx {
+            Some(cx) => match self.down.poll_recv(cx) {
+                Poll::Ready(Some(batch)) => batch,
+                // With the dataplane gone, nothing more will arrive.
+                Poll::Ready(None) | Poll::Pending => return false,
+            },
+            None => match self.down.try_recv() {
+                Ok(batch) => batch,
+                Err(_) => return false,
+            },
+        };
+        self.gauges.ingress.add(batch.len());
+        self.inbox = batch.into_iter();
+        self.inbox.len() > 0
+    }
+}
+
+/// Send the packets in `out` to the dataplane.
+fn flush(id: OverlayTransportId, up: &Tx<FromOverlay>, out: &mut Vec<PacketMut>, gauges: &Gauges) {
+    if out.is_empty() {
+        return;
+    }
+    let batch = core::mem::replace(out, Vec::with_capacity(TX_BATCH));
+    gauges.egress.sub(batch.len());
+    if up.send((id, batch)).is_err() {
+        tracing::warn!("netstack packets dropped: dataplane gone");
+    }
+}
+
+impl netstack::netcore::AsyncWakeDevice for OverlayDev {
+    fn poll_rx(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.get_mut().refill(Some(cx)) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_tx(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        // The dataplane's channel is unbounded.
+        Poll::Ready(())
+    }
+
+    fn flush(self: Pin<&mut Self>) {
+        let dev = self.get_mut();
+        flush(dev.id, &dev.up, &mut dev.out, &dev.gauges);
+    }
+}
+
+impl netstack::smoltcp::phy::Device for OverlayDev {
+    type RxToken<'a> = RxToken;
+    type TxToken<'a> = TxToken<'a>;
+
+    fn receive(
+        &mut self,
+        _timestamp: netstack::smoltcp::time::Instant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if !self.refill(None) {
+            return None;
+        }
+        let packet = self.inbox.next()?;
+        self.gauges.ingress.sub(1);
+        Some((
+            RxToken(packet),
+            TxToken {
+                id: self.id,
+                up: &self.up,
+                out: &mut self.out,
+                gauges: &self.gauges,
+            },
+        ))
+    }
+
+    fn transmit(
+        &mut self,
+        _timestamp: netstack::smoltcp::time::Instant,
+    ) -> Option<Self::TxToken<'_>> {
+        Some(TxToken {
+            id: self.id,
+            up: &self.up,
+            out: &mut self.out,
+            gauges: &self.gauges,
+        })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        // Informational: the netstack takes its capabilities from its own configuration.
+        let mut caps = DeviceCapabilities::default();
+        caps.max_transmission_unit = self.mtu;
+        caps.medium = Medium::Ip;
+        caps
+    }
+}
+
+struct RxToken(PacketMut);
+
+impl netstack::smoltcp::phy::RxToken for RxToken {
+    fn consume<R, F>(self, f: F) -> R
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        f(self.0.as_ref())
+    }
+}
+
+struct TxToken<'a> {
+    id: OverlayTransportId,
+    up: &'a Tx<FromOverlay>,
+    out: &'a mut Vec<PacketMut>,
+    gauges: &'a Gauges,
+}
+
+impl netstack::smoltcp::phy::TxToken for TxToken<'_> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        // Spare capacity so that the dataplane can add WireGuard's header, padding and tag
+        // without reallocating.
+        let mut packet = PacketMut::with_capacity(len + netstack::TX_SPARE_CAPACITY);
+        packet.resize(len);
+        let ret = f(packet.as_mut());
+        self.out.push(packet);
+        self.gauges.egress.add(1);
+        if self.out.len() >= TX_BATCH {
+            flush(self.id, self.up, self.out, self.gauges);
+        }
+        ret
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{net::SocketAddr, time::Duration};
+
+    use netstack::{
+        CreateSocket,
+        netcore::{AsyncWakeDevice, NetstackControl},
+        smoltcp::{
+            phy::{ChecksumCapabilities, Device, TxToken as _},
+            wire::{IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr},
+        },
+    };
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    const LOCAL: SocketAddr = SocketAddr::new(
+        core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 64, 0, 1)),
+        1000,
+    );
+    const REMOTE: SocketAddr = SocketAddr::new(
+        core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 64, 0, 2)),
+        2000,
+    );
+
+    fn v4(addr: SocketAddr) -> Ipv4Address {
+        match addr.ip() {
+            core::net::IpAddr::V4(ip) => ip,
+            core::net::IpAddr::V6(_) => unreachable!(),
+        }
+    }
+
+    /// An IPv4/UDP packet from [`REMOTE`] to [`LOCAL`].
+    fn udp_packet(payload: &[u8]) -> PacketMut {
+        let udp = UdpRepr {
+            src_port: REMOTE.port(),
+            dst_port: LOCAL.port(),
+        };
+        let ip = Ipv4Repr {
+            src_addr: v4(REMOTE),
+            dst_addr: v4(LOCAL),
+            next_header: IpProtocol::Udp,
+            payload_len: udp.header_len() + payload.len(),
+            hop_limit: 64,
+        };
+        let caps = ChecksumCapabilities::default();
+        let mut buf = vec![0; ip.buffer_len() + ip.payload_len];
+        let mut pkt = Ipv4Packet::new_unchecked(&mut buf);
+        ip.emit(&mut pkt, &caps);
+        udp.emit(
+            &mut UdpPacket::new_unchecked(pkt.payload_mut()),
+            &v4(REMOTE).into(),
+            &v4(LOCAL).into(),
+            payload.len(),
+            |b| b.copy_from_slice(payload),
+            &caps,
+        );
+        PacketMut::from(buf)
+    }
+
+    /// A netstack connected without relays, its dataplane-side channels and the queue gauges.
+    struct Harness {
+        channel: Channel,
+        id: OverlayTransportId,
+        from_netstack: Rx<FromOverlay>,
+        to_netstack: Tx<ToOverlay>,
+        queues: Registered<NetstackQueueMetrics>,
+        _tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    async fn harness() -> Harness {
+        let id = OverlayTransportId::from(7);
+        let (up, from_netstack) = mpsc::unbounded_channel();
+        let (to_netstack, down) = mpsc::unbounded_channel();
+        let NetstackIo {
+            channel,
+            queues,
+            tasks,
+        } = connect_direct(
+            Default::default(),
+            id,
+            up,
+            Arc::new(Mutex::new(down)),
+            &MetricsRegistry::default(),
+        );
+        let tasks = tasks.into_iter().map(tokio::spawn).collect();
+        channel.set_ips([LOCAL.ip()]).await.unwrap();
+        Harness {
+            channel,
+            id,
+            from_netstack,
+            to_netstack,
+            queues,
+            _tasks: tasks,
+        }
+    }
+
+    /// Packets from the dataplane reach the netstack's sockets, in order.
+    #[tokio::test]
+    async fn receives_from_dataplane() {
+        let h = harness().await;
+        let sock = h.channel.udp_bind(LOCAL).await.unwrap();
+
+        h.to_netstack
+            .send(vec![udp_packet(b"one"), udp_packet(b"two")])
+            .unwrap();
+        h.to_netstack.send(vec![udp_packet(b"three")]).unwrap();
+
+        for want in [&b"one"[..], b"two", b"three"] {
+            let (from, got) = tokio::time::timeout(Duration::from_secs(5), sock.recv_from_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((from, &got[..]), (REMOTE, want));
+        }
+        assert_eq!(h.queues.netstack_ingress_pkts.get(), 0);
+    }
+
+    /// Packets the netstack transmits reach the dataplane, tagged with the transport id and with
+    /// room for WireGuard's overhead, without waiting for a full batch.
+    #[tokio::test]
+    async fn transmits_to_dataplane() {
+        let mut h = harness().await;
+        let sock = h.channel.udp_bind(LOCAL).await.unwrap();
+
+        sock.send_to(REMOTE, b"hello").await.unwrap();
+
+        let (id, batch) = tokio::time::timeout(Duration::from_secs(5), h.from_netstack.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, h.id);
+        assert_eq!(batch.len(), 1);
+        let pkt = &batch[0];
+        assert!(pkt.capacity() >= pkt.len() + netstack::TX_SPARE_CAPACITY);
+        let ip = Ipv4Packet::new_checked(pkt.as_ref()).unwrap();
+        assert_eq!(
+            UdpPacket::new_checked(ip.payload()).unwrap().payload(),
+            b"hello"
+        );
+        assert_eq!(h.queues.netstack_egress_pkts.get(), 0);
+    }
+
+    /// The device hands transmitted packets over every [`TX_BATCH`] packets, and the rest when
+    /// flushed.
+    #[test]
+    fn transmit_batches_are_capped() {
+        let id = OverlayTransportId::from(7);
+        let (up, mut from_dev) = mpsc::unbounded_channel();
+        let (_to_dev, down) = mpsc::unbounded_channel();
+        let queues = MetricsRegistry::default().register::<NetstackQueueMetrics>();
+        let mut dev = OverlayDev {
+            id,
+            up,
+            out: vec![],
+            down: Arc::new(Mutex::new(down)).try_lock_owned().unwrap(),
+            inbox: Vec::new().into_iter(),
+            mtu: 1280,
+            gauges: Gauges {
+                egress: queues.netstack_egress_pkts.clone(),
+                ingress: queues.netstack_ingress_pkts.clone(),
+                overlay_up: queues.overlay_up_batches.clone(),
+            },
+        };
+        let now = netstack::smoltcp::time::Instant::ZERO;
+
+        for i in 0..TX_BATCH + 3 {
+            dev.transmit(now).unwrap().consume(20, |b| b.fill(i as u8));
+        }
+        let (got_id, first) = from_dev.try_recv().unwrap();
+        assert_eq!((got_id, first.len()), (id, TX_BATCH));
+        assert!(from_dev.try_recv().is_err());
+        assert_eq!(queues.netstack_egress_pkts.get(), 3);
+
+        Pin::new(&mut dev).flush();
+        let (_, rest) = from_dev.try_recv().unwrap();
+        assert_eq!(rest.len(), 3);
+        assert_eq!(rest[2].as_ref(), [(TX_BATCH + 2) as u8; 20]);
+        assert_eq!(queues.netstack_egress_pkts.get(), 0);
+
+        // Nothing to flush: nothing sent.
+        Pin::new(&mut dev).flush();
+        assert!(from_dev.try_recv().is_err());
     }
 }

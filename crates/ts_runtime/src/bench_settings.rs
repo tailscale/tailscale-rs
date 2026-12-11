@@ -12,6 +12,7 @@
 //! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
 //! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 //! | `TS_RS_BENCH_VERIFY_RX_CHECKSUMS` | Whether the netstack verifies the checksums of the packets it receives (1), or trusts WireGuard's authentication (0) | 0 |
+//! | `TS_RS_BENCH_NETSTACK_RELAYS` | Whether packets move between the netstack and the dataplane through a pipe and a relay task each way (1), or the netstack reads and writes the dataplane's channels itself (0) | 0 |
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
 //! | `TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS` | Most packets waiting to be sent by each underlay transport; more are dropped (`tsrs_network_drop_egress_full`) | 8192 |
 //! | `TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS` | Most packets waiting for the dataplane from all underlays. Direct UDP stops reading its sockets until there is room (`tsrs_direct_rx_backpressure_*`); DERP drops the excess (`tsrs_network_drop_ingress_full`) | 8192 |
@@ -41,6 +42,7 @@ const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
 const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
 const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
 const VERIFY_RX_CHECKSUMS: &str = "TS_RS_BENCH_VERIFY_RX_CHECKSUMS";
+const NETSTACK_RELAYS: &str = "TS_RS_BENCH_NETSTACK_RELAYS";
 const UNDERLAY_SOCKET_BUFFER: &str = "TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER";
 const UNDERLAY_INGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS";
 const UNDERLAY_EGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS";
@@ -115,6 +117,15 @@ fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
     }
 
     config
+}
+
+/// Whether the netstack's packets go through relay tasks rather than straight to the dataplane.
+pub(crate) fn netstack_relays() -> bool {
+    netstack_relays_from(|name| std::env::var(name).ok())
+}
+
+fn netstack_relays_from(get: impl Fn(&str) -> Option<String>) -> bool {
+    parse_var(&get, NETSTACK_RELAYS, 0..=1) == Some(1)
 }
 
 /// The kernel buffer size to request for the direct UDP underlay sockets, in bytes, or `None` to
@@ -287,6 +298,22 @@ mod tests {
             (UDP_MESSAGE_COUNT, "0"),
         ]);
         assert_eq!(c, default_config());
+    }
+
+    #[test]
+    fn netstack_relays_setting() {
+        let relays = |v: Option<&str>| {
+            netstack_relays_from(|name| {
+                (name == NETSTACK_RELAYS)
+                    .then_some(v)
+                    .flatten()
+                    .map(str::to_string)
+            })
+        };
+        assert!(!relays(None));
+        assert!(relays(Some("1")));
+        assert!(!relays(Some("0")));
+        assert!(!relays(Some("yes")));
     }
 
     fn underlay_buffer(value: Option<&str>) -> Option<usize> {

@@ -513,7 +513,8 @@ impl Netstack {
 ///
 /// The future always completes _all_ synchronously-available network I/O, i.e. it polls
 /// until `dev.poll_rx` and `dev.poll_tx` return `Poll::Pending`, and/or until the netstack
-/// reports that there are no more packets to be sent.
+/// reports that there are no more packets to be sent. Each poll ends with
+/// [`AsyncWakeDevice::flush`].
 ///
 /// # Cancel safety
 ///
@@ -619,6 +620,8 @@ where
                 }
             }
         }
+
+        dev.as_mut().flush();
 
         if progress_made {
             stack.drain_tcp_closes();

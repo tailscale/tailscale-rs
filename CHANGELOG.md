@@ -56,6 +56,17 @@ Put changes for the upcoming release here!
 - Changed (ts_runtime): the netstack no longer verifies the checksums of the packets it receives,
   which WireGuard has already authenticated. That was a second pass over every received byte.
   `TS_RS_BENCH_VERIFY_RX_CHECKSUMS=1` turns verification back on.
+- Added (ts_netstack_smoltcp): `AsyncWakeDevice::flush`, called at the end of each round of I/O
+  (each poll of `IoPoller`), for devices that batch the packets they transmit. The default does
+  nothing.
+- Changed (ts_runtime): the netstack task reads packets from the dataplane's overlay channel and
+  sends to it itself, in batches of up to 64 (and at the end of each round of I/O), instead of
+  through a pipe and a relay task each way. That removes two tasks, a copy-free but per-packet
+  channel hop each way, and the wait for the relay to be scheduled (often behind the netstack
+  task itself, in tokio's LIFO slot). `tsrs_task_relay_{down,up}_*` stay at zero;
+  `tsrs_queue_netstack_egress_pkts` now counts packets the netstack has transmitted but not yet
+  handed to the dataplane (at most 64), and `tsrs_queue_netstack_ingress_pkts` packets it has
+  taken from the dataplane but not processed. `TS_RS_BENCH_NETSTACK_RELAYS=1` restores the relays.
 
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one

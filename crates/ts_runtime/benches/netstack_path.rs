@@ -167,6 +167,8 @@ struct Node {
     name: &'static str,
     channel: netcore::Channel,
     metrics: MetricsRegistry,
+    /// Watches the dataplane task, as the runtime's task metrics do.
+    dataplane: tokio_metrics::TaskMonitor,
     _keep: Box<dyn std::any::Any + Send + Sync>,
 }
 
@@ -228,9 +230,10 @@ impl Node {
         }
         io.channel.set_ips([ip.into()]).await.unwrap();
 
+        let dataplane = tokio_metrics::TaskMonitor::new();
         {
             let dp = dp.clone();
-            tokio::spawn(async move { match dp.run().await {} });
+            tokio::spawn(dataplane.instrument(async move { match dp.run().await {} }));
         }
         tokio::spawn(udp_tx(ul_rx, sink));
         tokio::spawn(udp_rx(sock, ul_tx, ul_id));
@@ -240,6 +243,7 @@ impl Node {
             name,
             channel: io.channel,
             metrics,
+            dataplane,
             _keep: Box::new((dp, io.queues, disco, stun, active)),
         }
     }
@@ -449,6 +453,17 @@ impl Snapshot {
                 .into_iter()
                 .map(|p| (m.get_metric_name(p.id).unwrap().to_owned(), p.value))
                 .collect();
+            let dp = n.dataplane.cumulative();
+            named.insert("dp_polls".into(), dp.total_poll_count);
+            named.insert(
+                "dp_poll_ns".into(),
+                dp.total_poll_duration.as_nanos() as u64,
+            );
+            named.insert("dp_scheduled".into(), dp.total_scheduled_count);
+            named.insert(
+                "dp_scheduled_ns".into(),
+                dp.total_scheduled_duration.as_nanos() as u64,
+            );
             if let Ok(tcp) = n.channel.tcp_recovery_stats().await {
                 named.insert(
                     "tcp_retransmitted_segments".into(),
@@ -512,8 +527,9 @@ fn report(args: &Args, start: &Snapshot, end: &Snapshot) {
         let idle = d("tsrs_dataplane_idle_ns");
         let step_ns = d("tsrs_dataplane_step_ns");
         line += &format!(
-            " dataplane busy={:.0}% ov_pkts/step={:.1}",
+            " dataplane busy={:.0}% wait={:.0}us ov_pkts/step={:.1}",
             100.0 * (step_ns - idle) / 1e9 / secs,
+            d("dp_scheduled_ns") / d("dp_scheduled").max(1.0) / 1e3,
             d("tsrs_dataplane_overlay_down_pkts") / d("tsrs_dataplane_steps_overlay_down").max(1.0),
         );
         println!("{line}");
