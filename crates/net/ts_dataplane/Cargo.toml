@@ -57,3 +57,8 @@ harness = false
 name = "async_tokio"
 harness = false
 required-features = ["async_tokio"]
+
+[[bench]]
+name = "crypto_workers"
+harness = false
+required-features = ["async_tokio"]

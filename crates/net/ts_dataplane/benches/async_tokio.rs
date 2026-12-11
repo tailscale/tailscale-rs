@@ -13,6 +13,10 @@
 //! and waits until B's overlay output has delivered every packet of it, so it covers everything
 //! C2 does plus four channel hops, the dataplanes' mutexes, and the task wakeups in between.
 //!
+//! Both dataplanes run without crypto workers ([`CryptoConfig::inline`]), so the numbers stay
+//! comparable with C2 and with runs from before the workers existed. `benches/crypto_workers.rs`
+//! measures the workers.
+//!
 //! # Runtimes
 //!
 //! The tokio runtime is built once per case, outside the timed region, in two flavors:
@@ -59,8 +63,8 @@ use tokio::{
 use ts_dataplane::{
     DataplaneMetrics,
     async_tokio::{
-        ActivePeers, DataPlane, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, Tx, UnderlayRx,
-        UnderlayTx,
+        ActivePeers, CryptoConfig, DataPlane, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay,
+        Tx, UnderlayRx, UnderlayTx,
     },
 };
 use ts_metrics::registry::MetricsRegistry;
@@ -167,10 +171,16 @@ impl AsyncPair {
         let key_a = NodeKeyPair::random();
         let key_b = NodeKeyPair::random();
 
-        let (a, a_disco, a_stun, a_active) =
-            DataPlane::new(key_a.clone(), metrics.register::<DataplaneMetrics>());
-        let (b, b_disco, b_stun, b_active) =
-            DataPlane::new(key_b.clone(), metrics.register::<DataplaneMetrics>());
+        let (a, a_disco, a_stun, a_active) = DataPlane::with_crypto(
+            key_a.clone(),
+            metrics.register::<DataplaneMetrics>(),
+            CryptoConfig::inline(),
+        );
+        let (b, b_disco, b_stun, b_active) = DataPlane::with_crypto(
+            key_b.clone(),
+            metrics.register::<DataplaneMetrics>(),
+            CryptoConfig::inline(),
+        );
         let (a, b) = (Arc::new(a), Arc::new(b));
 
         let (a_overlay_id, a_overlay_in, a_overlay_out) = a.new_overlay_transport().await;
