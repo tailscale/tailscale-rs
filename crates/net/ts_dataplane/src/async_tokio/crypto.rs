@@ -127,8 +127,8 @@ metric_set! {
     /// workers, except for the `worker<i>_busy_ns` counters, which break `busy_ns` down by
     /// worker for the first eight.
     pub struct CryptoMetrics: "crypto" {
-        /// Worker threads started.
-        pub workers: Counter,
+        /// Worker threads running: a gauge, so it reads as the pool size at any time.
+        pub workers: Gauge,
         /// Time spent on jobs, over all workers. Divided by workers × wall time, the pool's
         /// utilisation.
         pub busy_ns: Counter,
@@ -578,7 +578,7 @@ struct Worker {
 
 impl Worker {
     fn run(mut self) {
-        self.crypto.workers.inc();
+        self.crypto.workers.set(1);
         let mut jobs = VecDeque::new();
         loop {
             self.queue.take(&mut jobs);
