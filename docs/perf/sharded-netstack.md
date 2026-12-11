@@ -224,8 +224,11 @@ transmitted packets are carved from 64 KiB buffers. See "Netstack wins" in
   the same thing for today's task, so its constants carry over. The rx budget also sets how many
   segments one ACK covers (see [Effect on the retransmit
   findings](#effect-on-the-retransmit-findings)).
-- **Waiting.** The current spin (`DEFAULT_SPIN`, 50 µs) and park stay. The park becomes
-  `park_timeout(poll_at - now)` using `Netstack::poll_at` (`netcore/mod.rs:125`). Shards read the
+- **Waiting.** The spin-then-park stays. The park becomes `park_timeout(poll_at - now)` using
+  `Netstack::poll_at` (`netcore/mod.rs:125`). The idle spin stays configurable with
+  `TS_RS_BENCH_CRYPTO_SPIN_US`. Its default becomes 50 µs with 4 or more CPUs (today's
+  `DEFAULT_SPIN`), and 0 below 4 CPUs, where the worker parks at once rather than burn a scarce
+  core. Shards read the
   clock once per pass, through the injected `Clock` (`lib.rs:39`), so tests can supply their own.
 - **Worker count.** Done: `CryptoConfig::workers_for` no longer caps the default at 4: 0 below
   4 CPUs, otherwise `cpus / 2`. In the end state the minimum is 1 (see Small machines).
@@ -233,10 +236,11 @@ transmitted packets are carved from 64 KiB buffers. See "Netstack wins" in
   large hosts this means many shards; the costs that grow with N (listener replicas, broadcast
   control, the connect port search) are covered in [Risks](#risks).
 - **Small machines.** Today, with `CryptoConfig::workers == 0` (fewer than 4 CPUs), there are
-  no worker threads and the netstack runs on a tokio task. In the end state the default is at
-  least 1 worker, carrying shard 0 and all the crypto, so small machines keep the hot path off
-  tokio too. The tokio-task netstack remains only as the A/B baseline while migrating (knob
-  value 0 in steps 1, 2 and R). It's removed once step 4 lands.
+  no worker threads. Crypto runs inline on the dataplane task (`CryptoConfig::inline()`), and the
+  netstack runs on a tokio task. In the end state there's no separate small-machine path. The
+  default is at least 1 worker, carrying shard 0 and all the crypto, with no idle spin (see
+  Waiting). Keeping a tokio fallback would mean maintaining a second dataplane, in a different
+  concurrency model, that the rig never exercises.
 
 ### Single-flow rate
 
@@ -803,10 +807,24 @@ step 3) per-shard imbalance and segments per ACK.
 | 2 | **One shard on its own thread.** Fed by `ShardedOverlay::deliver` from the drain, tx straight into `dispatch_seal` with a budget-aware `ShardDevice`. Both relays and both pipes deleted | `TS_RS_BENCH_NETSTACK_SHARDS=0\|1` (0 = tokio task) | `ns_tx`/`ns_rx` peaks (should be gone), srtt, `rcvbuf` drops | srtt drops sharply. Throughput is at the one-core netstack limit (about 28–35G total) |
 | R | **Receive threads.** One thread per socket in an `SO_REUSEPORT` group, classification from a lock-free view, dispatch straight to the workers. The dataplane task only sees the slow path. Independent of steps 1–4, so it can land in parallel | `TS_RS_BENCH_UDP_RX_THREADS=0\|N` (0 = today's tokio reader tasks) | Dataplane task poll and wait share, receive thread busy %, srtt, `rcvbuf` drops, and a multi-peer run to check spreading | The dataplane task drops off the per-packet path. srtt and `rcvbuf` drops fall further |
 | 3 | **N shards.** `PortTable`, connect shard choice, replicated listeners, broadcast control, per-shard metrics including sojourn time. May run on dedicated threads with tx to worker `shard % workers`, if that's simpler to bring up | `TS_RS_BENCH_NETSTACK_SHARDS=N` | Scaling at N = 1/2/4/8, shard imbalance, budget-full time per shard, tsperf `-P 1/8/32/128`, connection-churn rate | Netstack no longer the limit. Crypto workers become it |
-| 4 | **Fuse shards into crypto workers** (the end state). Run-to-completion tx. Default worker count becomes `cpus / 2` | `TS_RS_BENCH_NETSTACK_FUSED=0\|1` (removed once fused wins), `TS_RS_BENCH_CRYPTO_WORKERS` | Gbit/s per busy vCPU, `seal_pkts/seal_chunks` (should be about 64), per-worker busy, `-P 1` rate | Fewer cores than step 3 for the same throughput. `-P 1` at 8–10 Gbit/s |
+| 4 | **Fuse shards into crypto workers** (the end state). Run-to-completion tx. Default worker count becomes `cpus / 2`, at least 1, and the idle spin defaults to 0 below 4 CPUs. Then remove the tokio paths: see [Removing the tokio paths](#removing-the-tokio-paths) | `TS_RS_BENCH_NETSTACK_FUSED=0\|1` (removed once fused wins), `TS_RS_BENCH_CRYPTO_WORKERS` | Gbit/s per busy vCPU, `seal_pkts/seal_chunks` (should be about 64), per-worker busy, `-P 1` rate | Fewer cores than step 3 for the same throughput. `-P 1` at 8–10 Gbit/s |
 | 5 | **smoltcp patches**, each separately: Phase B, listener buffers on SYN, reassembly hook, changed-socket reporting (see [smoltcp patches](#smoltcp-patches)) | one knob each where behaviour changes, e.g. `TS_RS_BENCH_NETSTACK_SHARED_BUF=0\|1` | The measurement listed for each patch | Phase B: one copy fewer in each direction. The rest: memory, correctness, and scan time |
 | 6 | **Retransmit fixes** from [smoltcp-issues.md](smoltcp-issues.md) (CUBIC stretch-ACK credit, window right edge) | per fix | Retransmits, cwnd, `rcvbuf` drops | Designed there, not here |
 | 7 | **Per-shard queue discipline** (CoDel, then FQ), replacing the global pause with per-flow drops; the shared budget stays as a backstop | `TS_RS_BENCH_NETSTACK_AQM=off\|codel\|fq_codel` | Sojourn p99, srtt, retransmits and `rcvbuf` drops at `-P 4` and `-P 32`, CoDel drop rate | srtt toward the CoDel target. Hot shards no longer stall other shards |
+
+### Removing the tokio paths
+
+Each tokio-hosted piece stays only as the A/B baseline for its step's knob. Once the rig shows
+that the step wins, the piece is deleted, not kept as a fallback:
+
+| Removed | When | Its tests and benches move to |
+|---|---|---|
+| Tokio reader tasks (`direct.rs` `udp_rx`) and the ingress reservations that feed the dataplane task | After step R wins: `TS_RS_BENCH_UDP_RX_THREADS=0` goes away | Receive-thread tests on real or fake sockets |
+| The tokio-task netstack: `netstack::run`, `OverlayDev`, the relay/pipe wiring (`connect_relays`) and their knobs | After step 4 | Driving `OverlayShard::step(now)` with a fake clock |
+| Inline crypto (`CryptoConfig::inline()`, AEAD on the dataplane task) | After step 4, when every host has at least 1 worker | One worker, or driving the worker step directly (`parallel_tests.rs`, `benches/async_tokio.rs`) |
+
+After that, the dataplane task only handles the slow path: handshakes, disco, DERP, timers and
+configuration.
 
 Steps 1, 2 and R are each worth having on their own, even if sharding stalled. Step 5's patches
 don't depend on each other and can land in any order after step 4 (Phase B could also land after
