@@ -20,6 +20,10 @@ use crate::{Error, env::Env, task::Task};
 /// How often the netstack's TCP counters are copied into the metrics.
 const SYNC_TCP_METRICS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Most packets the netstack-to-dataplane relay hands over in one batch, matching how many the
+/// dataplane coalesces per step.
+const RELAY_BATCH: usize = 64;
+
 pub struct NetstackActor {
     channel: Channel,
     metrics: Registered<NetstackMetrics>,
@@ -111,9 +115,18 @@ impl kameo::Actor for NetstackActor {
         })
         .await;
 
+        // Netstack to dataplane. Takes every packet waiting (up to RELAY_BATCH) per wakeup, so the
+        // dataplane gets real batches, and hands the netstack's buffers over without copying them.
         Task::spawn_link(&slf, async move {
-            while let Some(buf) = netstack_down_rx.recv_async().await {
-                if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
+            while let Some(first) = netstack_down_rx.recv_async().await {
+                let mut batch = Vec::with_capacity(RELAY_BATCH);
+                batch.push(PacketMut::from(first));
+                while batch.len() < RELAY_BATCH
+                    && let Some(buf) = netstack_down_rx.try_recv()
+                {
+                    batch.push(PacketMut::from(buf));
+                }
+                if netstack_up.send((id, batch)).is_err() {
                     break;
                 }
             }
@@ -135,7 +148,7 @@ impl kameo::Actor for NetstackActor {
                 };
                 for buf in bufs {
                     let buf: PacketMut = buf;
-                    netstack_down_tx.send_async(buf.as_ref()).await;
+                    netstack_down_tx.send_bytes_async(buf.into()).await;
                 }
             }
 

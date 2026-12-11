@@ -6,6 +6,17 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_netstack_smoltcp): `WakingPipeReceiver::try_recv` blocked until a packet arrived
+  instead of returning `None` when the pipe was empty.
+- Added (ts_netstack_smoltcp): `WakingPipeSender::send_bytes_async`, which hands over a `Bytes`
+  without copying it. Packets the netstack transmits now carry `TX_SPARE_CAPACITY` (64) bytes of
+  spare capacity, so a tunnel can add its header and trailer without reallocating.
+- Added (ts_packet): `From<Bytes> for PacketMut` (no copy when the buffer isn't shared),
+  `From<Packet> for Bytes` and `From<PacketMut> for Bytes`. `From<Vec<u8>> for PacketMut` no
+  longer copies.
+- Changed (ts_runtime): the netstack relays pass packets between the netstack and the dataplane
+  without copying them, and the netstack-to-dataplane relay hands over up to 64 waiting packets
+  per batch instead of one.
 - Added (ts_dataplane): `async_tokio::UnderlaySink` and `UnderlaySinkWriter`, and
   `DataPlane::set_underlay_sink`. An underlay transport with a sink has the crypto workers send
   the packets they encrypt themselves, blocking while it's full, instead of queueing them for the
