@@ -19,6 +19,7 @@ ts_noise.workspace = true
 
 # Unconditionally required dependencies.
 aead.workspace = true
+arc-swap.workspace = true
 aws-lc-rs.workspace = true
 blake2.workspace = true
 chacha20poly1305.workspace = true

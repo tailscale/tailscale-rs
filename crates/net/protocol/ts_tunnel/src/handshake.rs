@@ -1,6 +1,7 @@
 use std::{
     mem::replace,
     ops::Add,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,6 +14,7 @@ use zerocopy::IntoBytes;
 use crate::{
     PeerConfig,
     endpoint::{EndpointState, Event},
+    hot::PeerHot,
     ids::SessionHandle,
     macs::{MACReceiver, MACSender, Mac},
     messages::*,
@@ -277,6 +279,7 @@ impl Handshake {
         packet: &mut HandshakeResponse,
         endpoint: &mut EndpointState,
         peer: &PeerConfig,
+        hot: &Arc<PeerHot>,
         now: Instant,
     ) -> Option<BidiSession> {
         let mut sent_handshake = self.state.take_if_initiated()?;
@@ -301,7 +304,7 @@ impl Handshake {
 
         let session = BidiSession::new_initiator(
             endpoint,
-            peer,
+            hot,
             session_keys,
             sent_handshake.responder_to_initiator_handle,
             packet.sender_id,
@@ -322,6 +325,7 @@ impl Handshake {
         handshake: ReceivedHandshake,
         endpoint: &mut EndpointState,
         peer: &PeerConfig,
+        hot: &Arc<PeerHot>,
         now: Instant,
     ) -> Option<PacketMut> {
         if let Some(last_seen_timestamp) = self.last_seen_timestamp
@@ -345,7 +349,7 @@ impl Handshake {
 
         let session = Box::new(BidiSession::new_responder(
             endpoint,
-            peer,
+            hot,
             session_keys,
             session_handle,
             handshake.responder_to_initiator_id,
@@ -378,9 +382,13 @@ impl Handshake {
     ///
     /// Upon successful confirmation, returns the newly established sessions as well as the one
     /// or more packets that decrypted successfully
+    ///
+    /// The tentative session isn't published to the fast path, so its packets always come here.
+    /// The caller publishes it by activating the returned session.
     pub fn confirm(
         &mut self,
         mut packets: Vec<PacketMut>,
+        now: Instant,
         stats: &mut EndpointStats,
     ) -> Option<(BidiSession, Vec<PacketMut>)> {
         let Some(tentative) = self.state.as_responded_mut() else {
@@ -388,7 +396,7 @@ impl Handshake {
             return None;
         };
 
-        packets = tentative.decrypt(packets, stats);
+        packets = tentative.decrypt(packets, now, stats);
         if packets.is_empty() {
             return None;
         }
@@ -448,15 +456,16 @@ mod tests {
         let mut b_handshake = Handshake::new(&a_state.my_key.public);
         let mut b_state = EndpointState::from(b_static);
         let b_peer = PeerConfig::new(PeerId(2), a_static.public, psk);
+        let (a_hot, b_hot) = (PeerHot::detached(a_peer.id), PeerHot::detached(b_peer.id));
         let mut response_pkt = b_handshake
-            .respond(init_pkt, &mut b_state, &b_peer, Instant::now())
+            .respond(init_pkt, &mut b_state, &b_peer, &b_hot, Instant::now())
             .expect("B should respond to handshake");
 
         // Peer A receives response, sends confirmation
         let response_pkt = HandshakeResponse::try_mut_from_bytes(response_pkt.as_mut())
             .expect("response_pkt should be a valid handshake response message");
-        let Some(mut a_session) =
-            a_handshake.finish(response_pkt, &mut a_state, &a_peer, Instant::now())
+        let Some(a_session) =
+            a_handshake.finish(response_pkt, &mut a_state, &a_peer, &a_hot, Instant::now())
         else {
             panic!("failed to process handshake response from peer B");
         };
@@ -466,14 +475,14 @@ mod tests {
 
         // Peer B confirms and decrypts packet
         let (b_session, mut packets) = b_handshake
-            .confirm(packets, &mut EndpointStats::default())
+            .confirm(packets, Instant::now(), &mut EndpointStats::default())
             .expect("B should confirm");
         assert_eq!(packets, a_plaintext);
 
         let b_plaintext = vec![PacketMut::from("plover".as_bytes())];
         packets = b_plaintext.clone();
         b_session.encrypt(&mut packets);
-        let a_received = a_session.decrypt(packets, &mut EndpointStats::default());
+        let a_received = a_session.decrypt(packets, Instant::now(), &mut EndpointStats::default());
         assert_eq!(a_received, b_plaintext);
     }
 
@@ -496,9 +505,10 @@ mod tests {
         let mut b_handshake = Handshake::new(&a_static.public);
         let mut b_state = EndpointState::from(b_static);
         let b_peer = PeerConfig::new(PeerId(2), a_static.public, psk);
+        let (a_hot, b_hot) = (PeerHot::detached(a_peer.id), PeerHot::detached(b_peer.id));
 
         let mut response_pkt = b_handshake
-            .respond(init_pkt, &mut b_state, &b_peer, Instant::now())
+            .respond(init_pkt, &mut b_state, &b_peer, &b_hot, Instant::now())
             .expect("B responds to handshake");
 
         // A receives several invalid responses: one with bad MACs, one with a bad Noise handshake
@@ -508,6 +518,7 @@ mod tests {
                     &mut HandshakeResponse::default(),
                     &mut a_state,
                     &a_peer,
+                    &a_hot,
                     Instant::now()
                 )
                 .is_none()
@@ -517,7 +528,7 @@ mod tests {
         corrupt_pkt.noise[3] = corrupt_pkt.noise[3].wrapping_add(1);
         assert!(
             a_handshake
-                .finish(corrupt_pkt, &mut a_state, &a_peer, Instant::now())
+                .finish(corrupt_pkt, &mut a_state, &a_peer, &a_hot, Instant::now())
                 .is_none()
         );
 
@@ -526,7 +537,7 @@ mod tests {
             .expect("response_pkt should be a valid handshake response message");
         assert!(
             a_handshake
-                .finish(response_pkt, &mut a_state, &a_peer, Instant::now())
+                .finish(response_pkt, &mut a_state, &a_peer, &a_hot, Instant::now())
                 .is_some()
         );
     }

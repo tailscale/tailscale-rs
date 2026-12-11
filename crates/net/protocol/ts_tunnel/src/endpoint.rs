@@ -1,5 +1,9 @@
 use core::time::Duration;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{Arc, mpsc},
+    time::Instant,
+};
 
 use itertools::Itertools;
 use ts_keys::{NodeKeyPair, NodePublicKey};
@@ -9,6 +13,7 @@ use ts_time::{Handle, Scheduler, TimeRange};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, TimeoutError},
+    hot::{Doorbell, HotPath, HotShared, PeerHot},
     ids::IdMap,
     macs::MACReceiver,
     messages::{HandshakeResponse, Message, MessageMut, SessionId},
@@ -22,10 +27,12 @@ use crate::{
 /// packet from that peer, it must send an empty keepalive message so that the peer can distinguish
 /// lack of activity from loss of session.
 /// See: WireGuard spec, section 6.5
-const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Peer {
     config: PeerConfig,
+    /// State shared with the fast path.
+    hot: Arc<PeerHot>,
     session: Session,
     handshake: Handshake,
     queue: Queue,
@@ -33,11 +40,12 @@ struct Peer {
     send_another_keepalive: bool,
 }
 
-impl From<PeerConfig> for Peer {
-    fn from(config: PeerConfig) -> Self {
+impl Peer {
+    fn new(config: PeerConfig, hot: Arc<PeerHot>) -> Self {
         let handshake = Handshake::new(&config.key);
         Self {
             config,
+            hot,
             handshake,
 
             session: Default::default(),
@@ -46,16 +54,45 @@ impl From<PeerConfig> for Peer {
             send_another_keepalive: false,
         }
     }
-}
 
-impl Peer {
+    /// Account for data received from the peer, by either path.
     fn schedule_keepalive(&mut self, scheduler: &mut Scheduler<Event>, now: Instant) {
         if self.keepalive.is_some() {
             self.send_another_keepalive = true;
-            return;
+        } else {
+            let tr = TimeRange::new_around(now + KEEPALIVE_TIMEOUT, Duration::from_secs(1));
+            self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.config.id)));
         }
-        let tr = TimeRange::new_around(now + KEEPALIVE_TIMEOUT, Duration::from_secs(1));
-        self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.config.id)));
+        self.sync_rx_doorbell();
+    }
+
+    /// Set the fast path's receive doorbell to say whether control wants to hear about more
+    /// received data.
+    ///
+    /// Control's only receive state is "keepalive pending" and "another keepalive wanted". Once
+    /// another is wanted, further receives change nothing until the timer fires, so the bell
+    /// stays rung and the fast path stays quiet. Otherwise the bell is clear, and the next
+    /// received chunk rings it. That's at most two notifications per peer per keepalive period,
+    /// with the same outcome as the slow path calling `schedule_keepalive` for every chunk.
+    fn sync_rx_doorbell(&self) {
+        self.hot.set_rx_doorbell(self.send_another_keepalive);
+    }
+
+    /// The fast path delivered data from this peer.
+    fn rx_doorbell(&mut self, endpoint: &mut EndpointState, now: Instant, out: &mut EventResult) {
+        self.schedule_keepalive(&mut endpoint.scheduler, now);
+        self.maybe_start_handshake(endpoint, now, out);
+    }
+
+    /// The fast path found the send key due for rotation.
+    fn tx_doorbell(&mut self, endpoint: &mut EndpointState, now: Instant, out: &mut EventResult) {
+        self.maybe_start_handshake(endpoint, now, out);
+        // While a handshake is in flight, ringing again would do nothing, so leave the bell
+        // rung; activating the new session or abandoning the handshake resets it. Otherwise
+        // (e.g. the ring was for a key we've since replaced) reset it now.
+        if !self.handshake.is_active() {
+            self.hot.clear_tx_doorbell();
+        }
     }
 
     // TODO: consider replacing outparam with plain SendResult that supports merging.
@@ -135,7 +172,10 @@ impl Peer {
         now: Instant,
         out: &mut RecvResult,
     ) {
-        let Some(session) = self.handshake.finish(packet, endpoint, &self.config, now) else {
+        let Some(session) = self
+            .handshake
+            .finish(packet, endpoint, &self.config, &self.hot, now)
+        else {
             tracing::error!("handshake failed to complete");
             return;
         };
@@ -166,7 +206,7 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         if let Some(recv) = self.session.get_recv(session_id, now) {
-            let packets = recv.decrypt(packets, &mut endpoint.stats);
+            let packets = recv.decrypt(packets, now, &mut endpoint.stats);
             if !packets.is_empty() {
                 out.queue_to_local(self.config.id, packets);
                 self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -183,7 +223,8 @@ impl Peer {
             endpoint.stats.unknown_session += packets.len() as u64;
             return;
         }
-        let Some((session, packets)) = self.handshake.confirm(packets, &mut endpoint.stats) else {
+        let Some((session, packets)) = self.handshake.confirm(packets, now, &mut endpoint.stats)
+        else {
             return;
         };
 
@@ -210,7 +251,7 @@ impl Peer {
     ) {
         let packet = self
             .handshake
-            .respond(handshake, endpoint, &self.config, now);
+            .respond(handshake, endpoint, &self.config, &self.hot, now);
         if let Some(packet) = packet {
             out.queue_to_peer(self.config.id, [packet]);
         }
@@ -231,6 +272,8 @@ impl Peer {
             Err(TimeoutError::HandshakeTimeout) => {
                 tracing::warn!("timeout while waiting for handshake response");
                 self.queue.clear();
+                // Let the fast path ask for rotation again.
+                self.hot.clear_tx_doorbell();
             }
         }
     }
@@ -249,13 +292,14 @@ impl Peer {
         let Some(packet) = self.session.send_keepalive(now) else {
             tracing::trace!("send keepalive: session expired, skipping");
             self.send_another_keepalive = false;
+            self.sync_rx_doorbell();
             return;
         };
         out.queue_to_peer(self.config.id, [packet]);
 
         if self.send_another_keepalive {
-            self.schedule_keepalive(&mut endpoint.scheduler, now);
             self.send_another_keepalive = false;
+            self.schedule_keepalive(&mut endpoint.scheduler, now);
         }
     }
 
@@ -266,6 +310,7 @@ impl Peer {
         // We may have packets queued that were waiting on session confirmation from the initiator.
         if !self.handshake.is_active() {
             self.queue.clear();
+            self.hot.clear_tx_doorbell();
         }
     }
 
@@ -321,6 +366,16 @@ impl Peer {
 pub struct Endpoint {
     state: EndpointState,
     peers: HashMap<PeerId, Peer>,
+    /// State shared with [`HotPath`]s.
+    hot: Arc<HotShared>,
+    doorbell_tx: mpsc::Sender<Doorbell>,
+    /// Notifications from the fast path.
+    ///
+    /// Unbounded, but a bell only sends again after control resets it, so a peer can't have
+    /// more queued than control has reset its bells since the last drain: typically zero or one
+    /// per bell. A bounded channel would need `try_send`, and a dropped notification would leave
+    /// the bell rung with nobody coming to reset it, silencing the peer for good.
+    doorbell_rx: mpsc::Receiver<Doorbell>,
 }
 
 pub struct EndpointState {
@@ -350,10 +405,49 @@ impl From<NodeKeyPair> for EndpointState {
 impl Endpoint {
     /// Construct a new endpoint with the given keypair.
     pub fn new(my_key: NodeKeyPair) -> Self {
+        let state = EndpointState::from(my_key);
+        let hot = Arc::new(HotShared::new(state.ids.sessions().clone()));
+        let (doorbell_tx, doorbell_rx) = mpsc::channel();
         Self {
-            state: my_key.into(),
+            state,
             peers: HashMap::new(),
+            hot,
+            doorbell_tx,
+            doorbell_rx,
         }
+    }
+
+    /// Return a handle to the fast path, which encrypts and decrypts with established sessions'
+    /// keys from any thread. See [`HotPath`].
+    #[doc(hidden)]
+    pub fn hot(&self) -> HotPath {
+        HotPath::new(self.hot.clone())
+    }
+
+    /// Act on doorbells rung by the fast path: schedule keepalives and start handshakes, as the
+    /// slow path would have when it sent or received the same packets.
+    #[doc(hidden)]
+    pub fn process_doorbells(&mut self, now: Instant) -> EventResult {
+        self.process_doorbells_counted(now).0
+    }
+
+    /// [`Endpoint::process_doorbells`], also returning how many notifications there were.
+    pub(crate) fn process_doorbells_counted(&mut self, now: Instant) -> (EventResult, usize) {
+        let mut out = EventResult::default();
+        let mut n = 0;
+        while let Ok(bell) = self.doorbell_rx.try_recv() {
+            n += 1;
+            let (Doorbell::Rx(peer_id) | Doorbell::Tx(peer_id)) = bell;
+            // The peer may have been removed since it rang.
+            let Some(peer) = self.peers.get_mut(&peer_id) else {
+                continue;
+            };
+            match bell {
+                Doorbell::Rx(_) => peer.rx_doorbell(&mut self.state, now, &mut out),
+                Doorbell::Tx(_) => peer.tx_doorbell(&mut self.state, now, &mut out),
+            }
+        }
+        (out, n)
     }
 
     /// Insert a peer if it doesn't exist, otherwise update the peer with the given `cfg.id`
@@ -381,7 +475,9 @@ impl Endpoint {
                     panic!("nodekey collision");
                 }
 
-                self.peers.insert(cfg.id, Peer::from(cfg));
+                let hot = Arc::new(PeerHot::new(cfg.id, self.doorbell_tx.clone()));
+                self.hot.set_peer(cfg.id, Some(hot.clone()));
+                self.peers.insert(cfg.id, Peer::new(cfg, hot));
                 None
             }
         }
@@ -395,6 +491,7 @@ impl Endpoint {
             None => false,
             Some(mut peer) => {
                 peer.shutdown();
+                self.hot.set_peer(peer.config.id, None);
                 self.state.ids.remove_peer(&peer.config.key);
                 true
             }
@@ -539,9 +636,12 @@ impl Endpoint {
     /// Return the packet counts accumulated since the last call, and reset them to zero.
     ///
     /// Callers that export metrics should call this once per batch, after
-    /// [`Endpoint::send`] or [`Endpoint::recv`].
+    /// [`Endpoint::send`] or [`Endpoint::recv`]. The counts include packets processed through
+    /// fast-path handles.
     pub fn take_stats(&mut self) -> EndpointStats {
-        core::mem::take(&mut self.state.stats)
+        let mut stats = core::mem::take(&mut self.state.stats);
+        self.hot.take_stats(&mut stats);
+        stats
     }
 
     /// Return the node key for the selected peer.

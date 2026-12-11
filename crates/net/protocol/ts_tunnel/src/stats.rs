@@ -1,5 +1,7 @@
 //! Packet accounting for an [`Endpoint`](crate::Endpoint).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use ts_packet::PacketMut;
 
 use crate::replay::ReplayError;
@@ -44,6 +46,8 @@ pub enum DecryptError {
     Malformed,
     /// The packet's receiver id doesn't match the session.
     WrongSession,
+    /// The session is past its hard expiry and must not be used.
+    Expired,
     /// The packet's counter is older than the replay window.
     ReplayTooOld,
     /// The packet's counter was already received.
@@ -61,7 +65,69 @@ impl From<ReplayError> for DecryptError {
     }
 }
 
+/// The number of counters in [`EndpointStats`].
+const N_STATS: usize = 9;
+
 impl EndpointStats {
+    fn to_array(self) -> [u64; N_STATS] {
+        let Self {
+            encrypted_pkts,
+            encrypted_bytes,
+            queued_no_session,
+            unknown_peer,
+            unknown_session,
+            replay_too_old,
+            replay_duplicate,
+            decrypt_failed,
+            malformed,
+        } = self;
+        [
+            encrypted_pkts,
+            encrypted_bytes,
+            queued_no_session,
+            unknown_peer,
+            unknown_session,
+            replay_too_old,
+            replay_duplicate,
+            decrypt_failed,
+            malformed,
+        ]
+    }
+
+    fn from_array(a: [u64; N_STATS]) -> Self {
+        let [
+            encrypted_pkts,
+            encrypted_bytes,
+            queued_no_session,
+            unknown_peer,
+            unknown_session,
+            replay_too_old,
+            replay_duplicate,
+            decrypt_failed,
+            malformed,
+        ] = a;
+        Self {
+            encrypted_pkts,
+            encrypted_bytes,
+            queued_no_session,
+            unknown_peer,
+            unknown_session,
+            replay_too_old,
+            replay_duplicate,
+            decrypt_failed,
+            malformed,
+        }
+    }
+
+    /// Add `other`'s counts to these.
+    pub(crate) fn merge(&mut self, other: EndpointStats) {
+        let mut a = self.to_array();
+        for (x, y) in a.iter_mut().zip(other.to_array()) {
+            *x += y;
+        }
+        *self = Self::from_array(a);
+    }
+
     pub(crate) fn record_encrypted(&mut self, packets: &[PacketMut]) {
         self.encrypted_pkts += packets.len() as u64;
         self.encrypted_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
@@ -70,10 +136,37 @@ impl EndpointStats {
     pub(crate) fn record_decrypt_error(&mut self, err: DecryptError) {
         match err {
             DecryptError::Malformed => self.malformed += 1,
-            DecryptError::WrongSession => self.unknown_session += 1,
+            // An expired session is one we should already have forgotten.
+            DecryptError::WrongSession | DecryptError::Expired => self.unknown_session += 1,
             DecryptError::ReplayTooOld => self.replay_too_old += 1,
             DecryptError::ReplayDuplicate => self.replay_duplicate += 1,
             DecryptError::Aead => self.decrypt_failed += 1,
         }
+    }
+}
+
+/// [`EndpointStats`] that one fast-path handle accumulates without locking.
+///
+/// Each [`HotPath`](crate::HotPath) clone owns one slot, so a worker only writes its own cache
+/// lines. [`Endpoint::take_stats`](crate::Endpoint::take_stats) drains every slot.
+#[derive(Default)]
+#[repr(align(128))]
+pub(crate) struct StatsSlot([AtomicU64; N_STATS]);
+
+impl StatsSlot {
+    /// Add `stats` to the slot.
+    pub(crate) fn add(&self, stats: EndpointStats) {
+        for (slot, v) in self.0.iter().zip(stats.to_array()) {
+            if v != 0 {
+                slot.fetch_add(v, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Return the slot's counts and reset them to zero.
+    pub(crate) fn take(&self) -> EndpointStats {
+        EndpointStats::from_array(core::array::from_fn(|i| {
+            self.0[i].swap(0, Ordering::Relaxed)
+        }))
     }
 }

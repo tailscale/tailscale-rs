@@ -25,10 +25,11 @@ use crate::time::TAI64N;
     Unaligned,
     Hash,
 )]
+/// A WireGuard session index: the receiver ID on transport data messages.
 pub struct SessionId(U32);
 
 impl SessionId {
-    pub fn random() -> Self {
+    pub(crate) fn random() -> Self {
         let v: u32 = rand::random();
         SessionId(v.into())
     }

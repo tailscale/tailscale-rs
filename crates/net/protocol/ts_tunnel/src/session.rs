@@ -1,145 +1,21 @@
 use core::fmt::{Debug, Formatter};
 use std::{
-    sync::Mutex,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, UnboundKey};
 use ts_packet::PacketMut;
 use ts_time::{Handle, TimeRange};
-use zerocopy::{
-    FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned,
-    little_endian::{U32, U64},
-};
 
 use crate::{
-    Event, PeerConfig, PeerId,
+    Event, PeerId,
     endpoint::EndpointState,
+    hot::PeerHot,
     ids::SessionHandle,
-    messages::{SessionId, TransportDataHeader},
-    replay::ReplayWindow,
-    stats::{DecryptError, EndpointStats},
+    keys::{RecvKey, SendKey, SessionKey},
+    messages::SessionId,
+    stats::EndpointStats,
 };
-
-type SessionKey = chacha20poly1305::Key;
-
-/// Length of the Poly1305 authentication tag appended to each transport data message.
-const TAG_LEN: usize = 16;
-
-/// Build the ChaCha20-Poly1305 cipher for one direction of a session.
-///
-/// # Key zeroization
-///
-/// The returned key holds its key schedule in an AWS-LC `EVP_AEAD_CTX` allocated with
-/// `OPENSSL_malloc`. Dropping it calls `EVP_AEAD_CTX_free`, and AWS-LC's `OPENSSL_free`
-/// cleanses the whole allocation before releasing it, so key material is wiped when a session is
-/// discarded. That's the same outcome as RustCrypto's `ZeroizeOnDrop` cipher this replaced, but
-/// the guarantee now comes from AWS-LC rather than the Rust type system. It holds as long as
-/// nothing installs a custom AWS-LC allocator (we don't).
-///
-/// The caller still owns `key` itself, which (as before) isn't zeroized on drop.
-fn transport_cipher(key: &SessionKey) -> LessSafeKey {
-    // `UnboundKey::new` only fails if the key length is wrong for the algorithm, and
-    // `SessionKey` is statically 32 bytes.
-    let key = UnboundKey::new(&CHACHA20_POLY1305, key.as_slice())
-        .expect("session key is the right length for ChaCha20-Poly1305");
-    LessSafeKey::new(key)
-}
-
-/// A generator of monotonically increasing 64-bit nonces.
-#[derive(Default)]
-struct NonceGenerator {
-    nonce: Mutex<u64>,
-}
-
-/// The maximum number of messages that can be processed on one session key. This maps
-/// to the number of nonces that NonceGenerator is willing to produce before panicking.
-const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (2 << 13);
-
-impl NonceGenerator {
-    #[cfg(test)]
-    fn new_with(value: u64) -> Self {
-        Self {
-            nonce: Mutex::new(value),
-        }
-    }
-
-    /// Reserve a batch of consecutive nonces.
-    ///
-    /// The reserved range is fully consumed even if the returned NonceIter isn't.
-    fn batch(&self, num: usize) -> NonceIter {
-        let mut nonce = self.nonce.lock().unwrap();
-        let end = nonce.saturating_add(num as u64);
-        if end > REJECT_AFTER_MESSAGES + 1 {
-            // NonceGenerator is used to produce nonces for a wireguard session.
-            // A single wireguard session lives for 120s before being replaced.
-            // To exhaust `REJECT_AFTER_MESSAGES` nonces in that time, assuming
-            // 1500b packets, you would have to be sending 27.6 zettabytes every
-            // two minutes, or 230 exabytes/sec.
-            //
-            // If you're still running this code on a computer capable of that
-            // kind of data rate: hello from the past! Enjoy your panic.
-            panic!("nonce exhausted");
-        }
-        let ret = NonceIter { cur: *nonce, end };
-        *nonce = end;
-        ret
-    }
-}
-struct NonceIter {
-    cur: u64,
-    end: u64,
-}
-
-impl Iterator for NonceIter {
-    type Item = Nonce;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cur == self.end {
-            None
-        } else {
-            let ret = self.cur;
-            self.cur += 1;
-            Some(Nonce::from(ret))
-        }
-    }
-}
-
-/// A cryptographic nonce for use with ChaCha20Poly1305.
-///
-/// This is WireGuard's nonce layout: 32 zero bits followed by the 64-bit little-endian message
-/// counter.
-#[repr(C)]
-#[derive(
-    Clone, Copy, Eq, PartialEq, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
-)]
-struct Nonce {
-    _zero: U32,
-    counter: U64,
-}
-
-impl From<U64> for Nonce {
-    fn from(v: U64) -> Self {
-        Nonce {
-            counter: v,
-            _zero: Default::default(),
-        }
-    }
-}
-
-impl From<u64> for Nonce {
-    fn from(v: u64) -> Self {
-        Self::from(U64::from(v))
-    }
-}
-
-impl From<Nonce> for aws_lc_rs::aead::Nonce {
-    fn from(n: Nonce) -> Self {
-        // `transmute!` checks at compile time that `Nonce` is exactly `NONCE_LEN` bytes.
-        let bytes: [u8; NONCE_LEN] = zerocopy::transmute!(n);
-        aws_lc_rs::aead::Nonce::assume_unique_for_key(bytes)
-    }
-}
 
 /// How long a session lasts before becoming eligible for key rotation.
 ///
@@ -165,12 +41,14 @@ pub const SESSION_LIFETIME: Duration = Duration::from_secs(180);
 pub const SESSION_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
 /// Established session that can only receive.
+///
+/// Owned by control. The key itself is shared with the fast path once the session is published;
+/// the session ID and the cleanup timer stay here, so that releasing them doesn't depend on
+/// whichever thread drops the last reference to the key.
 pub struct ReceiveSession {
-    /// Key material is cleansed by AWS-LC on drop; see [`transport_cipher`].
-    cipher: LessSafeKey,
+    key: Arc<RecvKey>,
+    /// Dropping this frees the ID and unpublishes `key`.
     session_handle: SessionHandle,
-    expiry: Instant,
-    window: ReplayWindow,
     _cleanup: Handle<Event>,
 }
 
@@ -185,7 +63,7 @@ impl Debug for ReceiveSession {
 impl ReceiveSession {
     pub fn new(
         endpoint: &mut EndpointState,
-        peer: &PeerConfig,
+        peer: &Arc<PeerHot>,
         key: SessionKey,
         session_handle: SessionHandle,
         now: Instant,
@@ -193,13 +71,16 @@ impl ReceiveSession {
         let expiry = now + SESSION_LIFETIME;
 
         ReceiveSession {
-            cipher: transport_cipher(&key),
+            key: Arc::new(RecvKey::new(
+                session_handle.id(),
+                &key,
+                expiry,
+                peer.clone(),
+            )),
             session_handle,
-            expiry,
-            window: ReplayWindow::default(),
             _cleanup: endpoint.scheduler.add(
                 TimeRange::new(expiry, expiry + SESSION_CLEANUP_GRACE),
-                Event::ExpireSession(peer.id),
+                Event::ExpireSession(peer.peer()),
             ),
         }
     }
@@ -210,81 +91,20 @@ impl ReceiveSession {
     ///
     /// Packets that fail to decrypt are dropped and counted in `stats`.
     pub fn decrypt(
-        &mut self,
+        &self,
         mut packets: Vec<PacketMut>,
+        now: Instant,
         stats: &mut EndpointStats,
     ) -> Vec<PacketMut> {
-        packets.retain_mut(|packet| match self.decrypt_one(packet) {
-            Ok(()) => true,
-            Err(e) => {
-                stats.record_decrypt_error(e);
-                false
-            }
-        });
+        let results = self.key.open_chunk(now, &mut packets, stats);
+        let mut results = results.iter();
+        packets.retain(|_| results.next().is_some_and(Result::is_ok));
         packets
     }
 
-    /// Decrypt a wireguard transport data message in place.
-    #[tracing::instrument(level = "trace", skip_all, fields(session_id = ?self.session_handle))]
-    fn decrypt_one(&mut self, pkt: &mut PacketMut) -> Result<(), DecryptError> {
-        let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
-            tracing::warn!("decode as transport packet failed");
-            return Err(DecryptError::Malformed);
-        };
-
-        let _guard = tracing::trace_span!("header_parsed", ?header).entered();
-
-        if header.receiver_id != self.id() {
-            // Technically an unnecessary check, because a bespoke session is created for each
-            // session ID, with different AEAD keys. So, if the caller mistakenly hands the wrong
-            // packet to a session, it'll always fail to decrypt below. But, comparing one u32
-            // is cheaper than getting partway through AEAD decryption before finding that the
-            // authenticator is wrong, so might as well take the shortcut.
-            //
-            // Passing the wrong packet to a session is also a programmer error, so scream a bit
-            // more loudly in debug builds.
-            tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
-
-            debug_assert!(
-                false,
-                "decrypt_in_place given packet with wrong receiver ID"
-            );
-
-            return Err(DecryptError::WrongSession);
-        }
-
-        let counter = header.nonce.into();
-        if let Err(e) = self.window.check(counter) {
-            tracing::trace!(?e, "reject old/replayed packet");
-            return Err(e.into());
-        }
-
-        let nonce = Nonce::from(header.nonce);
-        pkt.truncate_front(size_of_val(header));
-
-        // Split off the detached tag and decrypt the ciphertext in place. `open_in_place` would
-        // also work, but it memmoves the plaintext onto itself after decrypting.
-        let Some(ciphertext_len) = pkt.len().checked_sub(TAG_LEN) else {
-            tracing::error!("decryption failed: packet shorter than the tag");
-            return Err(DecryptError::Aead);
-        };
-        let (ciphertext, tag) = pkt.as_mut().split_at_mut(ciphertext_len);
-
-        match self
-            .cipher
-            .open_in_place_separate_tag(nonce.into(), Aad::empty(), tag, ciphertext)
-        {
-            Ok(_) => {
-                // Drop the tag, leaving just the plaintext.
-                pkt.truncate(ciphertext_len);
-                self.window.set(counter);
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!(err = %e, "decryption failed");
-                Err(DecryptError::Aead)
-            }
-        }
+    /// Make the key visible to the fast path. It's unpublished when this session drops.
+    fn publish(&self) {
+        self.session_handle.publish(&self.key);
     }
 
     /// Return the session ID that will appear on received packets meant for this session.
@@ -294,108 +114,126 @@ impl ReceiveSession {
 
     /// Report whether the session is expired.
     pub fn expired(&self, now: Instant) -> bool {
-        now > self.expiry
+        self.key.expired(now)
+    }
+}
+
+/// The sending half of an established session, owned by control.
+///
+/// Dropping it removes the key from the peer's [`PeerHot`], if it's the current one there.
+struct SendSession {
+    key: Arc<SendKey>,
+    peer: Arc<PeerHot>,
+}
+
+impl SendSession {
+    /// Make this the peer's current send key.
+    fn install(&self) {
+        self.peer.install_send(self.key.clone());
+    }
+}
+
+impl Drop for SendSession {
+    fn drop(&mut self) {
+        self.peer.uninstall_send(&self.key);
     }
 }
 
 /// Established session that can send and receive.
 pub struct BidiSession {
     recv: ReceiveSession,
-
-    send_id: SessionId,
-    /// Key material is cleansed by AWS-LC on drop; see [`transport_cipher`].
-    send_cipher: LessSafeKey,
-    send_nonce: NonceGenerator,
-
-    is_initiator: bool,
+    send: SendSession,
 }
 
 impl BidiSession {
     /// Create a new session in the initiator role.
     pub fn new_initiator(
         endpoint: &mut EndpointState,
-        peer: &PeerConfig,
+        peer: &Arc<PeerHot>,
         keys: ts_noise::core::Session,
         responder_to_initiator_handle: SessionHandle,
         initiator_to_responder_id: SessionId,
         now: Instant,
     ) -> Self {
-        Self {
-            recv: ReceiveSession::new(
-                endpoint,
-                peer,
-                keys.responder_to_initiator,
-                responder_to_initiator_handle,
-                now,
-            ),
-            send_id: initiator_to_responder_id,
-            send_cipher: transport_cipher(&keys.initiator_to_responder),
-            send_nonce: Default::default(),
-            is_initiator: true,
-        }
+        let recv = ReceiveSession::new(
+            endpoint,
+            peer,
+            keys.responder_to_initiator,
+            responder_to_initiator_handle,
+            now,
+        );
+        let send = SendKey::new(
+            initiator_to_responder_id,
+            &keys.initiator_to_responder,
+            now + SESSION_LIFETIME,
+            Some(now + SESSION_FRESH_LIFETIME),
+        );
+        Self::from_parts(peer, recv, send)
     }
 
     /// Create a new session in the responder role.
     pub fn new_responder(
         endpoint: &mut EndpointState,
-        peer: &PeerConfig,
+        peer: &Arc<PeerHot>,
         keys: ts_noise::core::Session,
         initiator_to_responder_handle: SessionHandle,
         responder_to_initiator_id: SessionId,
         now: Instant,
     ) -> Self {
+        let recv = ReceiveSession::new(
+            endpoint,
+            peer,
+            keys.initiator_to_responder,
+            initiator_to_responder_handle,
+            now,
+        );
+        // Only the initiator rotates sessions.
+        let send = SendKey::new(
+            responder_to_initiator_id,
+            &keys.responder_to_initiator,
+            now + SESSION_LIFETIME,
+            None,
+        );
+        Self::from_parts(peer, recv, send)
+    }
+
+    fn from_parts(peer: &Arc<PeerHot>, recv: ReceiveSession, send: SendKey) -> Self {
         Self {
-            recv: ReceiveSession::new(
-                endpoint,
-                peer,
-                keys.initiator_to_responder,
-                initiator_to_responder_handle,
-                now,
-            ),
-            send_id: responder_to_initiator_id,
-            send_cipher: transport_cipher(&keys.responder_to_initiator),
-            send_nonce: Default::default(),
-            is_initiator: false,
+            recv,
+            send: SendSession {
+                key: Arc::new(send),
+                peer: peer.clone(),
+            },
         }
     }
 
     /// Encrypt wireguard transport data messages in place.
+    ///
+    /// # Panics
+    ///
+    /// If the session has used up its nonces, which can't happen in practice; see
+    /// [`SendKey::reserve`].
     pub fn encrypt<'a, Into, Iter>(&self, packets: Into)
     where
         Iter: ExactSizeIterator<Item = &'a mut PacketMut>,
         Into: IntoIterator<Item = &'a mut PacketMut, IntoIter = Iter>,
     {
-        let packets = packets.into_iter();
-        let nonce = self.send_nonce.batch(packets.len());
-        for (packet, nonce) in packets.zip(nonce) {
-            let header = TransportDataHeader {
-                receiver_id: self.send_id,
-                nonce: nonce.counter,
-                ..Default::default()
-            };
-            // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
-            // far beyond any packet.
-            let tag = self
-                .send_cipher
-                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
-                .expect("packet fits within the AEAD's per-nonce length limit");
-            packet.extend_from_slice(tag.as_ref());
-            packet.grow_front(size_of_val(&header));
-            // Write only fails if the packet is too small, and we just extended it to have
-            // enough space.
-            header.write_to_prefix(packet.as_mut()).unwrap();
-        }
+        self.send
+            .key
+            .seal(packets.into_iter())
+            .expect("nonce exhausted");
     }
 
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted.
     pub fn decrypt(
-        &mut self,
+        &self,
         packets: Vec<PacketMut>,
+        now: Instant,
         stats: &mut EndpointStats,
     ) -> Vec<PacketMut> {
-        self.recv.decrypt(packets, stats)
+        self.recv.decrypt(packets, now, stats)
     }
 
     /// Return the session ID that will appear on received packets meant for this session.
@@ -403,17 +241,26 @@ impl BidiSession {
         self.recv.session_handle.id()
     }
 
-    pub fn rotation_time(&self) -> Instant {
-        self.recv.expiry - SESSION_LIFETIME + SESSION_FRESH_LIFETIME
-    }
-
     /// Report whether the session is expired.
     pub fn expired(&self, now: Instant) -> bool {
-        now > self.recv.expiry
+        self.recv.expired(now)
     }
 
     pub fn needs_rotation(&self, now: Instant) -> bool {
-        self.is_initiator && now > self.rotation_time()
+        self.send.key.needs_rotation(now)
+    }
+
+    /// Publish the receive key and install the send key, making the session usable by the fast
+    /// path.
+    fn publish(&self) {
+        self.recv.publish();
+        self.send.install();
+    }
+
+    /// The shared send key.
+    #[cfg(test)]
+    pub(crate) fn send_key(&self) -> &Arc<SendKey> {
+        &self.send.key
     }
 }
 
@@ -477,6 +324,10 @@ impl Session {
     ) {
         tracing::trace!(recv_id = ?next.recv.id(), "activating new session");
 
+        // Publish before rotating, so that when the old send key drops it's no longer current,
+        // and its drop leaves the new one in place.
+        next.publish();
+
         match &mut self.0 {
             Some(session) => {
                 session.rotate(next, now);
@@ -520,12 +371,12 @@ impl Session {
     }
 
     /// Get the ReceiveSession for the given receiving ID, if any.
-    pub fn get_recv(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
+    pub fn get_recv(&mut self, id: SessionId, now: Instant) -> Option<&ReceiveSession> {
         self.cleanup_expired(now);
-        let session = self.0.as_mut()?;
+        let session = self.0.as_ref()?;
         if session.cur.recv_id() == id {
-            Some(&mut session.cur.recv)
-        } else if let Some(prev) = session.prev.as_mut()
+            Some(&session.cur.recv)
+        } else if let Some(prev) = session.prev.as_ref()
             && prev.id() == id
         {
             Some(prev)
@@ -564,9 +415,30 @@ impl Session {
 mod tests {
     use ts_keys::{NodeKeyPair, NodePublicKey};
     use ts_noise::core::Role;
+    use zerocopy::IntoBytes;
 
     use super::*;
-    use crate::{PeerId, Psk, ids::IdMap, messages::Message};
+    use crate::{
+        PeerConfig, Psk,
+        ids::IdMap,
+        keys::{Nonce, REJECT_AFTER_MESSAGES, SealError, TAG_LEN},
+        messages::{Message, TransportDataHeader},
+        stats::DecryptError,
+    };
+
+    impl ReceiveSession {
+        /// Decrypt one packet in place, as part of a chunk of one.
+        fn decrypt_one(&self, pkt: &mut PacketMut) -> Result<(), DecryptError> {
+            let mut stats = EndpointStats::default();
+            let [result] =
+                self.key
+                    .open_chunk(Instant::now(), core::slice::from_mut(pkt), &mut stats)[..]
+            else {
+                unreachable!("one result per packet");
+            };
+            result.map(|_| ())
+        }
+    }
 
     #[test]
     fn test_session_parts() {
@@ -585,7 +457,7 @@ mod tests {
         // because (a) it's a test and (b) we only ever transmit in one direction.
         let send = BidiSession::new_initiator(
             &mut endpoint,
-            &responder_cfg,
+            &PeerHot::detached(responder_cfg.id),
             ts_noise::core::Session {
                 initiator_to_responder: k.into(),
                 responder_to_initiator: k.into(),
@@ -595,9 +467,9 @@ mod tests {
             responder_session_id,
             now,
         );
-        let mut recv = ReceiveSession::new(
+        let recv = ReceiveSession::new(
             &mut endpoint,
-            &initiator_cfg,
+            &PeerHot::detached(initiator_cfg.id),
             k.into(),
             responder_session,
             now,
@@ -640,7 +512,7 @@ mod tests {
         pkts.extend([replayed, corrupted, PacketMut::from(&b"abc"[..])]);
 
         let mut stats = EndpointStats::default();
-        let out = recv.decrypt(pkts, &mut stats);
+        let out = recv.decrypt(pkts, now, &mut stats);
         assert_eq!(out, [PacketMut::from(CLEARTEXT)]);
         assert_eq!(
             stats,
@@ -665,7 +537,8 @@ mod tests {
         let now = Instant::now();
         let epsilon = Duration::from_secs(1);
 
-        let recv = ReceiveSession::new(&mut endpoint, &recv_cfg, k.into(), recv_session, now);
+        let recv_hot = PeerHot::detached(recv_cfg.id);
+        let recv = ReceiveSession::new(&mut endpoint, &recv_hot, k.into(), recv_session, now);
         assert!(!recv.expired(now));
         assert!(!recv.expired(now + SESSION_FRESH_LIFETIME - epsilon));
         assert!(!recv.expired(now + SESSION_FRESH_LIFETIME + epsilon));
@@ -675,7 +548,7 @@ mod tests {
 
         let bidi = BidiSession::new_initiator(
             &mut endpoint,
-            &recv_cfg,
+            &recv_hot,
             ts_noise::core::Session {
                 initiator_to_responder: k.into(),
                 responder_to_initiator: k2.into(),
@@ -698,26 +571,52 @@ mod tests {
         assert!(bidi.needs_rotation(now + SESSION_LIFETIME + epsilon));
     }
 
-    #[test]
-    fn test_nonce_limit() {
-        let nonces = NonceGenerator::new_with(REJECT_AFTER_MESSAGES);
-        assert_eq!(
-            nonces.batch(1).collect::<Vec<Nonce>>(),
-            vec![Nonce::from(REJECT_AFTER_MESSAGES)]
+    fn send_key_at(next_nonce: u64) -> SendKey {
+        let key = SendKey::new(
+            SessionId::from(1),
+            &interop_key(),
+            Instant::now() + SESSION_LIFETIME,
+            None,
         );
-    }
-    #[test]
-    #[should_panic(expected = "nonce exhausted")]
-    fn test_nonce_limit_exceeded() {
-        let nonces = NonceGenerator::new_with(REJECT_AFTER_MESSAGES + 1);
-        nonces.batch(1);
+        key.set_next_nonce(next_nonce);
+        key
     }
 
     #[test]
-    #[should_panic(expected = "nonce exhausted")]
+    fn test_nonce_limit() {
+        let key = send_key_at(REJECT_AFTER_MESSAGES);
+        assert_eq!(
+            key.reserve(1).unwrap().collect::<Vec<Nonce>>(),
+            vec![Nonce::from(REJECT_AFTER_MESSAGES)]
+        );
+    }
+
+    #[test]
+    fn test_nonce_limit_exceeded() {
+        let key = send_key_at(REJECT_AFTER_MESSAGES + 1);
+        assert!(matches!(key.reserve(1), Err(SealError::NoncesExhausted)));
+        // Packets are untouched when sealing fails.
+        let mut pkts = [PacketMut::from(&b"abc"[..])];
+        assert_eq!(
+            key.seal_chunk(Instant::now(), &mut pkts),
+            Err(SealError::NoncesExhausted)
+        );
+        assert_eq!(pkts[0].as_ref(), b"abc");
+    }
+
+    #[test]
     fn test_nonce_limit_exceeded_batch() {
-        let nonces = NonceGenerator::new_with(REJECT_AFTER_MESSAGES - 10);
-        nonces.batch(20);
+        let key = send_key_at(REJECT_AFTER_MESSAGES - 10);
+        assert!(matches!(key.reserve(20), Err(SealError::NoncesExhausted)));
+    }
+
+    /// The slow path still panics on nonce exhaustion, as it always has.
+    #[test]
+    #[should_panic(expected = "nonce exhausted")]
+    fn test_nonce_limit_exceeded_slow_path() {
+        let (_endpoint, send, _recv) = interop_sessions();
+        send.send_key().set_next_nonce(REJECT_AFTER_MESSAGES + 1);
+        send.encrypt([&mut PacketMut::new(0)]);
     }
 
     #[test]
@@ -771,9 +670,10 @@ mod tests {
         let now = Instant::now();
         let mut endpoint = EndpointState::from(NodeKeyPair::random());
         // NOTE: reusing one key in both directions is catastrophically insecure outside tests.
+        let hot = PeerHot::detached(cfg.id);
         let send = BidiSession::new_initiator(
             &mut endpoint,
-            &cfg,
+            &hot,
             ts_noise::core::Session {
                 initiator_to_responder: interop_key(),
                 responder_to_initiator: interop_key(),
@@ -783,7 +683,7 @@ mod tests {
             recv_handle.id(),
             now,
         );
-        let recv = ReceiveSession::new(&mut endpoint, &cfg, interop_key(), recv_handle, now);
+        let recv = ReceiveSession::new(&mut endpoint, &hot, interop_key(), recv_handle, now);
         (endpoint, send, recv)
     }
 
@@ -814,7 +714,7 @@ mod tests {
     fn test_encrypt_interop() {
         use aead::AeadInPlace;
 
-        let (_endpoint, mut send, recv) = interop_sessions();
+        let (_endpoint, send, recv) = interop_sessions();
         let (cipher, nonce) = reference_cipher();
 
         for &size in INTEROP_SIZES {
@@ -822,7 +722,7 @@ mod tests {
                 let plaintext = plaintext(size);
                 let expected = reference_packet(&recv, counter, &plaintext);
 
-                send.send_nonce = NonceGenerator::new_with(counter);
+                send.send_key().set_next_nonce(counter);
                 let mut pkt = PacketMut::from(&plaintext[..]);
                 send.encrypt([&mut pkt]);
                 assert_eq!(pkt, expected, "size {size}, counter {counter:#x}");
@@ -849,7 +749,7 @@ mod tests {
     #[test]
     fn test_decrypt_interop() {
         for &size in INTEROP_SIZES {
-            let (_endpoint, _send, mut recv) = interop_sessions();
+            let (_endpoint, _send, recv) = interop_sessions();
             for &counter in INTEROP_COUNTERS {
                 let plaintext = plaintext(size);
                 let mut pkt = reference_packet(&recv, counter, &plaintext);
@@ -866,7 +766,7 @@ mod tests {
     /// Tampered and truncated packets are rejected without advancing the replay window.
     #[test]
     fn test_decrypt_rejects_bad_packets() {
-        let (_endpoint, _send, mut recv) = interop_sessions();
+        let (_endpoint, _send, recv) = interop_sessions();
         let plaintext = plaintext(64);
         let valid = reference_packet(&recv, 5, &plaintext);
         let header_len = size_of::<TransportDataHeader>();
