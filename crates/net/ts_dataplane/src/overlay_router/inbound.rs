@@ -18,7 +18,7 @@ pub enum RouteAction {
 }
 
 /// Routes packets that originate from remote peers.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Router {
     table: Table<RouteAction>,
 }

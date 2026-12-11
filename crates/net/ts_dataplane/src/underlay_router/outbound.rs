@@ -6,7 +6,7 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 
 /// Routes packets that originate from the local device.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Router {
     /// The transport to use for sending to each wireguard peer.
     pub table: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,

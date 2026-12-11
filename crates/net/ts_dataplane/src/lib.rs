@@ -14,12 +14,11 @@ use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::{DerpEndpoint, DynEndpoint, PeerId};
-use ts_tunnel::{Endpoint, NodeKeyPair};
+use ts_tunnel::{Endpoint, HotPath, NodeKeyPair, PeerHot, RecvKey};
 
 pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
-#[allow(dead_code, unused_imports, reason = "used by the crypto worker pool")]
 mod ring;
 pub mod underlay_router;
 
@@ -61,6 +60,20 @@ metric_set! {
         pub decrypted_pkts: Counter,
         /// Bytes (plaintext, including padding) of [`Self::decrypted_pkts`].
         pub decrypted_bytes: Counter,
+
+        /// WireGuard packets received that took the fast path: transport data for an established
+        /// session, decrypted by a crypto worker. See [`async_tokio::CryptoConfig`].
+        pub rx_fast_pkts: Counter,
+        /// WireGuard packets received that took the slow path, through the WireGuard endpoint:
+        /// handshakes, cookies, data for sessions that aren't established yet, and all data when
+        /// there are no crypto workers.
+        pub rx_slow_pkts: Counter,
+        /// Outbound packets handed to a crypto worker to encrypt.
+        pub tx_fast_pkts: Counter,
+        /// Outbound packets sent through the WireGuard endpoint: those for peers without an
+        /// established session, packets a crypto worker handed back (see
+        /// `tsrs_crypto_seal_fallback_pkts`), and all packets when there are no crypto workers.
+        pub tx_slow_pkts: Counter,
 
         /// Batches handed to direct (non-DERP) underlay transports.
         pub underlay_tx_direct_batches: Counter,
@@ -147,7 +160,7 @@ impl Tally {
 }
 
 /// Whether an underlay endpoint goes through DERP. Anything else counts as direct.
-fn is_derp(ep: &DynEndpoint) -> bool {
+pub(crate) fn is_derp(ep: &DynEndpoint) -> bool {
     ep.downcast_ref::<DerpEndpoint>().is_some()
 }
 
@@ -212,7 +225,7 @@ impl DataplaneMetrics {
 }
 
 /// Routes `batches` through the outbound underlay router, recording tx and no-route metrics.
-fn route_to_underlay(
+pub(crate) fn route_to_underlay(
     router: &underlay_router::outbound::Router,
     metrics: &DataplaneMetrics,
     batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
@@ -224,233 +237,25 @@ fn route_to_underlay(
     out
 }
 
-/// Duration without traffic after which to remove a peer from the active map.
-const PEER_EXPIRATION: Duration = Duration::from_secs(45);
-
-/// A data plane subsystem that can be the subject of timer events.
-pub enum Subsystem {
-    /// The wireguard component.
-    Wireguard,
-
-    /// Peer activity garbage collection.
-    PeerGc,
+/// The read-only state decrypted packets are checked and routed against.
+///
+/// Both the slow path (in [`DataPlane`]) and the crypto workers (with a snapshot) use it, so
+/// they treat packets identically.
+pub(crate) struct InboundPolicy<'a> {
+    pub(crate) src_filter_in: &'a ts_bart::Table<PeerId>,
+    pub(crate) packet_filter: &'a (dyn ts_packetfilter::Filter + Send + Sync),
+    pub(crate) or_in: &'a overlay_router::inbound::Router,
 }
 
-/// Transforms packets to make tailscale happen.
-pub struct DataPlane {
-    /// Wireguard encryption/decryption.
-    pub wireguard: Endpoint,
-
-    /// Outbound overlay router.
-    pub or_out: overlay_router::outbound::Router,
-    /// Outbound underlay router.
-    pub ur_out: underlay_router::outbound::Router,
-
-    /// Inbound source filter.
-    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
-    /// Inbound overlay router.
-    pub or_in: overlay_router::inbound::Router,
-
-    /// The packet filter.
-    pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
-
-    /// Per-peer timestamps of last outgoing data packets.
+impl InboundPolicy<'_> {
+    /// Unpad, source-filter, packet-filter and route decrypted packets, recording their metrics.
     ///
-    /// Used to determine whether we should be running path discovery for this peer.
-    pub active_peers: HashMap<PeerId, Instant>,
-
-    /// Events queued for future processing.
-    pub events: Scheduler<Subsystem>,
-
-    /// Next event for the wireguard subsystem.
-    pub wg_next: Option<Handle<Subsystem>>,
-
-    /// Next event for the peer gc subsystem.
-    pub peer_gc_next: Option<Handle<Subsystem>>,
-
-    metrics: Registered<DataplaneMetrics>,
-}
-
-impl DataPlane {
-    /// Creates a new data plane for a wireguard node key.
-    pub fn new(my_key: NodeKeyPair, metrics: Registered<DataplaneMetrics>) -> Self {
-        DataPlane {
-            wireguard: Endpoint::new(my_key),
-            or_out: Default::default(),
-            ur_out: Default::default(),
-            src_filter_in: Default::default(),
-            or_in: Default::default(),
-            events: Default::default(),
-            packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
-            active_peers: Default::default(),
-            wg_next: None,
-            peer_gc_next: None,
-            metrics,
-        }
-    }
-
-    /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
-    fn pad_packets(packets: &mut Vec<PacketMut>) {
-        const PAD_ALIGN: usize = 16;
-        for p in packets {
-            let m = p.len() % PAD_ALIGN;
-            if m != 0 {
-                p.grow_back(PAD_ALIGN - m);
-            }
-        }
-    }
-
-    /// Remove padding from `packets`.
-    ///
-    /// Packets which do not superficially match the structure of an IPv4 or IPv6 packet are
-    /// removed from `packets` and counted in `malformed`. Returns the total length of `packets`
-    /// before unpadding.
-    fn unpad_packets(packets: &mut Vec<PacketMut>, malformed: &mut usize) -> usize {
-        let mut bytes = 0;
-        packets.retain_mut(|packet| {
-            bytes += packet.len();
-            if let Some(sz) = packet.get_ip_len() {
-                packet.resize(sz);
-                true
-            } else {
-                *malformed += 1;
-                false
-            }
-        });
-        bytes
-    }
-
-    /// Processes packets originating from the local device.
-    #[tracing::instrument(level = "trace", skip_all, fields(n_packets = packets.len()))]
-    pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
-        let n_in = packets.len();
-        if n_in > 0 {
-            self.metrics.from_overlay_batches.inc();
-            self.metrics.from_overlay_pkts.add(n_in);
-            self.metrics.from_overlay_bytes.add(total_len(&packets));
-        }
-
-        let overlay_router::outbound::Result {
-            to_wireguard,
-            loopback,
-        } = self.or_out.route(packets);
-
-        let n_loopback = self.metrics.record_to_overlay(&loopback);
-
-        let now = Instant::now();
-
-        let mut n_to_wireguard = 0;
-        let to_wireguard = to_wireguard
-            .into_iter()
-            .map(|(id, mut packets)| {
-                self.active_peers.insert(id, now);
-                n_to_wireguard += packets.len();
-                Self::pad_packets(&mut packets);
-                (ts_tunnel::PeerId(id.0), packets)
-            })
-            .collect::<Vec<_>>();
-
-        self.metrics
-            .drop_no_route
-            .add(n_in - n_to_wireguard - n_loopback);
-
-        let ts_tunnel::SendResult {
-            to_peers: encrypted,
-        } = self.wireguard.send(Instant::now(), to_wireguard);
-
-        self.metrics
-            .record_tunnel_stats(self.wireguard.take_stats());
-
-        let to_peers = route_to_underlay(
-            &self.ur_out,
-            &self.metrics,
-            encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)),
-        );
-
-        self.ensure_events(now);
-
-        OutboundResult { to_peers, loopback }
-    }
-
-    /// Processes packets received from elsewhere.
-    ///
-    /// Underlay metrics count these packets as received over a direct (non-DERP) transport. Use
-    /// [`DataPlane::process_inbound_from`] to attribute them to the transport they came from.
-    pub fn process_inbound(
-        &mut self,
-        packets: impl IntoIterator<Item = PacketMut>,
-    ) -> InboundResult {
-        self.process_inbound_inner(false, packets)
-    }
-
-    /// Processes packets received from elsewhere via the underlay endpoint `from`.
-    ///
-    /// Identical to [`DataPlane::process_inbound`], except that underlay metrics are attributed
-    /// to `from`'s transport type (direct or DERP).
-    pub fn process_inbound_from(
-        &mut self,
-        from: &DynEndpoint,
-        packets: impl IntoIterator<Item = PacketMut>,
-    ) -> InboundResult {
-        self.process_inbound_inner(is_derp(from), packets)
-    }
-
-    fn process_inbound_inner(
-        &mut self,
-        derp: bool,
-        packets: impl IntoIterator<Item = PacketMut>,
-    ) -> InboundResult {
-        let mut rx_bytes = 0;
-        let (wireguard, disco, stun) = packets.into_iter().fold(
-            (vec![], vec![], vec![]),
-            |(mut wg, mut disco, mut stun), pkt| {
-                rx_bytes += pkt.len();
-                let ident = PacketIdent::identify(pkt.as_ref());
-
-                match ident.ty {
-                    PacketType::Disco => {
-                        disco.push(pkt);
-                    }
-                    PacketType::StunBinding => {
-                        stun.push(pkt);
-                    }
-                    PacketType::Wireguard | PacketType::Unknown => wg.push(pkt),
-                }
-
-                (wg, disco, stun)
-            },
-        );
-
-        let rx_pkts = wireguard.len() + disco.len() + stun.len();
-        if rx_pkts > 0 {
-            let (batches, pkts, bytes) = if derp {
-                (
-                    &self.metrics.underlay_rx_derp_batches,
-                    &self.metrics.underlay_rx_derp_pkts,
-                    &self.metrics.underlay_rx_derp_bytes,
-                )
-            } else {
-                (
-                    &self.metrics.underlay_rx_direct_batches,
-                    &self.metrics.underlay_rx_direct_pkts,
-                    &self.metrics.underlay_rx_direct_bytes,
-                )
-            };
-            batches.inc();
-            pkts.add(rx_pkts);
-            bytes.add(rx_bytes);
-        }
-
-        self.metrics.rx_pkts_wg.add(wireguard.len());
-        self.metrics.rx_pkts_disco.add(disco.len());
-        self.metrics.rx_pkts_stun.add(stun.len());
-
-        let ts_tunnel::RecvResult { to_local, to_peers } =
-            self.wireguard.recv(Instant::now(), wireguard);
-
-        self.metrics
-            .record_tunnel_stats(self.wireguard.take_stats());
-
+    /// Takes plaintext without keepalives (empty packets), as the WireGuard endpoint delivers it.
+    pub(crate) fn deliver(
+        &self,
+        metrics: &DataplaneMetrics,
+        to_local: impl IntoIterator<Item = (ts_tunnel::PeerId, Vec<PacketMut>)>,
+    ) -> overlay_router::inbound::Result {
         let mut n_decrypted = 0;
         let mut decrypted_bytes = 0;
         // Separate counters, since each closure below needs its own mutable borrow.
@@ -466,7 +271,8 @@ impl DataPlane {
             .filter_map(
                 |(peer_id, mut packets)| -> Option<(ts_tunnel::PeerId, Vec<PacketMut>)> {
                     n_decrypted += packets.len();
-                    decrypted_bytes += Self::unpad_packets(&mut packets, &mut n_malformed_unpad);
+                    decrypted_bytes +=
+                        DataPlane::unpad_packets(&mut packets, &mut n_malformed_unpad);
                     if packets.is_empty() {
                         None
                     } else {
@@ -563,31 +369,350 @@ impl DataPlane {
                 v
             });
 
-        let now = Instant::now();
-
-        let to_peers = to_peers
-            .into_iter()
-            .map(|(k, v)| (ts_transport::PeerId(k.0), v))
-            .inspect(|(id, _)| {
-                self.active_peers.insert(*id, now);
-            });
-
         let to_local = self.or_in.route(to_local.flatten());
-        let to_peers = route_to_underlay(&self.ur_out, &self.metrics, to_peers);
 
-        let n_to_overlay = self.metrics.record_to_overlay(&to_local);
-        self.metrics.decrypted_pkts.add(n_decrypted);
-        self.metrics.decrypted_bytes.add(decrypted_bytes);
-        self.metrics
+        let n_to_overlay = metrics.record_to_overlay(&to_local);
+        metrics.decrypted_pkts.add(n_decrypted);
+        metrics.decrypted_bytes.add(decrypted_bytes);
+        metrics
             .drop_malformed
             .add(n_malformed_unpad + n_malformed_src + n_malformed_pf);
-        self.metrics.drop_src_filter.add(n_src_filtered);
-        self.metrics.drop_packet_filter.add(n_packet_filtered);
+        metrics.drop_src_filter.add(n_src_filtered);
+        metrics.drop_packet_filter.add(n_packet_filtered);
+        metrics.drop_no_route.add(n_filter_passed - n_to_overlay);
+
+        to_local
+    }
+}
+
+/// A run of consecutive received WireGuard packets that take the same path.
+pub(crate) enum WgRun {
+    /// Transport data for one established session, for a crypto worker to decrypt.
+    Fast(Arc<RecvKey>, Vec<PacketMut>),
+    /// Anything else, for [`DataPlane::recv_slow`].
+    Slow(Vec<PacketMut>),
+}
+
+/// Outbound packets for one peer with an established session, for a crypto worker to encrypt.
+pub(crate) struct FastSeal {
+    pub(crate) peer_id: PeerId,
+    pub(crate) peer: Arc<PeerHot>,
+    pub(crate) packets: Vec<PacketMut>,
+}
+
+/// The receiver ID of a WireGuard transport data message, read without validating the rest.
+fn transport_receiver_id(packet: &[u8]) -> Option<u32> {
+    // Type 4, three reserved zero bytes, then the little-endian receiver ID.
+    match packet {
+        [4, 0, 0, 0, a, b, c, d, ..] => Some(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => None,
+    }
+}
+
+/// Duration without traffic after which to remove a peer from the active map.
+const PEER_EXPIRATION: Duration = Duration::from_secs(45);
+
+/// A data plane subsystem that can be the subject of timer events.
+pub enum Subsystem {
+    /// The wireguard component.
+    Wireguard,
+
+    /// Peer activity garbage collection.
+    PeerGc,
+}
+
+/// Transforms packets to make tailscale happen.
+pub struct DataPlane {
+    /// Wireguard encryption/decryption.
+    pub wireguard: Endpoint,
+
+    /// Outbound overlay router.
+    pub or_out: overlay_router::outbound::Router,
+    /// Outbound underlay router.
+    pub ur_out: underlay_router::outbound::Router,
+
+    /// Inbound source filter.
+    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
+    /// Inbound overlay router.
+    pub or_in: overlay_router::inbound::Router,
+
+    /// The packet filter.
+    pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
+
+    /// Per-peer timestamps of last outgoing data packets.
+    ///
+    /// Used to determine whether we should be running path discovery for this peer.
+    pub active_peers: HashMap<PeerId, Instant>,
+
+    /// Events queued for future processing.
+    pub events: Scheduler<Subsystem>,
+
+    /// Next event for the wireguard subsystem.
+    pub wg_next: Option<Handle<Subsystem>>,
+
+    /// Next event for the peer gc subsystem.
+    pub peer_gc_next: Option<Handle<Subsystem>>,
+
+    metrics: Registered<DataplaneMetrics>,
+
+    /// [`Self::wireguard`]'s fast path, for finding which packets can use it.
+    hot: HotPath,
+
+    /// Where the dataplane gets the time. See [`Self::set_clock`].
+    clock: Clock,
+}
+
+/// A source of the current time.
+type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+impl DataPlane {
+    /// Creates a new data plane for a wireguard node key.
+    pub fn new(my_key: NodeKeyPair, metrics: Registered<DataplaneMetrics>) -> Self {
+        let wireguard = Endpoint::new(my_key);
+        DataPlane {
+            hot: wireguard.hot(),
+            wireguard,
+            or_out: Default::default(),
+            ur_out: Default::default(),
+            src_filter_in: Default::default(),
+            or_in: Default::default(),
+            events: Default::default(),
+            packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            active_peers: Default::default(),
+            wg_next: None,
+            peer_gc_next: None,
+            metrics,
+            clock: Arc::new(Instant::now),
+        }
+    }
+
+    /// Get the time from `clock` rather than [`Instant::now`]: for running on a clock that's
+    /// controlled elsewhere, such as tokio's (which tests can pause and advance).
+    pub fn set_clock(&mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) {
+        self.clock = Arc::new(clock);
+    }
+
+    /// The current time, from the dataplane's clock.
+    pub fn now(&self) -> Instant {
+        (self.clock)()
+    }
+
+    /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
+    fn pad_packets(packets: &mut Vec<PacketMut>) {
+        const PAD_ALIGN: usize = 16;
+        for p in packets {
+            let m = p.len() % PAD_ALIGN;
+            if m != 0 {
+                p.grow_back(PAD_ALIGN - m);
+            }
+        }
+    }
+
+    /// Remove padding from `packets`.
+    ///
+    /// Packets which do not superficially match the structure of an IPv4 or IPv6 packet are
+    /// removed from `packets` and counted in `malformed`. Returns the total length of `packets`
+    /// before unpadding.
+    fn unpad_packets(packets: &mut Vec<PacketMut>, malformed: &mut usize) -> usize {
+        let mut bytes = 0;
+        packets.retain_mut(|packet| {
+            bytes += packet.len();
+            if let Some(sz) = packet.get_ip_len() {
+                packet.resize(sz);
+                true
+            } else {
+                *malformed += 1;
+                false
+            }
+        });
+        bytes
+    }
+
+    /// Processes packets originating from the local device.
+    #[tracing::instrument(level = "trace", skip_all, fields(n_packets = packets.len()))]
+    pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        self.process_outbound_inner(packets, false).0
+    }
+
+    /// [`Self::process_outbound`], except that packets for peers with an established session are
+    /// returned for a crypto worker to encrypt instead of being encrypted here.
+    pub(crate) fn process_outbound_split(
+        &mut self,
+        packets: Vec<PacketMut>,
+    ) -> (OutboundResult, Vec<FastSeal>) {
+        self.process_outbound_inner(packets, true)
+    }
+
+    fn process_outbound_inner(
+        &mut self,
+        packets: Vec<PacketMut>,
+        split: bool,
+    ) -> (OutboundResult, Vec<FastSeal>) {
+        let n_in = packets.len();
+        if n_in > 0 {
+            self.metrics.from_overlay_batches.inc();
+            self.metrics.from_overlay_pkts.add(n_in);
+            self.metrics.from_overlay_bytes.add(total_len(&packets));
+        }
+
+        let overlay_router::outbound::Result {
+            to_wireguard,
+            loopback,
+        } = self.or_out.route(packets);
+
+        let n_loopback = self.metrics.record_to_overlay(&loopback);
+
+        let now = self.now();
+
+        let mut n_to_wireguard = 0;
+        let mut fast = vec![];
+        let mut n_fast = 0;
+        let to_wireguard = to_wireguard
+            .into_iter()
+            .filter_map(|(id, mut packets)| {
+                self.active_peers.insert(id, now);
+                n_to_wireguard += packets.len();
+                Self::pad_packets(&mut packets);
+                let tunnel_id = ts_tunnel::PeerId(id.0);
+                if split && let Some(peer) = self.fast_sender(tunnel_id, now) {
+                    n_fast += packets.len();
+                    fast.push(FastSeal {
+                        peer_id: id,
+                        peer,
+                        packets,
+                    });
+                    return None;
+                }
+                Some((tunnel_id, packets))
+            })
+            .collect::<Vec<_>>();
+
         self.metrics
             .drop_no_route
-            .add(n_filter_passed - n_to_overlay);
+            .add(n_in - n_to_wireguard - n_loopback);
+        self.metrics.tx_fast_pkts.add(n_fast);
+
+        // Everything went to the fast path: skip the endpoint. The workers' counts reach the
+        // metrics through `record_tunnel_stats`, which the caller runs from time to time.
+        let to_peers = if split && to_wireguard.is_empty() {
+            Default::default()
+        } else {
+            self.send_slow(now, to_wireguard)
+        };
 
         self.ensure_events(now);
+
+        (OutboundResult { to_peers, loopback }, fast)
+    }
+
+    /// The fast-path state of `peer`, if it has a send key that's currently usable.
+    fn fast_sender(&self, peer: ts_tunnel::PeerId, now: Instant) -> Option<Arc<PeerHot>> {
+        let hot = self.hot.peer(peer)?;
+        hot.send_key()
+            .is_some_and(|key| !key.expired(now))
+            .then_some(hot)
+    }
+
+    /// Encrypt padded packets through the WireGuard endpoint, and route the result.
+    fn send_slow(
+        &mut self,
+        now: Instant,
+        to_wireguard: Vec<(ts_tunnel::PeerId, Vec<PacketMut>)>,
+    ) -> underlay_router::outbound::Result {
+        self.metrics
+            .tx_slow_pkts
+            .add(to_wireguard.iter().map(|(_, p)| p.len()).sum());
+
+        let ts_tunnel::SendResult {
+            to_peers: encrypted,
+        } = self.wireguard.send(now, to_wireguard);
+
+        self.record_tunnel_stats();
+
+        route_to_underlay(
+            &self.ur_out,
+            &self.metrics,
+            encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)),
+        )
+    }
+
+    /// Send packets a crypto worker couldn't encrypt (the session it was given expired or went
+    /// away) through the WireGuard endpoint, which queues them and handshakes as needed.
+    ///
+    /// `packets` are already padded, as [`Self::process_outbound_split`] returned them.
+    pub(crate) fn send_fallback(
+        &mut self,
+        peer: PeerId,
+        packets: Vec<PacketMut>,
+    ) -> underlay_router::outbound::Result {
+        let now = self.now();
+        let to_peers = self.send_slow(now, vec![(ts_tunnel::PeerId(peer.0), packets)]);
+        self.ensure_events(now);
+        to_peers
+    }
+
+    /// Add the WireGuard endpoint's counts, including the crypto workers', to the metrics.
+    pub(crate) fn record_tunnel_stats(&mut self) {
+        self.metrics
+            .record_tunnel_stats(self.wireguard.take_stats());
+    }
+
+    /// The WireGuard endpoint's fast path.
+    pub(crate) fn hot(&self) -> &HotPath {
+        &self.hot
+    }
+
+    /// Act on doorbells rung by crypto workers: schedule keepalives and start rotation
+    /// handshakes, as the WireGuard endpoint would have if it had sent or received the same
+    /// packets itself. Returns the handshake packets to send.
+    ///
+    /// Only needed with crypto workers (see [`async_tokio::CryptoConfig`]); harmless otherwise.
+    pub fn process_doorbells(&mut self) -> underlay_router::outbound::Result {
+        let now = self.now();
+        let res = self.wireguard.process_doorbells(now);
+        let to_peers = res
+            .to_peers
+            .into_iter()
+            .map(|(id, pkts)| (PeerId(id.0), pkts))
+            .inspect(|(id, _)| {
+                self.active_peers.insert(*id, now);
+            })
+            .collect::<Vec<_>>();
+        let to_peers = route_to_underlay(&self.ur_out, &self.metrics, to_peers);
+        self.ensure_events(now);
+        to_peers
+    }
+
+    /// Processes packets received from elsewhere.
+    ///
+    /// Underlay metrics count these packets as received over a direct (non-DERP) transport. Use
+    /// [`DataPlane::process_inbound_from`] to attribute them to the transport they came from.
+    pub fn process_inbound(
+        &mut self,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundResult {
+        self.process_inbound_inner(false, packets)
+    }
+
+    /// Processes packets received from elsewhere via the underlay endpoint `from`.
+    ///
+    /// Identical to [`DataPlane::process_inbound`], except that underlay metrics are attributed
+    /// to `from`'s transport type (direct or DERP).
+    pub fn process_inbound_from(
+        &mut self,
+        from: &DynEndpoint,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundResult {
+        self.process_inbound_inner(is_derp(from), packets)
+    }
+
+    fn process_inbound_inner(
+        &mut self,
+        derp: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundResult {
+        let (wireguard, disco, stun) = self.classify_inbound(derp, packets);
+        let (to_local, to_peers) = self.recv_slow(wireguard);
 
         InboundResult {
             to_local,
@@ -595,6 +720,133 @@ impl DataPlane {
             disco,
             stun,
         }
+    }
+
+    /// Split received packets into WireGuard, disco and STUN, recording underlay metrics.
+    pub(crate) fn classify_inbound(
+        &mut self,
+        derp: bool,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> (Vec<PacketMut>, Vec<PacketMut>, Vec<PacketMut>) {
+        let mut rx_bytes = 0;
+        let (wireguard, disco, stun) = packets.into_iter().fold(
+            (vec![], vec![], vec![]),
+            |(mut wg, mut disco, mut stun), pkt| {
+                rx_bytes += pkt.len();
+                let ident = PacketIdent::identify(pkt.as_ref());
+
+                match ident.ty {
+                    PacketType::Disco => {
+                        disco.push(pkt);
+                    }
+                    PacketType::StunBinding => {
+                        stun.push(pkt);
+                    }
+                    PacketType::Wireguard | PacketType::Unknown => wg.push(pkt),
+                }
+
+                (wg, disco, stun)
+            },
+        );
+
+        let rx_pkts = wireguard.len() + disco.len() + stun.len();
+        if rx_pkts > 0 {
+            let (batches, pkts, bytes) = if derp {
+                (
+                    &self.metrics.underlay_rx_derp_batches,
+                    &self.metrics.underlay_rx_derp_pkts,
+                    &self.metrics.underlay_rx_derp_bytes,
+                )
+            } else {
+                (
+                    &self.metrics.underlay_rx_direct_batches,
+                    &self.metrics.underlay_rx_direct_pkts,
+                    &self.metrics.underlay_rx_direct_bytes,
+                )
+            };
+            batches.inc();
+            pkts.add(rx_pkts);
+            bytes.add(rx_bytes);
+        }
+
+        self.metrics.rx_pkts_wg.add(wireguard.len());
+        self.metrics.rx_pkts_disco.add(disco.len());
+        self.metrics.rx_pkts_stun.add(stun.len());
+
+        (wireguard, disco, stun)
+    }
+
+    /// Split received WireGuard packets into runs for the fast and slow paths, keeping their
+    /// order. Transport data for an established, unexpired session is fast; everything else is
+    /// slow.
+    pub(crate) fn split_fast(&self, wireguard: Vec<PacketMut>) -> Vec<WgRun> {
+        let now = self.now();
+        let mut runs: Vec<WgRun> = vec![];
+        let mut n_fast = 0;
+        for packet in wireguard {
+            let id = transport_receiver_id(packet.as_ref());
+            // Most packets continue the previous run, so check that before looking anything up.
+            if let (Some(id), Some(WgRun::Fast(key, run))) = (id, runs.last_mut())
+                && u32::from(key.id()) == id
+            {
+                run.push(packet);
+                n_fast += 1;
+                continue;
+            }
+            let key = id
+                .and_then(|_| self.hot.lookup_packet(packet.as_ref()))
+                .filter(|key| !key.expired(now));
+            match (key, runs.last_mut()) {
+                (Some(key), _) => {
+                    n_fast += 1;
+                    runs.push(WgRun::Fast(key, vec![packet]));
+                }
+                (None, Some(WgRun::Slow(run))) => run.push(packet),
+                (None, _) => runs.push(WgRun::Slow(vec![packet])),
+            }
+        }
+        // `recv_slow` counts the slow ones.
+        self.metrics.rx_fast_pkts.add(n_fast);
+        runs
+    }
+
+    /// Process received WireGuard packets through the WireGuard endpoint: decrypt, filter and
+    /// route data, and answer handshakes. Returns packets for overlay and underlay transports.
+    pub(crate) fn recv_slow(
+        &mut self,
+        wireguard: Vec<PacketMut>,
+    ) -> (
+        overlay_router::inbound::Result,
+        underlay_router::outbound::Result,
+    ) {
+        self.metrics.rx_slow_pkts.add(wireguard.len());
+
+        let ts_tunnel::RecvResult { to_local, to_peers } =
+            self.wireguard.recv(self.now(), wireguard);
+
+        self.record_tunnel_stats();
+
+        let to_local = InboundPolicy {
+            src_filter_in: &self.src_filter_in,
+            packet_filter: &*self.packet_filter,
+            or_in: &self.or_in,
+        }
+        .deliver(&self.metrics, to_local);
+
+        let now = self.now();
+
+        let to_peers = to_peers
+            .into_iter()
+            .map(|(k, v)| (ts_transport::PeerId(k.0), v))
+            .inspect(|(id, _)| {
+                self.active_peers.insert(*id, now);
+            })
+            .collect::<Vec<_>>();
+        let to_peers = route_to_underlay(&self.ur_out, &self.metrics, to_peers);
+
+        self.ensure_events(now);
+
+        (to_local, to_peers)
     }
 
     /// Return the next time at which [`DataPlane::process_events`] must be called.
@@ -613,7 +865,7 @@ impl DataPlane {
     /// data plane to function correctly. It is harmless to call it more frequently.
     pub fn process_events(&mut self) -> underlay_router::outbound::Result {
         let mut to_peers = HashMap::new();
-        let now = Instant::now();
+        let now = self.now();
         let mut should_gc = false;
 
         for event in self.events.dispatch(now) {

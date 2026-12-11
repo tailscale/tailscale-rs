@@ -54,14 +54,21 @@ fn full_ring_refuses_until_released() {
     assert_eq!(ring.pkts(), 6);
     assert!(!ring.has_room());
     assert!(ring.try_reserve(1).is_none());
+    // The rest of a batch already taken still gets a slot.
+    assert!(ring.has_slot());
+    let rest = ring.try_reserve_slot(2).unwrap();
+    assert_eq!(ring.pkts(), 8);
 
     let mut out = vec![];
+    complete(&ring, rest, 9, &mut out);
     complete(&ring, a, 0, &mut out);
+    assert!(!ring.has_room());
+    complete(&ring, b, 1, &mut out);
+    assert_eq!(out, [0, 1, 9]);
     assert!(ring.has_room());
     let c = ring.try_reserve(1).unwrap();
-    complete(&ring, b, 1, &mut out);
     complete(&ring, c, 2, &mut out);
-    assert_eq!(out, [0, 1, 2]);
+    assert_eq!(out, [0, 1, 9, 2]);
 
     // Slot limit: 2 slots, however few packets.
     let ring = ReleaseRing::<u32>::new(2, 100);

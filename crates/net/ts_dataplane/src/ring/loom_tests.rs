@@ -15,7 +15,7 @@ mod sync {
 }
 
 // The point: the same implementation, against different primitives.
-#[allow(clippy::duplicate_mod)]
+#[allow(clippy::duplicate_mod, dead_code)]
 #[path = "imp.rs"]
 mod imp;
 

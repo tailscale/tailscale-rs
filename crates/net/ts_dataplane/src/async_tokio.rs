@@ -23,7 +23,11 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{InboundResult, OutboundResult, underlay_router};
+use crate::{InboundResult, OutboundResult, WgRun, underlay_router};
+
+mod crypto;
+
+pub use crypto::{CryptoConfig, CryptoMetrics};
 
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
@@ -81,6 +85,15 @@ metric_set! {
         /// Packets waiting to be taken by underlay transports, over all of them: the sum of the
         /// egress budgets' counts. See [`UnderlayRx`].
         pub underlay_egress_pkts: Gauge,
+        /// Received packets in the crypto release ring: queued for a worker, being decrypted, or
+        /// waiting for an earlier chunk before delivery. Bounded by
+        /// [`CryptoConfig::ring_packets`] (plus the rest of the batch that reached it).
+        pub crypto_ring_pkts: Gauge,
+        /// Outbound packets queued for crypto workers to encrypt. Bounded by
+        /// [`CryptoConfig::tx_packets`] (plus the rest of the batch that reached it).
+        pub crypto_tx_pkts: Gauge,
+        /// Jobs (chunks to encrypt or decrypt) queued for crypto workers, over all of them.
+        pub crypto_jobs: Gauge,
     }
 }
 
@@ -102,6 +115,21 @@ metric_set! {
         pub steps_event: Counter,
         /// Steps woken by a change of transports.
         pub steps_transports_changed: Counter,
+        /// Steps woken by a doorbell from the crypto workers' fast path.
+        pub steps_doorbell: Counter,
+        /// Steps that sent packets a crypto worker handed back.
+        pub steps_seal_fallback: Counter,
+        /// Steps woken because the crypto ring or tx queue had room again, after being full.
+        pub steps_crypto_space: Counter,
+        /// Steps woken to collect the crypto workers' WireGuard counts.
+        pub steps_stats_flush: Counter,
+        /// Steps that began with the crypto ring full, so didn't take underlay batches.
+        pub steps_ring_full: Counter,
+        /// Steps that began with the crypto tx queue full, so didn't take overlay batches.
+        pub steps_tx_full: Counter,
+        /// Times a step had taken an underlay batch, and had to wait for a free ring slot for
+        /// part of it.
+        pub ring_slot_waits: Counter,
         /// Packets in the overlay batches processed.
         pub overlay_down_pkts: Counter,
         /// Packets in the underlay batches processed.
@@ -244,6 +272,7 @@ impl UnderlayRx {
 }
 
 /// The dataplane's end of an underlay transport's outgoing queue; see [`UnderlayRx`].
+#[derive(Clone)]
 struct UnderlayQueue {
     tx: Tx<ToUnderlay>,
     budget: Arc<PacketBudget>,
@@ -304,7 +333,28 @@ pub struct DataPlane {
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
+
+    /// Rung by the WireGuard endpoint's fast path when it has doorbells to process.
+    doorbell: Arc<tokio::sync::Notify>,
+
+    /// The crypto workers, if any. Dropped (stopping them) with the dataplane.
+    crypto: Option<crypto::Pool>,
 }
+
+impl Drop for DataPlane {
+    fn drop(&mut self) {
+        // Stop the workers before the rest goes: they hold clones of the transports' queues.
+        self.crypto.take();
+    }
+}
+
+/// How long the crypto workers' WireGuard counts (encrypted packets, decryption failures) may
+/// wait before being added to the metrics.
+const STATS_FLUSH_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
+
+/// The most packets a step takes from overlay transports at once, with crypto workers. The
+/// netstack sends one packet per batch, so this is what gives workers chunks to work on.
+const OVERLAY_COALESCE_PKTS: usize = 64;
 
 struct CoreState {
     /// The synchronous core of the data plane.
@@ -322,6 +372,66 @@ struct CoreState {
 
     /// Send handle for peer activity changes.
     peer_activity_out: watch::Sender<ActivePeers>,
+
+    /// What the dataplane shares with its crypto workers, if it has any.
+    crypto: Option<Arc<crypto::Shared>>,
+    /// When the crypto workers' WireGuard counts are next due to be collected, if they've done
+    /// anything since they last were.
+    stats_flush_at: Option<Instant>,
+    /// Reused for delivering ring slots the dataplane task completes itself.
+    deliver_buf: HashMap<OverlayTransportId, Vec<PacketMut>>,
+}
+
+impl CoreState {
+    /// A copy of the configuration the crypto workers need.
+    fn snapshot(&self) -> crypto::Snapshot {
+        crypto::Snapshot {
+            src_filter_in: self.sync.src_filter_in.clone(),
+            packet_filter: self.sync.packet_filter.clone(),
+            or_in: self.sync.or_in.clone(),
+            ur_out: self.sync.ur_out.clone(),
+            overlay: self.overlay_transports.clone(),
+            underlay: self.underlay_transports.clone(),
+        }
+    }
+
+    /// Give the crypto workers the current configuration. Call after changing it.
+    fn publish(&self) {
+        if let Some(crypto) = &self.crypto {
+            crypto.snapshot.store(Arc::new(self.snapshot()));
+        }
+    }
+
+    /// Note that crypto workers did something whose counts need collecting.
+    fn crypto_used(&mut self) {
+        if self.stats_flush_at.is_none() {
+            self.stats_flush_at = Some(Instant::now() + STATS_FLUSH_INTERVAL);
+        }
+    }
+}
+
+/// [`DataPlane::inner`]'s guard: republishes the configuration to the crypto workers when the
+/// caller is done changing it.
+struct InnerGuard<'a>(tokio::sync::MutexGuard<'a, CoreState>);
+
+impl core::ops::Deref for InnerGuard<'_> {
+    type Target = crate::DataPlane;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.sync
+    }
+}
+
+impl DerefMut for InnerGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.sync
+    }
+}
+
+impl Drop for InnerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.publish();
+    }
 }
 
 /// State that must be held during async polling.
@@ -330,6 +440,8 @@ struct PollState {
     from_overlay: Rx<FromOverlay>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: Rx<FromUnderlay>,
+    /// Packets crypto workers couldn't encrypt, to send through the WireGuard endpoint.
+    seal_fallback: Rx<crypto::Fallback>,
 }
 
 impl DataPlane {
@@ -341,9 +453,29 @@ impl DataPlane {
     /// The second and third elements of the return tuple are output queues for disco and
     /// STUN messages, respectively. The fourth element represents the set of peers with recent
     /// outgoing traffic, as tracked by the dataplane.
+    ///
+    /// Uses the default [`CryptoConfig`]; see [`Self::with_crypto`].
     pub fn new(
         my_key: NodeKeyPair,
         metrics: Registered<crate::DataplaneMetrics>,
+    ) -> (
+        Self,
+        Rx<DiscoBatch>,
+        Rx<StunBatch>,
+        watch::Receiver<ActivePeers>,
+    ) {
+        Self::with_crypto(my_key, metrics, CryptoConfig::default())
+    }
+
+    /// [`Self::new`], with crypto workers configured by `crypto`.
+    ///
+    /// With workers, WireGuard data on established sessions is encrypted and decrypted on
+    /// dedicated threads, so the dataplane task is no longer limited to one core's worth of
+    /// cipher throughput. See [`CryptoConfig`].
+    pub fn with_crypto(
+        my_key: NodeKeyPair,
+        metrics: Registered<crate::DataplaneMetrics>,
+        crypto: CryptoConfig,
     ) -> (
         Self,
         Rx<DiscoBatch>,
@@ -368,7 +500,39 @@ impl DataPlane {
         let (stun_tx, stun_rx) = mpsc::unbounded_channel();
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
-        let sync = crate::DataPlane::new(my_key, metrics);
+        let (fallback_tx, fallback_rx) = mpsc::unbounded_channel();
+        let doorbell = Arc::new(tokio::sync::Notify::new());
+        let worker_metrics = metrics.registry().clone();
+        let mut sync = crate::DataPlane::new(my_key, metrics);
+        // Follow tokio's clock, so tests can pause and advance it. Unpaused, it's the system's.
+        sync.set_clock(|| Instant::now().into_std());
+        sync.wireguard.set_doorbell_waker({
+            let doorbell = doorbell.clone();
+            move || doorbell.notify_one()
+        });
+
+        let mut core = CoreState {
+            sync,
+            stun_out: stun_tx,
+            disco_out: disco_tx,
+            peer_activity_out: peer_tx,
+            overlay_transports: Default::default(),
+            underlay_transports: Default::default(),
+            crypto: None,
+            stats_flush_at: None,
+            deliver_buf: HashMap::new(),
+        };
+        let pool = (crypto.workers > 0).then(|| {
+            crypto::Pool::new(
+                &crypto,
+                core.sync.hot(),
+                core.snapshot(),
+                fallback_tx,
+                &worker_metrics,
+                &queues,
+            )
+        });
+        core.crypto = pool.as_ref().map(|p| p.shared.clone());
 
         let dp = Self {
             underlay_down,
@@ -382,19 +546,15 @@ impl DataPlane {
             next_underlay_transport: Default::default(),
 
             transports_changed: tokio::sync::Notify::new(),
+            doorbell,
+            crypto: pool,
 
-            core_state: Mutex::new(CoreState {
-                sync,
-                stun_out: stun_tx,
-                disco_out: disco_tx,
-                peer_activity_out: peer_tx,
-                overlay_transports: Default::default(),
-                underlay_transports: Default::default(),
-            }),
+            core_state: Mutex::new(core),
 
             poll_state: Mutex::new(PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
+                seal_fallback: fallback_rx,
             }),
         };
 
@@ -425,6 +585,7 @@ impl DataPlane {
                 budget: budget.clone(),
             };
             rest.underlay_transports.insert(id, queue);
+            rest.publish();
         }
 
         self.transports_changed.notify_waiters();
@@ -449,6 +610,7 @@ impl DataPlane {
         {
             let mut rest = self.core_state.lock().await;
             rest.overlay_transports.insert(id, tx);
+            rest.publish();
         }
 
         self.transports_changed.notify_waiters();
@@ -511,6 +673,10 @@ impl DataPlane {
             UnderlayUp(FromUnderlay),
             TransportsChanged,
             Event,
+            Doorbell,
+            SealFallback(crypto::Fallback),
+            CryptoSpace,
+            StatsFlush,
         }
 
         // process in two phases:
@@ -527,12 +693,13 @@ impl DataPlane {
         let m = &*self.steps;
         let start = Instant::now();
         let mut laps = Laps(start);
+        let pool = self.crypto.as_ref().map(|p| &*p.shared);
 
         let select_result = {
-            let next_event = {
+            let (next_event, stats_flush_at) = {
                 let state = self.core_state.lock().await;
                 laps.lap(&m.lock_core_ns);
-                state.sync.next_event()
+                (state.sync.next_event(), state.stats_flush_at)
             };
             laps.lap(&m.process_ns);
 
@@ -542,19 +709,38 @@ impl DataPlane {
             let PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
+                seal_fallback,
             } = &mut *poll_state;
 
             self.queues.overlay_down_batches.set(overlay_down.len());
 
+            // With crypto workers, a full ring or tx queue stops this step taking more input of
+            // that kind, so it backs up into the queues (and sockets) behind them.
+            let (rx_room, tx_room) = pool.map_or((true, true), crypto::Shared::rooms);
+            if !rx_room {
+                m.steps_ring_full.inc();
+            }
+            if !tx_room {
+                m.steps_tx_full.inc();
+            }
+
             tokio::select! {
-                overlay_pkts = overlay_down.recv() => {
-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
+                overlay_pkts = overlay_down.recv(), if tx_room => {
+                    let (overlay_id, mut overlay_pkts) = overlay_pkts.unwrap();
+                    // Give the workers chunks: take whatever else is already waiting.
+                    if pool.is_some() {
+                        while overlay_pkts.len() < OVERLAY_COALESCE_PKTS
+                            && let Ok((_, more)) = overlay_down.try_recv()
+                        {
+                            overlay_pkts.extend(more);
+                        }
+                    }
                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
 
                     SelectResult::OverlayDown((overlay_id, overlay_pkts))
                 }
 
-                underlay_pkts = underlay_up.recv() => {
+                underlay_pkts = underlay_up.recv(), if rx_room => {
                     let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
                     self.ingress.release(underlay_pkts.len());
                     tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
@@ -573,6 +759,26 @@ impl DataPlane {
 
                     SelectResult::Event
                 }
+
+                _ = self.doorbell.notified() => {
+                    tracing::trace!("doorbell");
+
+                    SelectResult::Doorbell
+                }
+
+                Some(fallback) = seal_fallback.recv() => {
+                    tracing::trace!(peer = ?fallback.0, n_packets = fallback.1.len(), "seal fallback");
+
+                    SelectResult::SealFallback(fallback)
+                }
+
+                _ = option_notified(pool.map(|p| &p.space)), if !(rx_room && tx_room) => {
+                    tracing::trace!("crypto queues have room");
+
+                    SelectResult::CryptoSpace
+                }
+
+                _ = option_sleep_until(stats_flush_at) => SelectResult::StatsFlush,
             }
         };
         laps.lap(&m.idle_ns);
@@ -592,6 +798,10 @@ impl DataPlane {
             }
             SelectResult::Event => m.steps_event.inc(),
             SelectResult::TransportsChanged => m.steps_transports_changed.inc(),
+            SelectResult::Doorbell => m.steps_doorbell.inc(),
+            SelectResult::SealFallback(_) => m.steps_seal_fallback.inc(),
+            SelectResult::CryptoSpace => m.steps_crypto_space.inc(),
+            SelectResult::StatsFlush => m.steps_stats_flush.inc(),
         }
 
         // Drops happen in the underlays' tasks, which can't reach the metrics; collect them here.
@@ -607,19 +817,42 @@ impl DataPlane {
         let mut possible_gc = false;
 
         let (to_peers, to_local) = match select_result {
-            SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
-                let OutboundResult { to_peers, loopback } =
-                    core.sync.process_outbound(overlay_down);
+            SelectResult::OverlayDown((_overlay_id, overlay_down)) => match pool {
+                None => {
+                    let OutboundResult { to_peers, loopback } =
+                        core.sync.process_outbound(overlay_down);
 
-                (Some(to_peers), Some(loopback))
-            }
+                    (Some(to_peers), Some(loopback))
+                }
+                Some(pool) => {
+                    let (OutboundResult { to_peers, loopback }, fast) =
+                        core.sync.process_outbound_split(overlay_down);
+                    if !fast.is_empty() {
+                        pool.dispatch_seal(fast, core.sync.now());
+                        core.crypto_used();
+                    }
+
+                    (Some(to_peers), Some(loopback))
+                }
+            },
             SelectResult::UnderlayUp((underlay_id, ep, pkts)) => {
-                let InboundResult {
-                    to_local,
-                    to_peers,
-                    disco,
-                    stun,
-                } = core.sync.process_inbound_from(&ep, pkts);
+                let (to_local, to_peers, disco, stun) = match pool {
+                    None => {
+                        let InboundResult {
+                            to_local,
+                            to_peers,
+                            disco,
+                            stun,
+                        } = core.sync.process_inbound_from(&ep, pkts);
+                        (Some(to_local), to_peers, disco, stun)
+                    }
+                    Some(pool) => {
+                        let (to_peers, disco, stun) =
+                            inbound_parallel(&mut core, pool, m, &ep, pkts).await;
+                        // Delivered through the ring.
+                        (None, to_peers, disco, stun)
+                    }
+                };
 
                 if !disco.is_empty()
                     && core
@@ -634,7 +867,7 @@ impl DataPlane {
                     tracing::warn!("stun packets dropped: no receiver");
                 }
 
-                (Some(to_peers), Some(to_local))
+                (Some(to_peers), to_local)
             }
             SelectResult::Event => {
                 let to_peers = core.sync.process_events();
@@ -642,8 +875,20 @@ impl DataPlane {
 
                 (Some(to_peers), None)
             }
-            SelectResult::TransportsChanged => (None, None),
+            SelectResult::Doorbell => (Some(core.sync.process_doorbells()), None),
+            SelectResult::SealFallback((peer, packets)) => {
+                (Some(core.sync.send_fallback(peer, packets)), None)
+            }
+            SelectResult::TransportsChanged
+            | SelectResult::CryptoSpace
+            | SelectResult::StatsFlush => (None, None),
         };
+
+        // The workers' WireGuard counts accumulate in the endpoint; collect them now and then.
+        if core.stats_flush_at.is_some_and(|at| at <= Instant::now()) {
+            core.stats_flush_at = None;
+            core.sync.record_tunnel_stats();
+        }
 
         if possible_gc || core.sync.active_peers.len() != active_peer_count {
             // only consider membership in the map for whether the peer should be considered
@@ -690,9 +935,53 @@ impl DataPlane {
     ///
     /// The returned value is a mutex guard, so limit how long it's held.
     pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
-        let core = self.core_state.lock().await;
-        tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
+        InnerGuard(self.core_state.lock().await)
     }
+}
+
+/// Process a batch from an underlay transport with crypto workers: fast-path runs go to the
+/// workers, slow-path runs are processed here, and each takes the next ring slot so data is
+/// delivered in arrival order. Returns packets for underlay transports, and disco and STUN.
+async fn inbound_parallel(
+    core: &mut CoreState,
+    pool: &crypto::Shared,
+    m: &StepMetrics,
+    ep: &DynEndpoint,
+    packets: Vec<PacketMut>,
+) -> (
+    underlay_router::outbound::Result,
+    Vec<PacketMut>,
+    Vec<PacketMut>,
+) {
+    let (wireguard, disco, stun) = core.sync.classify_inbound(crate::is_derp(ep), packets);
+    let mut to_peers = HashMap::new();
+    let mut used = false;
+    let now = core.sync.now();
+    for run in core.sync.split_fast(wireguard) {
+        let n = match &run {
+            WgRun::Fast(_, packets) | WgRun::Slow(packets) => packets.len(),
+        };
+        // Only waits if every slot is taken: the step checked there was room for packets.
+        let (ticket, waited) = pool.reserve(n).await;
+        if waited {
+            m.ring_slot_waits.inc();
+        }
+        match run {
+            WgRun::Fast(key, packets) => {
+                pool.dispatch_open(ticket, key, packets, now);
+                used = true;
+            }
+            WgRun::Slow(packets) => {
+                let (to_local, more) = core.sync.recv_slow(packets);
+                merge_underlay(&mut to_peers, more);
+                pool.complete_local(ticket, to_local, n, &mut core.deliver_buf);
+            }
+        }
+    }
+    if used {
+        core.crypto_used();
+    }
+    (to_peers, disco, stun)
 }
 
 // A transport whose receiver has gone away (e.g. its owning actor stopped) is removed, so its
@@ -710,6 +999,7 @@ async fn write_to_overlay(
             if queue.send(packets).is_err() {
                 tracing::warn!(overlay_id = ?id, "overlay transport closed, removing");
                 slf.overlay_transports.remove(&id);
+                slf.publish();
             }
         }
     }
@@ -729,6 +1019,7 @@ async fn write_to_underlay(slf: &mut CoreState, packets: underlay_router::outbou
             Err(()) => {
                 tracing::warn!(underlay_id = ?tid, "underlay transport closed, removing");
                 slf.underlay_transports.remove(&tid);
+                slf.publish();
             }
         }
     }
@@ -740,6 +1031,26 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
         None => core::future::pending().await,
     }
 }
+
+async fn option_notified(notify: Option<&tokio::sync::Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => core::future::pending().await,
+    }
+}
+
+/// Add `more` to the packets in `into`.
+fn merge_underlay(
+    into: &mut underlay_router::outbound::Result,
+    more: underlay_router::outbound::Result,
+) {
+    for (key, packets) in more {
+        into.entry(key).or_default().extend(packets);
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests;
 
 #[cfg(test)]
 mod tests {

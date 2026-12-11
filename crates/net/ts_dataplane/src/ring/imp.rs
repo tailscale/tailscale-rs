@@ -65,6 +65,13 @@ pub(crate) struct Ticket {
     pkts: usize,
 }
 
+impl Ticket {
+    /// The packets reserved with this ticket.
+    pub(crate) fn pkts(&self) -> usize {
+        self.pkts
+    }
+}
+
 impl<T> core::fmt::Debug for ReleaseRing<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ReleaseRing")
@@ -109,16 +116,34 @@ impl<T> ReleaseRing<T> {
         self.pkts.load(Ordering::Relaxed)
     }
 
+    /// Whether [`Self::try_reserve_slot`] would succeed now.
+    pub(crate) fn has_slot(&self) -> bool {
+        self.chunks() < self.slots.len()
+    }
+
     /// Whether [`Self::try_reserve`] would succeed now.
     pub(crate) fn has_room(&self) -> bool {
         self.pkts() < self.pkt_limit && self.chunks() < self.slots.len()
     }
 
     /// Reserve the next slot for a chunk of `pkts` packets, or `None` if the ring is full.
+    ///
+    /// The dataplane checks [`Self::has_room`] before taking a batch, then reserves each chunk
+    /// with [`Self::try_reserve_slot`]; this is the two together, for tests.
+    #[cfg(test)]
     pub(crate) fn try_reserve(&self, pkts: usize) -> Option<Ticket> {
         if self.pkts() >= self.pkt_limit {
             return None;
         }
+        self.try_reserve_slot(pkts)
+    }
+
+    /// Reserve the next slot for a chunk of `pkts` packets whatever the packet limit, or `None`
+    /// if every slot is taken.
+    ///
+    /// For the rest of a batch whose first chunk [`Self::try_reserve`] admitted: once a producer
+    /// has taken a batch off its input, it has to put all of it somewhere.
+    pub(crate) fn try_reserve_slot(&self, pkts: usize) -> Option<Ticket> {
         let mut tail = self.tail.load(Ordering::Relaxed);
         loop {
             // Acquire pairs with the drainer's release of `head`: the slot it freed has been
