@@ -9,6 +9,9 @@
 //!
 //! The [`raw_cipher`] benches call the same AEAD directly on plain buffers at the same sizes, so
 //! the per-call overhead of the endpoint is the `Endpoint` result minus the raw cipher result.
+//!
+//! The [`hot`] benches run the same workloads through the fast path (`Endpoint::hot`), on one
+//! thread, to show the cost of its per-chunk key lookup, `Arc` handling and replay-window lock.
 
 use std::{collections::HashMap, time::Instant};
 
@@ -114,6 +117,45 @@ fn decrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
             debug_assert_eq!(out.to_local[&PEER].len(), BATCH);
             out
         });
+}
+
+/// The fast path: a published key looked up per chunk, then sealed or opened with `&self`.
+mod hot {
+    use divan::{Bencher, counter::BytesCount};
+
+    use super::{PEER, Pair, SIZES, batch, take_one_peer};
+
+    #[divan::bench(args = SIZES, consts = [1, 64])]
+    fn encrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
+        let Pair { a, now, .. } = Pair::new();
+        let hot = a.hot();
+
+        bencher
+            .counter(BytesCount::new(size * BATCH))
+            .with_inputs(|| batch(size, BATCH))
+            .bench_local_values(|mut packets| {
+                let peer = hot.peer(PEER).unwrap();
+                hot.seal_chunk(&peer, now, &mut packets).unwrap();
+                packets
+            });
+    }
+
+    #[divan::bench(args = SIZES, consts = [1, 64])]
+    fn decrypt<const BATCH: usize>(bencher: Bencher, size: usize) {
+        let Pair { mut a, b, now } = Pair::new();
+        let hot = b.hot();
+
+        // As for the endpoint bench, inputs are consumed in order so the window never rejects.
+        bencher
+            .counter(BytesCount::new(size * BATCH))
+            .with_inputs(|| take_one_peer(a.send(now, [(PEER, batch(size, BATCH))]).to_peers))
+            .bench_local_values(|mut packets| {
+                let key = hot.lookup_packet(packets[0].as_ref()).unwrap();
+                let results = hot.open_chunk(&key, now, &mut packets);
+                debug_assert!(results.iter().all(Result::is_ok));
+                (packets, results)
+            });
+    }
 }
 
 /// The AEAD that [`Endpoint`] uses for transport data, called directly with no header handling
