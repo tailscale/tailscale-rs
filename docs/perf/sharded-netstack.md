@@ -13,6 +13,22 @@ This is a prototype. Nothing here is bound by API compatibility: `ts_netstack_sm
 
 ## Proposal
 
+- **All hot-path work runs on dedicated OS threads, never on tokio.** In the end state, a
+  packet only touches threads we own between the NIC and the app's stream:
+  - receive threads, one per socket in an `SO_REUSEPORT` group (see [Receive
+    threads](#receive-threads));
+  - the crypto workers, which carry the netstack shards, sealing and the release drain.
+
+  Tokio keeps:
+  - the app's futures. Only `Waker`s and byte rings cross the boundary.
+  - the control plane;
+  - the slow path: handshakes, disco, DERP, path discovery and session timers.
+
+  The reason is measured. Disabling tokio's LIFO slot on tsperf's runtime gave +16% (rig runs
+  `20261211T181633Z` → `181424Z`, 21.1 → 24.5 Gbit/s). With the slot on, the dataplane task was
+  runnable but unpolled for 36–42% of wall time, behind the netstack's long polls. We can't
+  change that setting on the caller's runtime, so the hot path mustn't depend on how the
+  caller's tokio schedules work. Cache affinity and blocking syscalls point the same way.
 - **The netstack becomes N shards. Each is a `netcore::Netstack` (its own smoltcp `Interface` and
   `SocketSet`), owned by one crypto worker thread.** The worker runs its shard and its crypto jobs
   in one loop. Transmit runs to completion on that thread: smoltcp builds a batch, the worker seals
@@ -47,8 +63,8 @@ This is a prototype. Nothing here is bound by API compatibility: `ts_netstack_sm
   measurement that justifies it. Upstreaming is decided later.
 - **Migration is in measurable steps** (see [Migration plan](#migration-plan)): the ring API on
   today's single netstack task, then 1 shard fed directly by the dataplane, then N shards, then
-  shards fused into the crypto workers (the end state), then the smoltcp patches. Each step has an
-  A/B knob.
+  shards fused into the crypto workers (the end state), then the smoltcp patches. Receive threads
+  (step R) land in parallel with these. Each step has an A/B knob.
 - **Expected outcome:** netstack cost at 25 Gbit/s full duplex of about **1.2–1.4 cores spread over
   8 shards**, against 1.5 cores for one core's worth of work today (which can't go above one core).
   A single TCP flow tops out at about 8–10 Gbit/s (one core of AEAD for its send side), which is
@@ -60,8 +76,10 @@ This is a prototype. Nothing here is bound by API compatibility: `ts_netstack_sm
 
 | Question | Decision | Rejected, and why |
 |---|---|---|
+| Where hot-path work runs | Dedicated OS threads: receive threads and crypto workers. Tokio only for app futures, control and the slow path | **Tokio tasks:** their scheduling depends on the caller's runtime (the LIFO slot cost 16% on the rig), work stealing breaks cache affinity, and the hot path would share run queues with app tasks. |
+| Receive | One thread per socket, each with its own socket in an `SO_REUSEPORT` group. Classify and dispatch decrypts directly | **Several threads on one socket:** they contend on the socket's queue lock, and their batches interleave out of arrival order, which inner TCP sees as reordering. **Reader tasks feeding the dataplane task (today):** a tokio hop and a lock for every batch. |
 | Where shards run | On the crypto worker threads (fused) | **Tokio tasks:** work stealing breaks cache affinity, the blocking `sendmmsg`/`poll` of run-to-completion tx can't run there, and shards would share run queues with app tasks. **Dedicated shard threads as the end state:** every tx batch is handed to another core, plus a wake, and 2N busy threads don't fit 16 vCPUs. Their one advantage, a single-flow send rate above one core of AEAD, isn't needed (see [Single-flow rate](#single-flow-rate)). Dedicated threads remain only as an optional intermediate step (step 3). |
-| Worker and shard count | Shards = crypto workers = half the CPUs (0 below 4 CPUs), overridable with `TS_RS_BENCH_CRYPTO_WORKERS` | **The old cap of 4** (`CryptoConfig::MAX_DEFAULT_WORKERS`, now removed): too few for fused shards at 25G. **More shards than workers:** a hand-off again. **Fewer shards than workers:** caps hot flows at one netstack core per shard. |
+| Worker and shard count | Shards = crypto workers = half the CPUs (at least 1), overridable with `TS_RS_BENCH_CRYPTO_WORKERS` | **The old cap of 4** (`CryptoConfig::MAX_DEFAULT_WORKERS`, now removed): too few for fused shards at 25G. **More shards than workers:** a hand-off again. **Fewer shards than workers:** caps hot flows at one netstack core per shard. |
 | Flow → shard | Symmetric 5-tuple hash for TCP. Everything else to shard 0 | **Per-flow steering table** (a concurrent map of 5-tuple → shard): a lookup per rx packet, and table state to keep consistent across shards for no gain over the hash. **Hash of the local port only, for TCP:** a listener's connections would all land on one shard. |
 | Choosing the shard for connects | Pick the least loaded shard, then search for a port that hashes to it (about N probes) | **Pick any free port and accept the shard it hashes to:** random placement, so 32 flows over 8 shards often put 7–8 on one shard. |
 | Listeners | Replicate on all shards, with one merged accept queue | **One listening shard that hands accepted sockets to others:** smoltcp sockets can't move between `Interface`s with their state intact. |
@@ -210,13 +228,15 @@ transmitted packets are carved from 64 KiB buffers. See "Netstack wins" in
   `park_timeout(poll_at - now)` using `Netstack::poll_at` (`netcore/mod.rs:125`). Shards read the
   clock once per pass, through the injected `Clock` (`lib.rs:39`), so tests can supply their own.
 - **Worker count.** Done: `CryptoConfig::workers_for` no longer caps the default at 4: 0 below
-  4 CPUs, otherwise `cpus / 2`. `TS_RS_BENCH_CRYPTO_WORKERS`
-  (`ts_runtime/src/bench_settings.rs:45`) overrides it, as now. On large hosts this means many
-  shards; the costs that grow with N (listener replicas, broadcast control, the connect port
-  search) are covered in [Risks](#risks).
-- **Small machines.** With `CryptoConfig::workers == 0` (fewer than 4 CPUs) there are no worker
-  threads. The netstack then runs as a single shard on a tokio task, as today but with the ring
-  API (migration step 1). That stays the fallback, and it is also the A/B baseline.
+  4 CPUs, otherwise `cpus / 2`. In the end state the minimum is 1 (see Small machines).
+  `TS_RS_BENCH_CRYPTO_WORKERS` (`ts_runtime/src/bench_settings.rs:45`) overrides it, as now. On
+  large hosts this means many shards; the costs that grow with N (listener replicas, broadcast
+  control, the connect port search) are covered in [Risks](#risks).
+- **Small machines.** Today, with `CryptoConfig::workers == 0` (fewer than 4 CPUs), there are
+  no worker threads and the netstack runs on a tokio task. In the end state the default is at
+  least 1 worker, carrying shard 0 and all the crypto, so small machines keep the hot path off
+  tokio too. The tokio-task netstack remains only as the A/B baseline while migrating (knob
+  value 0 in steps 1, 2 and R). It's removed once step 4 lands.
 
 ### Single-flow rate
 
@@ -229,6 +249,46 @@ Dedicated shard threads would lift that cap to the netstack limit (about 35–45
 at the cost of a tx hand-off per batch and N more busy threads. They are not an end state. Step 3
 may still run shards on dedicated threads before fusing them, if it's easier to bring up and
 measure N shards that way; its knob is removed after step 4.
+
+### Receive threads
+
+- **One OS thread per socket, each with its own socket.** The sockets form an `SO_REUSEPORT`
+  group on the underlay port, one group per address family. They replace today's tokio reader
+  tasks (`direct.rs`, `udp_rx`). Each thread loops:
+  1. a blocking `recvmmsg` with GRO;
+  2. reserve ring slots;
+  3. classify;
+  4. dispatch decrypt chunks to the workers (`dispatch_open`).
+
+  It waits in `epoll` on its socket and an `eventfd`, so shutdown and socket rebinds (netmon
+  changes) can wake it.
+- **The dataplane task leaves the fast path.** Today every received batch goes through the
+  dataplane task, which classifies it under `core_state`, a `tokio::sync::Mutex` (`async_tokio.rs`
+  `step` → `inbound_parallel`), before dispatching. The receive thread classifies with a lock-free
+  read view of peers and sessions instead, which the control path publishes. It's the same
+  mechanism as the outbound routing `Snapshot` (see [Shared state](#shared-state)). Anything that
+  isn't data for an established session goes to the dataplane task over a channel: handshakes,
+  cookie replies, disco and unknown senders. That task stays the slow path.
+- **Backpressure.** When the ring's in-flight budget is full, the thread stops reading, and the
+  kernel socket buffer absorbs the burst. Today's readers do the same with ingress reservations.
+- **Order.** The kernel picks a socket in the group by hashing the 4-tuple, so all of an underlay
+  flow's packets arrive on one socket, in order, on one thread. The release ring keeps that order
+  through decryption.
+- **Sending.** The sockets in a group share the local address and port. A worker can therefore
+  send to a peer from any of them, and the 4-tuple the peer sees doesn't change. Workers keep
+  their own `UnderlaySinkWriter`s.
+- **Count.** `TS_RS_BENCH_UDP_RX_THREADS`, 1 per address family by default for now. More threads
+  only help with several underlay flows: many peers, or several underlay flows per peer (out of
+  scope for now). One peer's single flow always lands on one socket, as it lands on one NIC rx
+  queue.
+- **Cost.** Today's reader is 0.37–0.39 cores per host at about 12.3 Gbit/s received (466d6a4,
+  85% of it kernel). One thread should therefore carry about 20–25 Gbit/s before its queueing
+  delay matters. That's about where the single underlay flow's softirq core and AWS's per-flow
+  limit also start to bind.
+- **Later:** steer each socket's thread to its NIC queue's CPU (`SO_INCOMING_CPU` or a
+  reuseport BPF program).
+- **Who can join the group.** Linux only lets sockets with the same effective UID join a
+  reuseport group, so another user can't bind into it and take our traffic.
 
 ## Flow → shard mapping
 
@@ -313,7 +373,8 @@ choices in this design that could block it, and what keeps them open:
 
 ### Rx path, end to end
 
-1. The rx thread reads a GRO batch, reserves ring slots and dispatches chunks (unchanged).
+1. A receive thread reads a GRO batch, reserves ring slots, classifies it and dispatches chunks
+   itself, without going through the dataplane task (see [Receive threads](#receive-threads)).
 2. A worker runs `open_chunk` and the inbound policy (unchanged). The new part: it groups the
    surviving packets by `shard_of`, and the `RxChunk` slot holds `[(shard, Vec<PacketMut>)]` for
    the netstack's transport (other overlay transports, such as `raw_overlay`, are unchanged).
@@ -556,7 +617,7 @@ the shards accept them without waiting on the `done` replies.
 
 | Queue | Bound | When full |
 |---|---|---|
-| Shard rx queue | Packets count against the ring's in-flight budget (`ring_packets`) until the shard **takes** them, not when the drain releases them | `Shared::rooms()` (`crypto.rs:420-431`) reports no room, so the rx thread stops taking underlay batches, and the kernel socket buffer absorbs the burst. Lossless inside our process, but see below. |
+| Shard rx queue | Packets count against the ring's in-flight budget (`ring_packets`) until the shard **takes** them, not when the drain releases them | `Shared::rooms()` (`crypto.rs:420-431`) reports no room, so the receive threads stop reading their sockets, and the kernel socket buffers absorb the burst. Lossless inside our process, but see below. |
 | Stream `tx` ring | Phase A: `tcp_buffer_size / 4`. Phase B: smoltcp's tx buffer | The app's `send` returns `Pending` |
 | Stream `rx` ring | Phase A: `tcp_buffer_size / 4`. Phase B: smoltcp's rx buffer | The shard leaves data in smoltcp, whose advertised window shrinks. This is TCP flow control, as now. |
 | Shard tx (fused) | 64 packets per pass | The worker's `sendmmsg` blocks on `EAGAIN` (`poll` for writable, as now). That shard stops for the duration, which is correct, because the link is full. |
@@ -572,7 +633,7 @@ the real path, which should bring srtt down from 10 ms. If the kernel send buffe
 hold a standing queue, bounding `SO_SNDBUF` is the remaining knob.
 
 **A hot shard pauses everyone.** If one shard is CPU-bound, its rx queue grows to the shared
-budget and the rx thread pauses for every flow. That is head-of-line blocking across shards. It
+budget and the receive threads pause for every flow. That is head-of-line blocking across shards. It
 is the policy for now: benchmarks use enough flows per shard (`-P 32` and up at N = 8) that the
 imbalance is small, and the per-shard depth and budget-full metrics show how often it happens.
 
@@ -740,15 +801,16 @@ step 3) per-shard imbalance and segments per ACK.
 | 0 | `ts_flowhash`: symmetric hash, IPv6 extension headers. `flow_worker` uses it | none (behaviour-neutral) | Same Gbit/s. `fast tx=100%` | No change. Fixes the extension header gap. |
 | 1 | **Ring API on today's single netstack task.** `StreamShared`, dirty list, readers set. Data commands removed. Control path unchanged | `TS_RS_BENCH_NETSTACK_API=cmd\|ring` | `ns` task busy % and mean poll, the wrapper's share of the profile, allocations per second | Netstack cycles −25–35%, the busy share drops from 78% |
 | 2 | **One shard on its own thread.** Fed by `ShardedOverlay::deliver` from the drain, tx straight into `dispatch_seal` with a budget-aware `ShardDevice`. Both relays and both pipes deleted | `TS_RS_BENCH_NETSTACK_SHARDS=0\|1` (0 = tokio task) | `ns_tx`/`ns_rx` peaks (should be gone), srtt, `rcvbuf` drops | srtt drops sharply. Throughput is at the one-core netstack limit (about 28–35G total) |
+| R | **Receive threads.** One thread per socket in an `SO_REUSEPORT` group, classification from a lock-free view, dispatch straight to the workers. The dataplane task only sees the slow path. Independent of steps 1–4, so it can land in parallel | `TS_RS_BENCH_UDP_RX_THREADS=0\|N` (0 = today's tokio reader tasks) | Dataplane task poll and wait share, receive thread busy %, srtt, `rcvbuf` drops, and a multi-peer run to check spreading | The dataplane task drops off the per-packet path. srtt and `rcvbuf` drops fall further |
 | 3 | **N shards.** `PortTable`, connect shard choice, replicated listeners, broadcast control, per-shard metrics including sojourn time. May run on dedicated threads with tx to worker `shard % workers`, if that's simpler to bring up | `TS_RS_BENCH_NETSTACK_SHARDS=N` | Scaling at N = 1/2/4/8, shard imbalance, budget-full time per shard, tsperf `-P 1/8/32/128`, connection-churn rate | Netstack no longer the limit. Crypto workers become it |
 | 4 | **Fuse shards into crypto workers** (the end state). Run-to-completion tx. Default worker count becomes `cpus / 2` | `TS_RS_BENCH_NETSTACK_FUSED=0\|1` (removed once fused wins), `TS_RS_BENCH_CRYPTO_WORKERS` | Gbit/s per busy vCPU, `seal_pkts/seal_chunks` (should be about 64), per-worker busy, `-P 1` rate | Fewer cores than step 3 for the same throughput. `-P 1` at 8–10 Gbit/s |
 | 5 | **smoltcp patches**, each separately: Phase B, listener buffers on SYN, reassembly hook, changed-socket reporting (see [smoltcp patches](#smoltcp-patches)) | one knob each where behaviour changes, e.g. `TS_RS_BENCH_NETSTACK_SHARED_BUF=0\|1` | The measurement listed for each patch | Phase B: one copy fewer in each direction. The rest: memory, correctness, and scan time |
 | 6 | **Retransmit fixes** from [smoltcp-issues.md](smoltcp-issues.md) (CUBIC stretch-ACK credit, window right edge) | per fix | Retransmits, cwnd, `rcvbuf` drops | Designed there, not here |
 | 7 | **Per-shard queue discipline** (CoDel, then FQ), replacing the global pause with per-flow drops; the shared budget stays as a backstop | `TS_RS_BENCH_NETSTACK_AQM=off\|codel\|fq_codel` | Sojourn p99, srtt, retransmits and `rcvbuf` drops at `-P 4` and `-P 32`, CoDel drop rate | srtt toward the CoDel target. Hot shards no longer stall other shards |
 
-Steps 1 and 2 are each worth having on their own, even if sharding stalled. Step 1 is also the
-form that small machines keep. Step 5's patches don't depend on each other and can land in any
-order after step 4 (Phase B could also land after step 1, on a single shard).
+Steps 1, 2 and R are each worth having on their own, even if sharding stalled. Step 5's patches
+don't depend on each other and can land in any order after step 4 (Phase B could also land after
+step 1, on a single shard).
 
 ### Tests
 
@@ -874,7 +936,8 @@ stages' room.
    1.7) can: larger GSO runs once shards hand 64-packet batches to `seal_chunk`, instead of
    today's 27-packet chunks.
 2. **The single underlay flow.** One 5-tuple means one ENA rx queue, so one CPU's softirq does
-   all of the receive GRO, plus our single rx thread and the serial release drain. At 25G that's
+   all of the receive GRO, plus one receive thread (the 4-tuple hash sends the flow to one socket
+   in the group) and the serial release drain. At 25G that's
    probably about one core in softirq on a CPU we don't control. Pinning workers away from it
    matters. Multiple underlay flows per peer remain out of scope.
 3. **Single-flow rate**: about one core of AEAD for sending, and one shard for TCP. Accepted (see
