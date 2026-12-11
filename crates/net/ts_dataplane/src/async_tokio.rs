@@ -122,6 +122,10 @@ metric_set! {
         /// Packets from underlay transports waiting for the dataplane: the ingress budget's count.
         /// See [`UnderlayTx`].
         pub underlay_ingress_pkts: Gauge,
+        /// How far `underlay_ingress_pkts` is past its limit, which only soft reservations
+        /// ([`UnderlayTx::reserve_soft`]) can take it. The peak is the worst overshoot. Updated
+        /// when packets are admitted over the limit, and as they drain while it's above zero.
+        pub underlay_ingress_over_pkts: Gauge,
         /// Packets waiting to be taken by underlay transports, over all of them: the sum of the
         /// egress budgets' counts. See [`UnderlayRx`].
         pub underlay_egress_pkts: Gauge,
@@ -215,6 +219,8 @@ struct PacketBudget {
     dropped: AtomicUsize,
     /// Mirrors `queued` for export. Shared by every queue of the same kind, so it's their sum.
     depth: Gauge,
+    /// How far `queued` is past `limit`, if this budget takes soft reservations.
+    over: Option<Gauge>,
     /// Wakes [`PacketBudget::reserve`] callers when packets are released.
     room: Notify,
     /// How many callers are waiting in [`PacketBudget::reserve`], so that `release` only touches
@@ -233,12 +239,13 @@ impl core::fmt::Debug for PacketBudget {
 }
 
 impl PacketBudget {
-    fn new(limit: Arc<AtomicUsize>, depth: Gauge) -> Arc<Self> {
+    fn new(limit: Arc<AtomicUsize>, depth: Gauge, over: Option<Gauge>) -> Arc<Self> {
         Arc::new(Self {
             queued: AtomicUsize::new(0),
             limit,
             dropped: AtomicUsize::new(0),
             depth,
+            over,
             room: Notify::new(),
             waiters: AtomicUsize::new(0),
         })
@@ -308,13 +315,38 @@ impl PacketBudget {
         dropped
     }
 
+    /// Count `n` more packets as queued, past the limit if need be. Returns how many of them are
+    /// past it.
+    fn force_take(&self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let limit = self.limit.load(Ordering::Relaxed);
+        let queued = self.queued.fetch_add(n, Ordering::SeqCst) + n;
+        self.depth.add(n);
+        let over = queued.saturating_sub(limit);
+        if over > 0
+            && let Some(gauge) = &self.over
+        {
+            gauge.set(over);
+        }
+        over.min(n)
+    }
+
     /// Mark `n` packets as received.
     fn release(&self, n: usize) {
         if n == 0 {
             return;
         }
-        self.queued.fetch_sub(n, Ordering::SeqCst);
+        let queued = self.queued.fetch_sub(n, Ordering::SeqCst) - n;
         self.depth.sub(n);
+        // Racing updates can leave the gauge briefly stale, but its peak is exact, and the next
+        // release corrects it.
+        if let Some(gauge) = &self.over
+            && gauge.get() > 0
+        {
+            gauge.set(queued.saturating_sub(self.limit.load(Ordering::Relaxed)));
+        }
         // Every access to `queued` and `waiters` on this path and in `reserve` is SeqCst, so either
         // the waiter's re-check sees the room just made, or this load sees the waiter and wakes it.
         if self.waiters.load(Ordering::SeqCst) > 0 {
@@ -332,7 +364,10 @@ impl PacketBudget {
 ///
 /// A transport either sends with [`UnderlayTx::send`], and packets beyond the bound are dropped
 /// and counted in the `drop_ingress_full` metric (like a full NIC ring), or reserves room first
-/// with [`UnderlayTx::reserve`], and waits for the dataplane instead of dropping.
+/// with [`UnderlayTx::reserve`], and waits for the dataplane instead of dropping. A transport
+/// that can't know how many packets a read returns until it has read them (UDP GRO) reserves
+/// with [`UnderlayTx::reserve_soft`] instead, which bounds how far it can go past the limit
+/// rather than holding it exactly.
 #[derive(Debug, Clone)]
 pub struct UnderlayTx {
     tx: Tx<FromUnderlay>,
@@ -371,13 +406,33 @@ impl UnderlayTx {
             budget: self.budget.clone(),
             n,
             waited,
+            soft: false,
+            over: 0,
         })
+    }
+
+    /// [`UnderlayTx::reserve`], as a soft limit: everything later sent against the reservation
+    /// is admitted, even past its room. For a transport whose reads return an unknown number of
+    /// packets, such as UDP with GRO, where one message holds up to 64 datagrams.
+    ///
+    /// The transport should treat [`IngressReservation::len`] as how many *reads* (messages) it
+    /// may make, each of which returns at least one packet, and send everything they return: none
+    /// of it is dropped. As with `reserve`, a reservation is only granted while the queue is
+    /// under its limit, so the queue can pass its limit by at most what the reads in flight
+    /// return beyond the room they reserved: per transport task, `len()` messages of up to 64
+    /// KiB (or 64 datagrams) each. Packets admitted past the limit are reported by
+    /// [`IngressReservation::over_limit`] and the `underlay_ingress_over_pkts` gauge.
+    pub async fn reserve_soft(&self, max: usize) -> Option<IngressReservation> {
+        let mut r = self.reserve(max).await?;
+        r.soft = true;
+        Some(r)
     }
 
     /// Queue a batch of packets that `reservation` has room for.
     ///
     /// Packets beyond what is left of the reservation are dropped, as [`UnderlayTx::send`] does
-    /// when the dataplane is full. Fails only if the dataplane has gone away.
+    /// when the dataplane is full, unless it's a [soft](UnderlayTx::reserve_soft) reservation,
+    /// which admits them. Fails only if the dataplane has gone away.
     pub fn send_reserved(
         &self,
         reservation: &mut IngressReservation,
@@ -385,9 +440,14 @@ impl UnderlayTx {
     ) -> Result<(), mpsc::error::SendError<FromUnderlay>> {
         let (id, ep, mut pkts) = msg;
         if pkts.len() > reservation.n {
-            let dropped = pkts.len() - reservation.n;
-            pkts.truncate(reservation.n);
-            self.budget.dropped.fetch_add(dropped, Ordering::Relaxed);
+            let extra = pkts.len() - reservation.n;
+            if reservation.soft {
+                reservation.over += self.budget.force_take(extra);
+                reservation.n += extra;
+            } else {
+                pkts.truncate(reservation.n);
+                self.budget.dropped.fetch_add(extra, Ordering::Relaxed);
+            }
         }
         // The budget already counts these packets; hand them over to the queue.
         reservation.n -= pkts.len();
@@ -403,6 +463,10 @@ pub struct IngressReservation {
     budget: Arc<PacketBudget>,
     n: usize,
     waited: bool,
+    /// Taken with [`UnderlayTx::reserve_soft`].
+    soft: bool,
+    /// Packets admitted past the limit.
+    over: usize,
 }
 
 impl IngressReservation {
@@ -416,9 +480,22 @@ impl IngressReservation {
         self.waited
     }
 
-    /// Whether this reservation has no room left.
+    /// Whether this reservation has no room left. A [soft](UnderlayTx::reserve_soft) one still
+    /// admits packets sent against it.
     pub fn is_empty(&self) -> bool {
         self.n == 0
+    }
+
+    /// Whether this is a [soft](UnderlayTx::reserve_soft) reservation.
+    pub fn is_soft(&self) -> bool {
+        self.soft
+    }
+
+    /// How many of the packets sent against this reservation were admitted while the queue was
+    /// past its limit (only a soft reservation does that). Packets beyond the reservation's room
+    /// that still fit under the limit don't count.
+    pub fn over_limit(&self) -> usize {
+        self.over
     }
 
     /// Return all but `n` packets of room to the budget, so that other transports can use it.
@@ -678,6 +755,7 @@ impl DataPlane {
         let ingress = PacketBudget::new(
             Arc::new(DEFAULT_UNDERLAY_INGRESS_LIMIT.into()),
             queues.underlay_ingress_pkts.clone(),
+            Some(queues.underlay_ingress_over_pkts.clone()),
         );
         let underlay_down = UnderlayTx {
             tx: underlay_tx,
@@ -764,6 +842,7 @@ impl DataPlane {
         let budget = PacketBudget::new(
             self.egress_limit.clone(),
             self.queues.underlay_egress_pkts.clone(),
+            None,
         );
 
         {
@@ -1453,6 +1532,79 @@ mod tests {
         drop(dp);
         assert!(waiter.await.unwrap());
         drop(full);
+    }
+
+    /// A soft reservation admits everything sent against it, so the queue can pass its limit by
+    /// what one read returns beyond its room, but no more is granted until the queue drains
+    /// back under the limit, and nothing is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn underlay_ingress_soft_reservations_overshoot_boundedly() {
+        let registry = MetricsRegistry::default();
+        let (dp, _disco, _stun, _active) =
+            DataPlane::new(NodeKeyPair::random(), registry.register());
+        dp.set_underlay_ingress_limit(4);
+        let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+
+        let ep = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let batch = |n: usize| (id, ep.clone(), packets(n));
+        let queued = || dp.ingress.queued.load(Ordering::SeqCst);
+        let over = || depth(&registry, "underlay_ingress_over_pkts");
+        let wait = core::time::Duration::from_millis(10);
+
+        // Room for 2 reads (messages), which return 9 datagrams: all are admitted, 5 past the
+        // limit.
+        let mut r = tx.reserve_soft(2).await.unwrap();
+        assert!(r.is_soft());
+        assert_eq!((r.len(), queued()), (2, 2));
+        tx.send_reserved(&mut r, batch(7)).unwrap();
+        tx.send_reserved(&mut r, batch(2)).unwrap();
+        assert_eq!((queued(), r.over_limit()), (9, 5));
+        drop(r);
+        assert_eq!(queued(), 9);
+        assert_eq!(over(), (5, 5));
+
+        // Over the limit, no reservation of either kind is granted.
+        assert!(
+            tokio::time::timeout(wait, tx.reserve_soft(2))
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(wait, tx.reserve(1)).await.is_err());
+
+        // The dataplane takes the first batch, leaving the queue under the limit.
+        dp.step().await;
+        assert_eq!(queued(), 2);
+        assert_eq!(over(), (0, 5));
+
+        // Granted again. Packets past the reservation's room but under the limit don't count as
+        // over it.
+        let mut r = tx.reserve_soft(1).await.unwrap();
+        assert_eq!((r.len(), queued()), (1, 3));
+        tx.send_reserved(&mut r, batch(2)).unwrap();
+        assert_eq!((queued(), r.over_limit()), (4, 0));
+        drop(r);
+        dp.step().await;
+        dp.step().await;
+        assert_eq!(queued(), 0);
+
+        // Room a read doesn't use is given back, as with `reserve`.
+        let mut r = tx.reserve_soft(3).await.unwrap();
+        r.shrink_to(1);
+        assert_eq!(queued(), 1);
+        tx.send_reserved(&mut r, batch(1)).unwrap();
+        assert_eq!((queued(), r.over_limit()), (1, 0));
+        dp.step().await;
+
+        // A strict reservation still drops what it has no room for.
+        let mut strict = tx.reserve(1).await.unwrap();
+        assert!(!strict.is_soft());
+        tx.send_reserved(&mut strict, batch(3)).unwrap();
+        assert_eq!(queued(), 1);
+        assert_eq!(dp.ingress.dropped.load(Ordering::Relaxed), 2);
+        dp.step().await;
+
+        // Nothing sent against a soft reservation was dropped.
+        assert_eq!(drops(&registry), 2);
     }
 
     /// The phases of each step add up to its wall time, and steps are counted by kind.
