@@ -3,7 +3,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use bytes::Bytes;
 use smoltcp::{
-    iface::SocketHandle,
+    iface::{SocketHandle, SocketSet},
     socket::{AnySocket, tcp},
     wire::IpAddress,
 };
@@ -15,6 +15,24 @@ use crate::netcore::{
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
     },
 };
+
+/// Whether retrying the blocked stream command `cmd` on `handle` would block again, without
+/// running it: a send to a full buffer, or a receive from an empty one on a connection that can
+/// still receive. Mirrors the checks in [`Netstack::process_tcp_stream`].
+pub(crate) fn stream_still_blocked(
+    sockets: &SocketSet<'_>,
+    handle: SocketHandle,
+    cmd: &TcpStreamCommand,
+) -> bool {
+    let sock = sockets.get::<tcp::Socket>(handle);
+    match cmd {
+        TcpStreamCommand::Send { .. } => {
+            sock.may_send() && sock.send_queue() == sock.send_capacity()
+        }
+        TcpStreamCommand::Recv { .. } => sock.may_recv() && sock.recv_queue() == 0,
+        TcpStreamCommand::Connect { .. } | TcpStreamCommand::Close => false,
+    }
+}
 
 /// The ports the netstack picks from for a TCP connect that doesn't ask for one: the IANA
 /// dynamic range, as most OSes use.

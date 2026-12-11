@@ -1,10 +1,6 @@
 #![doc = include_str!("README.md")]
 
-use alloc::{
-    collections::{BTreeMap, VecDeque},
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::{
     net::IpAddr,
     pin::Pin,
@@ -51,7 +47,9 @@ pub struct Netstack {
 
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
-    blocked_commands: VecDeque<Request>,
+    blocked_commands: Vec<Request>,
+    /// Scratch space for [`Netstack::pump_blocked_commands`], kept to reuse its allocation.
+    ready_commands: Vec<Request>,
 
     /// Set of TCP socket handles that are expected to close in the future, held onto for
     /// graceful shutdown.
@@ -116,6 +114,7 @@ impl Netstack {
             command_rx: rx,
             config: ns_config,
             blocked_commands: Default::default(),
+            ready_commands: Default::default(),
             pending_tcp_closes: Default::default(),
             next_ephemeral_port: *socket_impl::tcp::EPHEMERAL_PORTS.start(),
             tcp_listeners: Default::default(),
@@ -228,7 +227,7 @@ impl Netstack {
 
         match cmd_resp {
             Response::WouldBlock { command, handle } => {
-                self.blocked_commands.push_back(Request {
+                self.blocked_commands.push(Request {
                     command,
                     handle,
                     resp,
@@ -469,19 +468,28 @@ impl Netstack {
         self.pump_blocked_commands();
     }
 
-    /// Reprocess all blocked socket commands.
+    /// Reprocess the blocked socket commands that may now complete.
     ///
-    /// This is `O(n)` in the number of socket commands in the queue: it attempts to run
-    /// all of them. Any that return [`Command::WouldBlock`] are requeued as normal.
+    /// This is `O(n)` in the number of socket commands in the queue. Commands that a cheap check
+    /// shows would still block (a TCP send to a full buffer, a TCP receive from an empty one) stay
+    /// queued untouched; the rest are run again, and any that return [`Response::WouldBlock`] are
+    /// requeued as normal.
     #[tracing::instrument(skip_all, level = "trace")]
     fn pump_blocked_commands(&mut self) {
-        // NB: we pop_front here and push_back in process_one_cmd: since we're taking len()
-        // elements, we see everything that is currently in the deque exactly once, no matter
-        // how many of them end up still blocked and pushed onto the back.
-        for _ in 0..self.blocked_commands.len() {
-            let cmd = self.blocked_commands.pop_front().unwrap();
+        // Most blocked commands are waiting for socket buffers that haven't changed since the
+        // last pump, and this runs several times per round of I/O: retrying each of them costs
+        // more than the work the pump does.
+        let sockets = &self.socket_set;
+        let mut ready = core::mem::take(&mut self.ready_commands);
+        ready.extend(
+            self.blocked_commands
+                .extract_if(.., |req| !still_blocked(sockets, req)),
+        );
+        // Commands that block again are pushed onto `blocked_commands`, after those that stayed.
+        for cmd in ready.drain(..) {
             self.process_one_cmd(cmd);
         }
+        self.ready_commands = ready;
     }
 
     /// Attempt to send and receive packets on `dev`.
@@ -629,6 +637,22 @@ where
         } else {
             Poll::Pending
         }
+    }
+}
+
+/// Whether a blocked request would certainly block again if it were retried now.
+///
+/// Errs towards `false`: a request it can't judge is retried.
+fn still_blocked(sockets: &smoltcp::iface::SocketSet<'_>, req: &Request) -> bool {
+    // A request whose caller has gone away is retried so that it's dropped.
+    if req.resp.is_disconnected() && !req.complete_if_channel_dropped {
+        return false;
+    }
+    match (&req.command, req.handle) {
+        (Command::TcpStream(cmd), Some(handle)) => {
+            socket_impl::tcp::stream_still_blocked(sockets, handle, cmd)
+        }
+        _ => false,
     }
 }
 
