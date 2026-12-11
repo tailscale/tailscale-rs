@@ -600,6 +600,65 @@ async fn blocked_sink_pushes_back_without_drops() {
     check_no_drops(&p.b);
 }
 
+/// Once a transport's sink is removed, workers queue for the transport again, and let go of
+/// their writers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_sink_is_no_longer_used() {
+    let config = CryptoConfig {
+        workers: 2,
+        ..CryptoConfig::default()
+    };
+    let mut p = pair_with_sinks(config, CryptoConfig::inline(), (true, false)).await;
+    let mut at_b = Delivered::new();
+    let send = |p: &Pair, seqs: core::ops::Range<u32>| {
+        for seq in seqs {
+            p.a.send(vec![packet(A_IP, B_IP, (seq % 3) as usize, seq)]);
+        }
+    };
+    // The first packet waits for the handshake (the endpoint only queues so many).
+    send(&p, 0..1);
+    collect(&mut p.b, &mut at_b, 1).await;
+    send(&p, 1..50);
+    collect(&mut p.b, &mut at_b, 49).await;
+    let via_sink = p.a_to_b.sink_pkts.load(Ordering::Relaxed);
+    assert!(via_sink > 0);
+
+    let sink = |p: &Pair| {
+        p.a.dp
+            .crypto
+            .as_ref()
+            .unwrap()
+            .shared
+            .snapshot
+            .load()
+            .underlay
+            .values()
+            .find_map(|q| q.sink.clone())
+            .unwrap()
+    };
+    let weak = Arc::downgrade(&sink(&p));
+    let a_id =
+        *p.a.dp
+            .core_state
+            .lock()
+            .await
+            .underlay_transports
+            .keys()
+            .next()
+            .unwrap();
+    assert!(p.a.dp.set_underlay_sink(a_id, None).await);
+    send(&p, 50..100);
+    collect(&mut p.b, &mut at_b, 50).await;
+    assert_eq!(p.a_to_b.sink_pkts.load(Ordering::Relaxed), via_sink);
+    for (flow, seqs) in &at_b {
+        let want: Vec<u32> = (0..100).filter(|s| s % 3 == u32::from(*flow)).collect();
+        assert_eq!(*seqs, want, "flow {flow}");
+    }
+    // The workers that sealed since have dropped their writers. With two workers and three
+    // flows, both did.
+    assert_eq!(weak.strong_count(), 0, "writers still held");
+}
+
 /// A worker blocked in a sink gives up when the dataplane is dropped, rather than keeping the
 /// drop (which joins the workers) waiting forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

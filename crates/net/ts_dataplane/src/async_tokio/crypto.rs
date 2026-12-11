@@ -381,6 +381,7 @@ impl Pool {
                     crypto: registry.register(),
                     deliver: HashMap::new(),
                     writers: HashMap::new(),
+                    writers_snapshot: 0,
                 };
                 let handle = thread::Builder::new()
                     .name(format!("ts-crypto-{i}"))
@@ -592,6 +593,8 @@ struct Worker {
     deliver: HashMap<OverlayTransportId, Vec<PacketMut>>,
     /// This worker's writer for each transport's sink, with the sink it came from.
     writers: HashMap<UnderlayTransportId, SinkWriter>,
+    /// The snapshot `writers` was last checked against, by address.
+    writers_snapshot: usize,
 }
 
 impl Worker {
@@ -723,6 +726,7 @@ impl Worker {
                 self.crypto.seal_chunks.inc();
                 self.crypto.seal_pkts.add(n);
                 let snapshot = self.shared.snapshot.load();
+                self.prune_writers(&snapshot);
                 let out = route_to_underlay(
                     &snapshot.ur_out,
                     &self.metrics,
@@ -775,6 +779,24 @@ impl Worker {
 }
 
 impl Worker {
+    /// Once the configuration has changed, drop writers for sinks that are gone, so whatever
+    /// they hold (such as sockets) doesn't live as long as the worker.
+    fn prune_writers(&mut self, snapshot: &Arc<Snapshot>) {
+        let at = Arc::as_ptr(snapshot) as usize;
+        if at == self.writers_snapshot || self.writers.is_empty() {
+            self.writers_snapshot = at;
+            return;
+        }
+        self.writers_snapshot = at;
+        self.writers.retain(|id, (sink, _)| {
+            snapshot
+                .underlay
+                .get(id)
+                .and_then(|queue| queue.sink.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, sink))
+        });
+    }
+
     /// Send sealed packets through a transport's sink, with this worker's writer for it.
     fn sink_send(
         &mut self,
