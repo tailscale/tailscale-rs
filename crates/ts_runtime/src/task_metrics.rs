@@ -95,7 +95,6 @@ pub(crate) enum Monitored {
     /// The dataplane task.
     Dataplane,
     /// A direct UDP socket reader.
-    #[allow(dead_code)] // Wired up once the socket readers' rework lands.
     DirectRx,
 }
 

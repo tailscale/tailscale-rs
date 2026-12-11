@@ -54,8 +54,14 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
-    Task, bench_settings::DirectRx, dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon,
+    Task,
+    bench_settings::DirectRx,
+    dataplane::DataplaneActor,
+    disco::SendDisco,
+    env::Env,
+    netmon,
     stunner::StunAddress,
+    task_metrics::{Monitored, monitored},
 };
 
 pub struct DirectActor {
@@ -426,12 +432,16 @@ impl kameo::Actor for DirectActor {
         let rx_settings = crate::bench_settings::direct_rx();
         Task::spawn_link(
             &slf,
-            udp_rx_task(
-                sock4.clone(),
-                tx.clone(),
-                id,
-                rx_settings,
+            monitored(
+                Monitored::DirectRx,
                 env.metrics.register(),
+                udp_rx_task(
+                    sock4.clone(),
+                    tx.clone(),
+                    id,
+                    rx_settings,
+                    env.metrics.register(),
+                ),
             ),
         )
         .await;
@@ -444,12 +454,16 @@ impl kameo::Actor for DirectActor {
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
             Task::spawn_link(
                 &slf,
-                udp_rx_task(
-                    sock6.clone(),
-                    tx.clone(),
-                    id,
-                    rx_settings,
+                monitored(
+                    Monitored::DirectRx,
                     env.metrics.register(),
+                    udp_rx_task(
+                        sock6.clone(),
+                        tx.clone(),
+                        id,
+                        rx_settings,
+                        env.metrics.register(),
+                    ),
                 ),
             )
             .await;
