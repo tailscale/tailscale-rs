@@ -49,6 +49,13 @@ Put changes for the upcoming release here!
   `tsrs_direct_rx_{msgs,gro_msgs,gro_pkts,copied_msgs,slab_allocs,dropped,fallbacks,ingress_over_pkts}`.
   `TS_RS_BENCH_UDP_GRO=0` restores the old reader, and `TS_RS_BENCH_UDP_RX_MSGS` sets the
   messages per call.
+- **Breaking** (ts_netstack_smoltcp): `Config` has a new `verify_rx_checksums` field (default
+  `true`). Turning it off makes the netstack accept received packets without checking their IPv4,
+  TCP, UDP and ICMP checksums, for devices that already guarantee integrity; transmitted packets
+  always get checksums.
+- Changed (ts_runtime): the netstack no longer verifies the checksums of the packets it receives,
+  which WireGuard has already authenticated. That was a second pass over every received byte.
+  `TS_RS_BENCH_VERIFY_RX_CHECKSUMS=1` turns verification back on.
 
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one

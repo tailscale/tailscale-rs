@@ -16,6 +16,8 @@
 //! cargo bench -p ts_runtime --bench netstack_path -- --streams 16 --bidir
 //! ```
 //!
+//! Other netstack settings are the runtime's, including its `TS_RS_BENCH_*` overrides.
+//!
 //! Everything shares one machine, so on a small one the result depends on scheduling: run it
 //! several times, and compare against a baseline run in the same conditions.
 
@@ -213,9 +215,8 @@ impl Node {
             netcore::Config {
                 mtu: args.mtu,
                 tcp_buffer_size: args.tcp_buffer,
-                command_channel_capacity: Some(128),
                 tcp_min_rto: Some(Duration::from_millis(200)),
-                ..Default::default()
+                ..ts_runtime::netstack_io::runtime_config()
             },
             ov_id,
             up,

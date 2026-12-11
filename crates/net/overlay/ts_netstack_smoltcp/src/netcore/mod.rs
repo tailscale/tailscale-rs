@@ -89,6 +89,9 @@ impl Netstack {
             config,
             &mut NoopCapDev::with_caps(|caps| {
                 caps.max_transmission_unit = ns_config.mtu;
+                if !ns_config.verify_rx_checksums {
+                    caps.checksum = tx_only_checksums();
+                }
             }),
             now,
         );
@@ -624,6 +627,19 @@ where
             Poll::Pending
         }
     }
+}
+
+/// Checksum capabilities that fill in every checksum on transmit and check none on receive.
+fn tx_only_checksums() -> smoltcp::phy::ChecksumCapabilities {
+    use smoltcp::phy::Checksum;
+
+    let mut caps = smoltcp::phy::ChecksumCapabilities::default();
+    caps.ipv4 = Checksum::Tx;
+    caps.udp = Checksum::Tx;
+    caps.tcp = Checksum::Tx;
+    caps.icmpv4 = Checksum::Tx;
+    caps.icmpv6 = Checksum::Tx;
+    caps
 }
 
 fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N>) -> bool {

@@ -11,6 +11,7 @@
 //! | `TS_RS_BENCH_TCP_MIN_RTO_MS` | Lower bound on each TCP socket's retransmission timeout, ms (1–60000) | 1000 |
 //! | `TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY` | Netstack command channel capacity (0 = unbounded) | 128 |
 //! | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
+//! | `TS_RS_BENCH_VERIFY_RX_CHECKSUMS` | Whether the netstack verifies the checksums of the packets it receives (1), or trusts WireGuard's authentication (0) | 0 |
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
 //! | `TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS` | Most packets waiting to be sent by each underlay transport; more are dropped (`tsrs_network_drop_egress_full`) | 8192 |
 //! | `TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS` | Most packets waiting for the dataplane from all underlays. Direct UDP stops reading its sockets until there is room (`tsrs_direct_rx_backpressure_*`); DERP drops the excess (`tsrs_network_drop_ingress_full`) | 8192 |
@@ -39,6 +40,7 @@ const TCP_MIN_RTO_MS: &str = "TS_RS_BENCH_TCP_MIN_RTO_MS";
 const COMMAND_CHANNEL_CAPACITY: &str = "TS_RS_BENCH_COMMAND_CHANNEL_CAPACITY";
 const UDP_BUFFER_SIZE: &str = "TS_RS_BENCH_UDP_BUFFER_SIZE";
 const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
+const VERIFY_RX_CHECKSUMS: &str = "TS_RS_BENCH_VERIFY_RX_CHECKSUMS";
 const UNDERLAY_SOCKET_BUFFER: &str = "TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER";
 const UNDERLAY_INGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS";
 const UNDERLAY_EGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS";
@@ -56,6 +58,8 @@ fn default_config() -> Config {
     Config {
         tcp_buffer_size: 64 * 1024,
         command_channel_capacity: Some(128),
+        // Everything the netstack receives was authenticated by WireGuard on the way in.
+        verify_rx_checksums: false,
         ..Default::default()
     }
 }
@@ -105,6 +109,9 @@ fn netstack_config_from(get: impl Fn(&str) -> Option<String>) -> Config {
         .unwrap_or_else(|| config.udp_buffer_size.max(config.mtu));
     if let Some(count) = parse(UDP_MESSAGE_COUNT, 1..=1 << 20) {
         config.udp_message_count = count;
+    }
+    if let Some(v) = parse(VERIFY_RX_CHECKSUMS, 0..=1) {
+        config.verify_rx_checksums = v == 1;
     }
 
     config
@@ -250,6 +257,7 @@ mod tests {
             (TCP_MIN_RTO_MS, "20"),
             (COMMAND_CHANNEL_CAPACITY, "0"),
             (UDP_MESSAGE_COUNT, "256"),
+            (VERIFY_RX_CHECKSUMS, "1"),
         ]);
 
         assert_eq!(c.mtu, 8900);
@@ -257,6 +265,7 @@ mod tests {
         assert_eq!(c.tcp_min_rto, Some(core::time::Duration::from_millis(20)));
         assert_eq!(c.command_channel_capacity, None);
         assert_eq!(c.udp_message_count, 256);
+        assert!(c.verify_rx_checksums);
         // Raised to fit a full-size datagram.
         assert_eq!(c.udp_buffer_size, 8900);
     }

@@ -63,6 +63,12 @@ pub struct NetstackIo {
     pub tasks: Vec<BoxTask>,
 }
 
+/// The netstack configuration the runtime uses, with any `TS_RS_BENCH_*` overrides from the
+/// environment applied.
+pub fn runtime_config() -> netstack::netcore::Config {
+    crate::bench_settings::netstack_config()
+}
+
 /// Build a netstack with `config`, connected to the dataplane's overlay transport `id`: it sends
 /// to the dataplane on `up` and receives from it on `down`.
 ///
