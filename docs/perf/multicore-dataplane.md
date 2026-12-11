@@ -20,7 +20,50 @@ so that crypto can run in parallel, and the receive reorder ring.
   inner MTU of 8900 before 2026-12-10, including kernel WireGuard's 7.9 Gbit/s per tunnel, was
   running on the slower path.
 
-## Where we are
+## Status and next steps (2026-12-11)
+
+Branch `smmckay/parallel-crypto`. Rig progress on `ts-tcp-P-32-bidir` (2× c8gn.4xlarge, inner MTU
+8800, perf on unless noted; results in `tools/perf/results/`):
+
+| Run | Commit | What changed | Total Gbit/s | Limit afterwards |
+|---|---|---|---|---|
+| `20261210T230026Z` | f0b95d5 | baseline: one dataplane task, 256 KiB buffers | 5.85 | the dataplane task, one core of AEAD |
+| `20261211T024212Z` | 12c6ca0 | 4 crypto workers, release ring | 13.5 | self-inflicted `ingress_full` drops |
+| `20261211T031413Z` | 03c0375 | ingress backpressure (reserve before reading); perf off | 16.3 | direct UDP actor (rx stuck behind tx in its mailbox) |
+| `20261211T040403Z` | 5c20de7 | socket readers as their own tasks; 1 MiB buffers | 15.9 | direct UDP actor's per-packet `sendto` |
+| `20261211T050925Z` | 66202ca | GSO sends from the crypto workers | 18.0 | netstack relays and copies |
+| `20261211T151535Z` | 44bd7d6 | zero-copy batched relays, 64-packet chunk cap, GRO receive | 21.8 | the netstack task (78% of wall time) |
+| `20261211T164204Z` | dc04e7f | netstack wins: relays removed, no rx checksum, retry fix, tx slabs | 23.5 | crypto workers (queues in front of them), netstack close behind |
+
+At dc04e7f:
+- **Netstack:** polled 76% of wall time, mean poll 430 µs. Its queues average only 4–15 packets.
+- **Crypto workers:** 4 of them, 68–72% busy. The standing queue sits in front of them (release
+  ring ~230–290 packets, crypto tx budget full on ~60% of steps).
+- **Netstack transmit slabs:** allocating them fresh cost ~25% of the netstack on the rig
+  (`calloc` plus page faults).
+
+**Committed after dc04e7f, not yet measured on the rig:**
+- the default worker count is half the CPUs, uncapped (8 on the rig);
+- the netstack reuses spent transmit slabs.
+
+**Next:**
+1. A rig run at the current tip with the same settings as `164204Z`. If the workers were the
+   limit, throughput should rise until the netstack approaches 100% (~30 Gbit/s at its current
+   cost).
+2. Netstack sharding, step 0 onward: see [sharded-netstack.md](sharded-netstack.md).
+3. The smoltcp fixes in [smoltcp-issues.md](smoltcp-issues.md), after the netstack work.
+
+**Reading runs:**
+- The labels in results directory names have been wrong several times; trust `params.txt`.
+- Summarize with `tools/perf/summarize-run.py`, and see `tools/perf/README.md` for the fields
+  (`tasks`, `sock`, `udp … gro=`, peaks).
+- Profile per task with `tools/perf/profile-tasks.py`. Its default patterns match the current
+  code; for an older run, check that its task patterns still match.
+- Account for losses with `tools/perf/retx-accounting.py`.
+- `tsrs_task_*_scheduled_ns` overlaps poll time when a task is woken during its own poll. Use
+  poll and idle time, and don't add up all three.
+
+## Where we started
 
 Profile of `ts-tcp-P-32-bidir` at an inner MTU of 8800, 256 KiB buffers (run
 `20261210T230026Z-f0b95d51f2cd`):
