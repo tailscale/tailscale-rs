@@ -96,8 +96,11 @@ metric_set! {
         /// Outbound packets dropped because too many were already waiting to be sent by their
         /// underlay transport. See [`async_tokio::UnderlayRx`].
         pub drop_egress_full: Counter,
-        /// Inbound packets rejected by the WireGuard replay window.
-        pub drop_replay: Counter,
+        /// Inbound packets rejected because their WireGuard counter was already received.
+        pub drop_replay_duplicate: Counter,
+        /// Inbound packets rejected because their WireGuard counter is older than the replay
+        /// window. Usually means reordering beyond the window size rather than an attack.
+        pub drop_replay_too_old: Counter,
         /// Inbound packets that failed WireGuard decryption.
         pub drop_decrypt: Counter,
         /// Inbound packets whose receiver id matched no WireGuard session.
@@ -189,7 +192,8 @@ impl DataplaneMetrics {
             queued_no_session,
             unknown_peer,
             unknown_session,
-            replay,
+            replay_too_old,
+            replay_duplicate,
             decrypt_failed,
             malformed,
         } = stats;
@@ -198,7 +202,8 @@ impl DataplaneMetrics {
         self.drop_queued_no_session.add(queued_no_session as _);
         self.drop_no_route.add(unknown_peer as _);
         self.drop_unknown_session.add(unknown_session as _);
-        self.drop_replay.add(replay as _);
+        self.drop_replay_duplicate.add(replay_duplicate as _);
+        self.drop_replay_too_old.add(replay_too_old as _);
         self.drop_decrypt.add(decrypt_failed as _);
         self.drop_malformed.add(malformed as _);
     }
@@ -883,7 +888,8 @@ mod tests {
         );
 
         b.recv(data.clone());
-        assert_eq!(b.metric("drop_replay"), 1);
+        assert_eq!(b.metric("drop_replay_duplicate"), 1);
+        assert_eq!(b.metric("drop_replay_too_old"), 0);
 
         // Corrupt the ciphertext of a fresh packet.
         let mut data = encrypt_a_to_b(&mut a, b"fifth");

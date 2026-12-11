@@ -254,9 +254,9 @@ impl ReceiveSession {
         }
 
         let counter = header.nonce.into();
-        if !self.window.check(counter) {
-            tracing::trace!("reject old/replayed packet");
-            return Err(DecryptError::Replay);
+        if let Err(e) = self.window.check(counter) {
+            tracing::trace!(?e, "reject old/replayed packet");
+            return Err(e.into());
         }
 
         let nonce = Nonce::from(header.nonce);
@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(
             stats,
             EndpointStats {
-                replay: 1,
+                replay_duplicate: 1,
                 decrypt_failed: 1,
                 malformed: 1,
                 ..Default::default()
@@ -893,6 +893,9 @@ mod tests {
         assert_eq!(recv.decrypt_one(&mut pkt), Ok(()));
         assert_eq!(pkt.as_ref(), plaintext);
         let mut pkt = valid;
-        assert_eq!(recv.decrypt_one(&mut pkt), Err(DecryptError::Replay));
+        assert_eq!(
+            recv.decrypt_one(&mut pkt),
+            Err(DecryptError::ReplayDuplicate)
+        );
     }
 }

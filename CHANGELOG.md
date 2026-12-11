@@ -82,6 +82,11 @@ Put changes for the upcoming release here!
   ChaCha20-Poly1305 instead of RustCrypto's, about 2.5-3x faster per core. The wire format is
   unchanged. ts_tunnel now depends on aws-lc-rs, which the `tailscale` crate already pulled in
   through rustls.
+- **Breaking** (ts_tunnel): the WireGuard replay window grows from 192 to 8128 packets, so
+  packets reordered by up to that many are still accepted. `EndpointStats::replay` is split into
+  `replay_too_old` (counter fell behind the window) and `replay_duplicate`, and the
+  `tsrs_network_drop_replay` metric is likewise split into `drop_replay_too_old` and
+  `drop_replay_duplicate`.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

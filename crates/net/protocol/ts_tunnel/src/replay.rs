@@ -45,7 +45,8 @@
 //! to be cheaper than bit shifting, since that's what we've been trying to avoid this whole time.
 //!
 //! RFC 6479's second idea is to observe that replay windows usually span several machine words.
-//! The window is represented as an array of blocks, for example a `[u64; 8]` for 512 bits total.
+//! The window is represented as an array of blocks, for example a `[u64; 8]` for 512 bits total
+//! (we use 8192 bits).
 //! If we shrink the usable window to leave one of those blocks unused, then the ring's head and
 //! tail pointers never occupy the same block.
 //!
@@ -76,11 +77,28 @@ use std::fmt::Debug;
 /// so far are unconditionally accepted (and advance the tracker's sliding window); values that
 /// fall within the window are tracked explicitly with a bitset, to ensure they are accepted once
 /// only.
-#[derive(Default)]
 pub struct ReplayWindow {
     // nonce counter value of the end of the sliding window
     last: u64,
     blocks: [u64; ReplayWindow::N_BLOCKS as usize],
+}
+
+/// Why [`ReplayWindow::check`] rejected a counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayError {
+    /// The counter is older than the window, so we can't tell whether it was seen.
+    TooOld,
+    /// The counter is within the window and was already accepted.
+    Duplicate,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            blocks: [0; Self::N_BLOCKS as usize],
+        }
+    }
 }
 
 impl Debug for ReplayWindow {
@@ -105,7 +123,12 @@ impl Debug for ReplayWindow {
 }
 
 impl ReplayWindow {
-    const TOTAL_BITS: u64 = 256;
+    /// Size of the ring, including the block that's kept unused.
+    ///
+    /// Multiple senders reserve nonce ranges independently and transmit on different queues, so
+    /// wire order can trail counter order by roughly senders x batch size (e.g. 8 x 64 = 512).
+    /// 8192 bits (1 KiB, about what the Linux kernel uses) leaves plenty of headroom for that.
+    const TOTAL_BITS: u64 = 8192;
     const N_BLOCKS: u64 = Self::TOTAL_BITS / u64::BITS as u64;
     const BIT_IDX_BITMASK: u64 = (u64::BITS - 1) as u64;
     const BIT_IDX_SHIFT: u32 = u64::BITS.ilog2();
@@ -135,22 +158,26 @@ impl ReplayWindow {
     /// Does not update the replay window state, so should be called prior to doing
     /// expensive processing. After processing, you must call `ReplayWindow::set` to
     /// update the replay window state.
-    pub fn check(&self, counter: u64) -> bool {
+    pub fn check(&self, counter: u64) -> Result<(), ReplayError> {
         if counter > self.last {
-            return true;
+            return Ok(());
         }
         if counter < self.smallest_valid() {
-            return false;
+            return Err(ReplayError::TooOld);
         }
         let (block_idx, bit_mask) = self.block_idx_and_bit_mask(counter);
-        self.blocks[block_idx] & bit_mask == 0
+        if self.blocks[block_idx] & bit_mask == 0 {
+            Ok(())
+        } else {
+            Err(ReplayError::Duplicate)
+        }
     }
 
     /// Update the replay window to mark the given counter as seen and accepted
     ///
     /// # Panics
     ///
-    /// If [`ReplayWindow::check(counter)`] is false.
+    /// If [`ReplayWindow::check(counter)`] is an error.
     pub fn set(&mut self, counter: u64) {
         if counter < self.smallest_valid() {
             panic!(
@@ -183,20 +210,18 @@ impl ReplayWindow {
         self.blocks[block_idx] |= bit_mask;
     }
 
-    #[cfg(test)]
-    fn check_and_set(&mut self, counter: u64) -> bool {
-        let accept = self.check(counter);
-        if accept {
-            self.set(counter);
-        }
-        accept
+    /// Check `counter` and, if it's acceptable, mark it as seen.
+    pub fn check_and_set(&mut self, counter: u64) -> Result<(), ReplayError> {
+        self.check(counter)?;
+        self.set(counter);
+        Ok(())
     }
 
     #[cfg(test)]
     fn received_in_window(&self) -> u64 {
         let counters = self.smallest_valid()..self.last + 1;
         counters
-            .map(|ctr| if self.check(ctr) { 0 } else { 1 })
+            .map(|ctr| if self.check(ctr).is_ok() { 0 } else { 1 })
             .sum()
     }
 }
@@ -211,8 +236,8 @@ mod tests {
     fn just_advance() {
         let mut window = ReplayWindow::default();
 
-        for counter in 0..600 {
-            assert!(window.check_and_set(counter));
+        for counter in 0..(ReplayWindow::WINDOW_SIZE + 600) {
+            assert_eq!(window.check_and_set(counter), Ok(()));
             assert_eq!(
                 window.received_in_window(),
                 (counter + 1).clamp(0, ReplayWindow::WINDOW_SIZE)
@@ -224,29 +249,30 @@ mod tests {
     fn out_of_order() {
         let mut window = ReplayWindow::default();
 
-        assert!(window.check_and_set(500));
-        assert!(!window.check(500));
-        assert!(!window.check(100));
+        let base = ReplayWindow::WINDOW_SIZE;
+        assert_eq!(window.check_and_set(base + 500), Ok(()));
+        assert_eq!(window.check(base + 500), Err(ReplayError::Duplicate));
+        assert_eq!(window.check(100), Err(ReplayError::TooOld));
         assert_eq!(window.received_in_window(), 1);
-        for (i, counter) in (400..450).rev().enumerate() {
-            assert!(window.check_and_set(counter));
+        for (i, counter) in (base + 400..base + 450).rev().enumerate() {
+            assert_eq!(window.check_and_set(counter), Ok(()));
             assert_eq!(window.received_in_window(), (i + 2) as u64);
         }
-        for (i, counter) in (451..500).enumerate() {
-            assert!(window.check_and_set(counter));
+        for (i, counter) in (base + 451..base + 500).enumerate() {
+            assert_eq!(window.check_and_set(counter), Ok(()));
             assert_eq!(window.received_in_window(), (i + 52) as u64);
         }
     }
 
     proptest::proptest! {
         #[test]
-        fn any_order(counters in proptest::collection::vec(0u64..1000, 0..2000)) {
+        fn any_order(counters in proptest::collection::vec(0u64..20_000, 0..2000)) {
             let mut seen = HashSet::new();
             let mut latest = None;
             let mut window = ReplayWindow::default();
             for counter in counters {
-                let accepted = window.check_and_set(counter);
-                if accepted {
+                let result = window.check_and_set(counter);
+                if result.is_ok() {
                     assert!(!seen.contains(&counter));
                     if let Some(latest_ctr) = latest {
                         assert!(counter >= window.smallest_valid());
@@ -255,8 +281,10 @@ mod tests {
                         latest = Some(counter);
                     }
                     seen.insert(counter);
+                } else if result == Err(ReplayError::Duplicate) {
+                    assert!(seen.contains(&counter));
                 } else {
-                    assert!(seen.contains(&counter) || counter < window.smallest_valid());
+                    assert!(counter < window.smallest_valid());
                 }
             }
         }

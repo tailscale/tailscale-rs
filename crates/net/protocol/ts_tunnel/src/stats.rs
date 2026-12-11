@@ -2,6 +2,8 @@
 
 use ts_packet::PacketMut;
 
+use crate::replay::ReplayError;
+
 /// Counts of data packets the [`Endpoint`](crate::Endpoint) encrypted, or didn't pass through
 /// (by reason).
 ///
@@ -21,8 +23,13 @@ pub struct EndpointStats {
     pub unknown_peer: u64,
     /// Inbound packets dropped because their receiver id doesn't match any session.
     pub unknown_session: u64,
-    /// Inbound packets rejected by the replay window (old or duplicate counter).
-    pub replay: u64,
+    /// Inbound packets rejected because their counter is older than the replay window.
+    ///
+    /// Persistent increases usually mean packets are being reordered by more than the window
+    /// size, rather than an attack.
+    pub replay_too_old: u64,
+    /// Inbound packets rejected because their counter was already received.
+    pub replay_duplicate: u64,
     /// Inbound packets that failed AEAD decryption.
     pub decrypt_failed: u64,
     /// Inbound packets that couldn't be parsed as WireGuard messages.
@@ -30,16 +37,28 @@ pub struct EndpointStats {
 }
 
 /// Why a single transport data packet failed to decrypt.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecryptError {
+pub enum DecryptError {
     /// The packet couldn't be parsed as a transport data message.
     Malformed,
     /// The packet's receiver id doesn't match the session.
     WrongSession,
-    /// The packet was rejected by the replay window.
-    Replay,
+    /// The packet's counter is older than the replay window.
+    ReplayTooOld,
+    /// The packet's counter was already received.
+    ReplayDuplicate,
     /// AEAD decryption failed.
     Aead,
+}
+
+impl From<ReplayError> for DecryptError {
+    fn from(e: ReplayError) -> Self {
+        match e {
+            ReplayError::TooOld => DecryptError::ReplayTooOld,
+            ReplayError::Duplicate => DecryptError::ReplayDuplicate,
+        }
+    }
 }
 
 impl EndpointStats {
@@ -52,7 +71,8 @@ impl EndpointStats {
         match err {
             DecryptError::Malformed => self.malformed += 1,
             DecryptError::WrongSession => self.unknown_session += 1,
-            DecryptError::Replay => self.replay += 1,
+            DecryptError::ReplayTooOld => self.replay_too_old += 1,
+            DecryptError::ReplayDuplicate => self.replay_duplicate += 1,
             DecryptError::Aead => self.decrypt_failed += 1,
         }
     }
