@@ -6854,6 +6854,7 @@ dependencies = [
  "ts_packetfilter_state",
  "ts_transport",
  "ts_tunnel",
+ "ts_udp",
  "ts_util",
  "url",
  "yoke",

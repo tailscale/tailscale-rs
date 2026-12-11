@@ -19,6 +19,8 @@
 //! | `TS_RS_BENCH_CRYPTO_TX_PACKETS` | Outbound packets queued for the crypto workers before the dataplane stops reading overlays | 256 |
 //! | `TS_RS_BENCH_CRYPTO_SPIN_US` | How long an idle crypto worker spins before sleeping, µs | 50 |
 //! | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer requested for the direct UDP underlay sockets, bytes (0 = OS default) | 7 MiB |
+//! | `TS_RS_BENCH_DIRECT_TX_WORKERS` | Whether crypto workers send the direct UDP packets they encrypt themselves (1), or queue them all for the direct UDP actor, one `sendto` per packet (0) | 1 |
+//! | `TS_RS_BENCH_UDP_GSO` | Whether those worker sends use UDP GSO where available (1), or plain `sendmmsg` (0). No effect with `TS_RS_BENCH_DIRECT_TX_WORKERS=0` | 1 |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
 //! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
@@ -42,6 +44,8 @@ const CRYPTO_WORKERS: &str = "TS_RS_BENCH_CRYPTO_WORKERS";
 const CRYPTO_RING_PACKETS: &str = "TS_RS_BENCH_CRYPTO_RING_PACKETS";
 const CRYPTO_TX_PACKETS: &str = "TS_RS_BENCH_CRYPTO_TX_PACKETS";
 const CRYPTO_SPIN_US: &str = "TS_RS_BENCH_CRYPTO_SPIN_US";
+const DIRECT_TX_WORKERS: &str = "TS_RS_BENCH_DIRECT_TX_WORKERS";
+const UDP_GSO: &str = "TS_RS_BENCH_UDP_GSO";
 
 /// The netstack configuration the runtime uses when nothing is overridden.
 fn default_config() -> Config {
@@ -155,6 +159,28 @@ fn crypto_config_from(get: impl Fn(&str) -> Option<String>) -> CryptoConfig {
         config.spin = core::time::Duration::from_micros(us as u64);
     }
     config
+}
+
+/// How the direct UDP underlay sends what the crypto workers encrypt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectTx {
+    /// Workers send through the direct UDP actor's sink, instead of queueing for the actor.
+    pub(crate) workers: bool,
+    /// Those sends use UDP GSO where the platform has it.
+    pub(crate) gso: bool,
+}
+
+/// The direct UDP send settings, with any overrides from the environment applied.
+pub(crate) fn direct_tx() -> DirectTx {
+    direct_tx_from(|name| std::env::var(name).ok())
+}
+
+fn direct_tx_from(get: impl Fn(&str) -> Option<String>) -> DirectTx {
+    let flag = |name: &str| parse_var(&get, name, 0..=1).is_none_or(|v| v == 1);
+    DirectTx {
+        workers: flag(DIRECT_TX_WORKERS),
+        gso: flag(UDP_GSO),
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +303,28 @@ mod tests {
 
         let c = config(&[(CRYPTO_WORKERS, "100"), (CRYPTO_RING_PACKETS, "0")]);
         assert_eq!(c, CryptoConfig::default());
+    }
+
+    #[test]
+    fn direct_tx_settings() {
+        let config = |vars: &[(&str, &str)]| {
+            let vars: HashMap<_, _> = vars.iter().copied().collect();
+            direct_tx_from(|name| vars.get(name).map(|v| v.to_string()))
+        };
+        let on = DirectTx {
+            workers: true,
+            gso: true,
+        };
+        assert_eq!(config(&[]), on);
+        assert_eq!(
+            config(&[(DIRECT_TX_WORKERS, "0"), (UDP_GSO, "0")]),
+            DirectTx {
+                workers: false,
+                gso: false,
+            }
+        );
+        assert_eq!(config(&[(DIRECT_TX_WORKERS, "1"), (UDP_GSO, "1")]), on);
+        // Invalid values keep the defaults.
+        assert_eq!(config(&[(DIRECT_TX_WORKERS, "2"), (UDP_GSO, "off")]), on);
     }
 }

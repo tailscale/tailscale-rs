@@ -9,7 +9,8 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, Tx, UnderlayRx, UnderlayTx,
+    ActivePeers, DiscoBatch, FromOverlay, Rx, StunBatch, ToOverlay, Tx, UnderlayRx, UnderlaySink,
+    UnderlayTx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
@@ -57,6 +58,17 @@ impl DataplaneActor {
         self.dataplane
             .send_underlay(underlay_id, endpoint, bufs)
             .await
+    }
+
+    /// Have crypto workers send what they encrypt for an underlay transport through `sink`.
+    /// See [`ts_dataplane::async_tokio::DataPlane::set_underlay_sink`].
+    #[message]
+    pub async fn set_underlay_sink(
+        &self,
+        underlay_id: UnderlayTransportId,
+        sink: Option<Arc<dyn UnderlaySink>>,
+    ) -> bool {
+        self.dataplane.set_underlay_sink(underlay_id, sink).await
     }
 }
 

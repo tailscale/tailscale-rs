@@ -12,6 +12,14 @@ Put changes for the upcoming release here!
   transport's task. Everything the dataplane task sends still goes through the queue. New
   metrics: `tsrs_crypto_sink_pkts` and `tsrs_crypto_sink_batches`; `tsrs_crypto_send_ns` now
   includes time sending (and blocked) in sinks.
+- Changed (ts_runtime): with crypto workers, direct UDP packets the workers encrypt are sent by
+  the workers themselves, on duplicates of the direct UDP sockets, with UDP GSO and `sendmmsg`
+  on Linux (new crate `ts_udp`), instead of one `sendto` per packet in the direct UDP actor. A
+  full socket makes the worker wait rather than drop. The actor still sends everything else.
+  `tsrs_direct_tx_*` counters now include the workers' sends; new counters split out the
+  workers' share (`tx_worker_{batches,ns,blocked_ns,waits}`) and GSO (`tx_msgs`,
+  `tx_gso_{msgs,pkts,fallbacks}`). `TS_RS_BENCH_DIRECT_TX_WORKERS=0` restores the old path, and
+  `TS_RS_BENCH_UDP_GSO=0` turns GSO off.
 
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one

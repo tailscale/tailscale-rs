@@ -24,7 +24,10 @@ use std::{
     io,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,8 +43,13 @@ use kameo::{
 use tokio::net::UdpSocket;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{IngressReservation, ToUnderlay, UnderlayTx};
-use ts_metrics::{metric_set, registry::Registered};
+use ts_dataplane::async_tokio::{
+    IngressReservation, ToUnderlay, UnderlaySink, UnderlaySinkWriter, UnderlayTx,
+};
+use ts_metrics::{
+    metric_set,
+    registry::{MetricsRegistry, Registered},
+};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
@@ -61,6 +69,9 @@ pub struct DirectActor {
 
     reachable: ts_bart::Table<()>,
 
+    /// What the crypto workers send through, if they do; closed when the actor stops.
+    sink: Option<Arc<SinkSockets>>,
+
     env: Env,
 
     metrics: Registered<DirectMetrics>,
@@ -68,18 +79,46 @@ pub struct DirectActor {
 }
 
 metric_set! {
-    /// Metrics written by the [`DirectActor`].
+    /// Metrics written by the [`DirectActor`], its receive tasks, and the crypto workers sending
+    /// through its [`DirectSink`]. Each writes its own shard, so these are sums over all of them.
+    ///
+    /// Sends come from two places: the actor (everything the dataplane task queues for it, which
+    /// is all of it with `TS_RS_BENCH_DIRECT_TX_WORKERS=0`), and the crypto workers, which send
+    /// what they encrypt themselves. The `tx_` counters cover both; the `tx_worker_` ones are the
+    /// workers' share. So `tx_ns` over wall time is the cores spent sending direct UDP, which can
+    /// exceed one.
     ///
     /// Packets per syscall in each direction is `_pkts` divided by `_syscalls`, and per batch is
-    /// `_pkts` divided by `_batches`. Time not in `tx_ns` or `rx_ns` is the actor idle or handling
-    /// other messages; time in `tx_ns` but not `tx_blocked_ns` is spent in syscalls and overhead.
+    /// `_pkts` divided by `_batches`. Time not in the actor's `tx_ns` or `rx_ns` is the actor idle
+    /// or handling other messages; time in `tx_ns` but not `tx_blocked_ns` is spent in syscalls and
+    /// overhead.
     struct DirectMetrics: "direct" {
-        /// Batches of datagrams from the dataplane to send.
+        /// Batches of datagrams to send: from the dataplane to the actor, or from a crypto worker.
         tx_batches: Counter,
-        /// Time spent handling `tx_batches`, including `tx_blocked_ns`.
+        /// Time spent sending `tx_batches`, including `tx_blocked_ns`.
         tx_ns: Counter,
-        /// Time spent waiting for a socket to become writable after a send would have blocked.
+        /// Time spent waiting for a socket to have room after a send would have blocked (or, for
+        /// workers, sleeping after `ENOBUFS`).
         tx_blocked_ns: Counter,
+        /// Of `tx_batches`, those a crypto worker sent.
+        tx_worker_batches: Counter,
+        /// Of `tx_ns`, time crypto workers spent sending.
+        tx_worker_ns: Counter,
+        /// Of `tx_blocked_ns`, time crypto workers spent waiting.
+        tx_worker_blocked_ns: Counter,
+        /// Times a crypto worker found a socket full and waited (or slept after `ENOBUFS`).
+        tx_worker_waits: Counter,
+        /// Messages the kernel accepted: datagrams, or GSO super-datagrams that it splits into
+        /// several. `tx_pkts` divided by this is datagrams per message.
+        tx_msgs: Counter,
+        /// GSO super-datagrams sent (by crypto workers).
+        tx_gso_msgs: Counter,
+        /// Datagrams sent in `tx_gso_msgs`. Divided by `tx_gso_msgs`, segments per
+        /// super-datagram.
+        tx_gso_pkts: Counter,
+        /// GSO super-datagrams the kernel refused and that were resent as plain datagrams. The
+        /// first on a socket that can't do GSO switches it to plain `sendmmsg` for good.
+        tx_gso_fallbacks: Counter,
         /// Batches of received datagrams handed to the dataplane.
         rx_batches: Counter,
         /// Time spent handing `rx_batches` to the dataplane.
@@ -97,13 +136,14 @@ metric_set! {
         rx_backpressure_waits: Counter,
         /// Time spent in `rx_backpressure_waits`.
         rx_backpressure_ns: Counter,
-        /// Send syscalls (`sendto`), including failed ones and ones that would block.
+        /// Send syscalls (`sendto` from the actor; `sendmmsg`, or `sendto` off Linux, from
+        /// workers), including failed ones and ones that would block.
         tx_syscalls: Counter,
         /// Datagrams sent.
         tx_pkts: Counter,
         /// Bytes sent.
         tx_bytes: Counter,
-        /// Send errors.
+        /// Datagrams dropped because sending them failed.
         tx_errors: Counter,
     }
 }
@@ -133,6 +173,144 @@ struct RxBatch {
     backpressure: Option<Duration>,
 }
 struct UdpTx(ToUnderlay);
+
+/// The direct transport's sockets, for crypto workers to send on from their own threads.
+///
+/// They're duplicates of the actor's sockets (same port, same kernel buffers), so sends from
+/// here and from the actor are indistinguishable on the wire. Which one a datagram goes out on is
+/// chosen as the actor chooses: IPv4 destinations on the IPv4 socket, IPv6 ones on the IPv6
+/// socket, if there is one.
+struct SinkSockets {
+    sock4: ts_udp::Socket,
+    sock6: Option<ts_udp::Socket>,
+    /// Set when the actor stops. Workers then give their packets back to the dataplane, which
+    /// queues them for the (gone) actor, and stop waiting for room in the sockets.
+    closed: AtomicBool,
+    registry: MetricsRegistry,
+}
+
+impl SinkSockets {
+    /// Duplicates of `sock4` and `sock6`, or `None` (logged) if they can't be duplicated.
+    fn new(
+        sock4: &UdpSocket,
+        sock6: Option<&UdpSocket>,
+        gso: bool,
+        registry: &MetricsRegistry,
+    ) -> Option<Arc<Self>> {
+        let mode = if gso {
+            ts_udp::Mode::Gso
+        } else {
+            ts_udp::Mode::Sendmmsg
+        };
+        let dup = |sock: &UdpSocket| match socket2::SockRef::from(sock).try_clone() {
+            Ok(dup) => Some(ts_udp::Socket::new(dup.into(), mode)),
+            Err(e) => {
+                tracing::error!(error = %e, "can't duplicate direct udp socket; the actor sends everything");
+                None
+            }
+        };
+        let sock6 = match sock6 {
+            Some(sock) => Some(dup(sock)?),
+            None => None,
+        };
+        Some(Arc::new(Self {
+            sock4: dup(sock4)?,
+            sock6,
+            closed: AtomicBool::new(false),
+            registry: registry.clone(),
+        }))
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// [`UnderlaySink`] for the direct transport: each crypto worker sends on the sockets with its
+/// own [`DirectSinkWriter`].
+struct DirectSink(Arc<SinkSockets>);
+
+impl UnderlaySink for DirectSink {
+    fn writer(&self) -> Box<dyn UnderlaySinkWriter> {
+        Box::new(DirectSinkWriter {
+            sockets: self.0.clone(),
+            sender: ts_udp::Sender::new(),
+            metrics: self.0.registry.register(),
+        })
+    }
+}
+
+/// One crypto worker's sending state, with its own metrics shard.
+struct DirectSinkWriter {
+    sockets: Arc<SinkSockets>,
+    sender: ts_udp::Sender,
+    metrics: Registered<DirectMetrics>,
+}
+
+impl UnderlaySinkWriter for DirectSinkWriter {
+    fn send(
+        &mut self,
+        ep: &DynEndpoint,
+        mut packets: Vec<PacketMut>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Vec<PacketMut>> {
+        let sockets = &*self.sockets;
+        if sockets.closed.load(Ordering::Relaxed) {
+            return Err(packets);
+        }
+        // Whatever the actor wouldn't send either goes back to it, so it handles (and logs)
+        // them as it always has.
+        let Some(addr) = ep.as_udp() else {
+            return Err(packets);
+        };
+        let sock = if addr.is_ipv4() {
+            &sockets.sock4
+        } else {
+            match &sockets.sock6 {
+                Some(sock) => sock,
+                None => return Err(packets),
+            }
+        };
+
+        let start = Instant::now();
+        let stop = || stop() || sockets.closed.load(Ordering::Relaxed);
+        let mut stats = ts_udp::SendStats::default();
+        let res = self.sender.send(sock, addr, &packets, &stop, &mut stats);
+        let ns = elapsed_ns(start);
+
+        let m = &*self.metrics;
+        m.tx_batches.inc();
+        m.tx_worker_batches.inc();
+        m.tx_ns.add(ns);
+        m.tx_worker_ns.add(ns);
+        let blocked = stats.blocked.as_nanos() as usize;
+        m.tx_blocked_ns.add(blocked);
+        m.tx_worker_blocked_ns.add(blocked);
+        m.tx_worker_waits.add(stats.waits as usize);
+        m.tx_syscalls.add(stats.syscalls as usize);
+        m.tx_msgs.add(stats.msgs as usize);
+        m.tx_pkts.add(stats.pkts as usize);
+        m.tx_bytes.add(stats.bytes as usize);
+        m.tx_gso_msgs.add(stats.gso_msgs as usize);
+        m.tx_gso_pkts.add(stats.gso_pkts as usize);
+        m.tx_gso_fallbacks.add(stats.gso_fallbacks as usize);
+        m.tx_errors.add(stats.errors as usize);
+        if let Some(e) = stats.last_error {
+            tracing::error!(error = %e, failed = stats.errors, n_pkts = packets.len(), "sending packets");
+        }
+        if stats.gso_fallbacks > 0 {
+            tracing::warn!(mode = ?sock.mode(), "udp gso send failed, resent without gso");
+        }
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(ts_udp::Stopped { sent }) => {
+                packets.drain(..sent);
+                Err(packets)
+            }
+        }
+    }
+}
 
 impl DirectActor {
     async fn publish_endpoints(&self) -> Result<(), crate::Error> {
@@ -172,6 +350,7 @@ impl DirectActor {
         };
         match &res {
             Ok(n) => {
+                self.metrics.tx_msgs.inc();
                 self.metrics.tx_pkts.inc();
                 self.metrics.tx_bytes.add(*n);
             }
@@ -238,6 +417,25 @@ impl kameo::Actor for DirectActor {
             tracing::debug!("could not bind ipv6 direct");
         }
 
+        let tx_settings = crate::bench_settings::direct_tx();
+        let sink = if tx_settings.workers {
+            SinkSockets::new(&sock4, sock6.as_deref(), tx_settings.gso, &env.metrics)
+        } else {
+            None
+        };
+        if let Some(sink) = &sink {
+            tracing::debug!(transport_id = ?id, mode = ?sink.sock4.mode(), "crypto workers send direct udp");
+            env.ask::<DataplaneActor, _>(
+                None,
+                crate::dataplane::SetUnderlaySink {
+                    underlay_id: id,
+                    sink: Some(Arc::new(DirectSink(sink.clone()))),
+                },
+                true,
+            )
+            .await?;
+        }
+
         let from_dataplane = futures_util::stream::unfold(rx, async |mut rx| {
             rx.recv().await.map(|msg| (UdpTx(msg), rx))
         });
@@ -260,6 +458,7 @@ impl kameo::Actor for DirectActor {
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
+            sink,
         })
     }
 
@@ -268,6 +467,9 @@ impl kameo::Actor for DirectActor {
         _: WeakActorRef<Self>,
         reason: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        if let Some(sink) = &self.sink {
+            sink.close();
+        }
         tracing::warn!(transport_id = ?self.transport_id, ?reason, "direct actor stopped");
         Ok(())
     }
@@ -645,6 +847,79 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(registry: &MetricsRegistry, name: &str) -> u64 {
+        registry
+            .snapshot()
+            .points()
+            .iter()
+            .filter(|p| registry.get_metric_name(p.id) == Some(name))
+            .map(|p| p.value)
+            .sum()
+    }
+
+    /// A worker's sends through the sink go out on the actor's sockets, chosen by address
+    /// family, arrive in order, and are counted. What it can't send goes back.
+    #[tokio::test]
+    async fn sink_sends_on_the_actor_sockets() {
+        let registry = MetricsRegistry::default();
+        let sock4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock6 = UdpSocket::bind("[::1]:0").await.ok();
+        let sink = SinkSockets::new(&sock4, sock6.as_ref(), true, &registry).unwrap();
+        let mut writer = DirectSink(sink.clone()).writer();
+
+        let batch = |n: usize| -> Vec<PacketMut> {
+            (0..n)
+                .map(|i| PacketMut::from(vec![i as u8; 1200]))
+                .collect()
+        };
+        let never = || false;
+        for (rx_addr, sock) in [("127.0.0.1:0", Some(&sock4)), ("[::1]:0", sock6.as_ref())] {
+            let Some(sock) = sock else { continue };
+            let rx = std::net::UdpSocket::bind(rx_addr).unwrap();
+            rx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let ep = DynEndpoint::udp(rx.local_addr().unwrap());
+            writer.send(&ep, batch(20), &never).unwrap();
+            let mut buf = [0u8; 2048];
+            for i in 0..20 {
+                let (n, from) = rx.recv_from(&mut buf).unwrap();
+                assert_eq!((n, buf[0]), (1200, i as u8));
+                // From the actor's socket: the same port.
+                assert_eq!(from.port(), sock.local_addr().unwrap().port());
+            }
+        }
+        // Without the `metrics` feature, every counter reads 0.
+        let metrics = cfg!(feature = "metrics");
+        let sent = if !metrics {
+            0
+        } else if sock6.is_some() {
+            40
+        } else {
+            20
+        };
+        assert_eq!(named(&registry, "tsrs_direct_tx_pkts"), sent);
+        assert_eq!(named(&registry, "tsrs_direct_tx_bytes"), sent * 1200);
+        assert_eq!(named(&registry, "tsrs_direct_tx_errors"), 0);
+        assert_eq!(named(&registry, "tsrs_direct_tx_worker_batches"), sent / 20);
+        if sink.sock4.mode() == ts_udp::Mode::Gso {
+            assert_eq!(named(&registry, "tsrs_direct_tx_gso_pkts"), sent);
+            assert_eq!(named(&registry, "tsrs_direct_tx_msgs"), sent / 20);
+        }
+
+        // Not UDP, or IPv6 without an IPv6 socket: back to the dataplane, for the actor.
+        let derp = DynEndpoint::derp(ts_keys::NodePublicKey::from_bytes([1; 32]));
+        assert_eq!(writer.send(&derp, batch(3), &never).unwrap_err().len(), 3);
+        let v4_only = SinkSockets::new(&sock4, None, true, &registry).unwrap();
+        let v6 = DynEndpoint::udp("[::1]:9".parse().unwrap());
+        let err = DirectSink(v4_only).writer().send(&v6, batch(2), &never);
+        assert_eq!(err.unwrap_err().len(), 2);
+
+        // Once the actor has stopped, nothing more is sent.
+        sink.close();
+        let v4 = DynEndpoint::udp("127.0.0.1:9".parse().unwrap());
+        assert_eq!(writer.send(&v4, batch(4), &never).unwrap_err().len(), 4);
+        assert_eq!(named(&registry, "tsrs_direct_tx_pkts"), sent);
+    }
 
     /// A socket with more datagrams waiting than fit in one batch is read in capped batches.
     #[tokio::test]
