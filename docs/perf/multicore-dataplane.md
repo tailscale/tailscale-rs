@@ -438,6 +438,37 @@ default (`TS_RS_BENCH_UDP_RX_MSGS`). `TS_RS_BENCH_UDP_GRO=0` keeps the per-datag
   - `rx_syscalls` now counts `recvmmsg` calls. A short read ends a batch, so there's no final
     would-block call per batch any more.
 
+### Netstack wins (before sharding)
+
+Measured with `crates/ts_runtime/benches/netstack_path.rs` (two in-process nodes over loopback
+UDP; see `docs/benchmarks.md`) on the 8 vCPU dev box. Cost is the netstack task's poll time per KB
+of payload received.
+
+| Change | Effect |
+|---|---|
+| Don't verify receive checksums in the netstack (`Config::verify_rx_checksums`, off in the runtime; WireGuard already authenticated the packet). smoltcp took its checksum capabilities from a placeholder device, so the pipe's "ignored" setting never applied. | 7–9% of netstack cycles; 251 → 241 ns/KB |
+| The netstack reads and writes the dataplane's channels directly (`OverlayDev`), flushing every 64 packets and at the end of each round of I/O. Both relay tasks are gone, and so is the tokio LIFO-slot wait behind the netstack's polls. | 246 → 221 ns/KB, plus the relays' ~28 ns/KB |
+| Retry only blocked commands that can now complete. There were 36 failed send retries per successful send. | 226 → 202 ns/KB; mean poll 90 → 62 µs |
+| A TCP send waits for room for the whole write, or a quarter of the buffer, instead of accepting a sliver. | 203 → 193 ns/KB |
+| Carve transmitted packets from 64 KiB zeroed buffers instead of one allocation each. | 199 → 190 ns/KB; at MTU 1280, 485 → 400 |
+
+Overall:
+- MTU 8800, 32 streams: 18.5 → 21.5 Gbit/s (+16%), mean poll 160–190 → 70–85 µs.
+- MTU 1280: 8.4 → 12.1 Gbit/s (+44%).
+
+Knobs for A/B on the rig: `TS_RS_BENCH_NETSTACK_RELAYS=1` and `TS_RS_BENCH_VERIFY_RX_CHECKSUMS=1`
+bring back the relays and checksum verification.
+
+What's left in the netstack, about 0.32 cores per node at 17 Gbit/s locally:
+- four payload copies (~47%): into the reassembly ring, into the send ring, out to `Bytes` on
+  receive, and `emit_payload`;
+- the transmit checksum (8%): smoltcp's `checksum::data` adds 16-bit pairs into a 32-bit sum, and
+  summing 32-bit words into 64 bits measured about 2.2× faster on Graviton4;
+- zeroing transmit buffers (7.6%);
+- command handling (~12%).
+
+The SPSC byte rings in the sharding design remove two of the copies per direction.
+
 ### Testing
 
 - Existing `ts_tunnel` and `ts_dataplane` tests cover the slow path, which shares keys with the

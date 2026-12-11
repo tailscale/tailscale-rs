@@ -123,9 +123,13 @@ Every data operation on a stream is a round trip through the netstack task:
 With 32 streams, each with a pending `Recv` and often a pending `Send`, the blocked queue holds
 about 64 commands, and each pump runs all of them through `process_tcp_stream`.
 
-Packets take two more hops through relay tasks (`netstack_actor.rs:126-148`, `:150-173`) and two
-unbounded `WakingPipe` channels. Each transmitted packet is a separately allocated `BytesMut`
-(`pipe.rs:328-347`).
+At 44bd7d6, packets took two more hops through relay tasks (`netstack_actor.rs:126-148`, `:150-173`)
+and two unbounded `WakingPipe` channels, and each transmitted packet was a separately allocated
+`BytesMut` (`pipe.rs:328-347`). **Since `smmckay/netstack-wins` (merged), both relays are gone:**
+the netstack reads and writes the dataplane's channels directly (`OverlayDev` in
+`ts_runtime::netstack_io`), flushing every 64 packets and at the end of each round of I/O, and
+transmitted packets are carved from 64 KiB buffers. See "Netstack wins" in
+[multicore-dataplane.md](multicore-dataplane.md).
 
 ### Cancel safety today
 
@@ -782,9 +786,8 @@ order after step 4 (Phase B could also land after step 1, on a single shard).
 
 ## Interactions with concurrent work
 
-- **Removing the netstack → dataplane relay hop.** Step 2 deletes both relays and both pipes. If
-  that session lands first, step 2 shrinks to replacing whatever direct hand-off it built with
-  `ShardedOverlay`. Nothing conflicts, as long as the hand-off keeps its batching at the
+- **Removing the netstack → dataplane relay hop.** Done before step 2 (`OverlayDev`, merged), so
+  step 2 shrinks to replacing that direct hand-off with `ShardedOverlay`. Nothing conflicts, as long as the hand-off keeps its batching at the
   dataplane's 64.
 - **Bounding work per poll.** The shard's loop budget (64 rx, 64 tx, one crypto job) is the same
   idea, and its constants carry over. Their measurements of poll length against throughput tell
