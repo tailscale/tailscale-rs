@@ -650,3 +650,95 @@ mod test {
         );
     }
 }
+
+/// How CUBIC's window grows when each ACK covers several segments, as the benchmarks' receivers
+/// send (about one pure ACK per five 8760-byte segments, because the netstack ACKs once per batch
+/// of segments it processes). `on_ack` credits at most one MSS per ACK, so both slow start and
+/// the Reno-friendly estimate `W_est` (RFC 9438 §4.3, which counts segments acknowledged) grow by
+/// a fifth of their per-segment-ACK rate. These tests pin down that behaviour.
+#[cfg(test)]
+mod stretch_ack_test {
+    use super::*;
+
+    const MSS: usize = 8760;
+    const RTT_MS: i64 = 10;
+
+    fn rtte() -> RttEstimator {
+        let mut r = RttEstimator::default();
+        r.sample(RTT_MS as u32);
+        r
+    }
+
+    /// Run `rtts` round trips from `cubic`'s state, acknowledging a full window each round trip
+    /// in ACKs of `per_ack` segments, and return the final window.
+    fn grow(cubic: &mut Cubic, start_ms: i64, rtts: i64, per_ack: usize) -> usize {
+        let rtte = rtte();
+        for rtt in 0..rtts {
+            let acks = (cubic.window() / MSS / per_ack).max(1);
+            for i in 0..acks {
+                let now = Instant::from_micros(
+                    (start_ms + rtt * RTT_MS) * 1000 + (i as i64 * RTT_MS * 1000) / acks as i64,
+                );
+                let in_flight = cubic.window().saturating_sub(per_ack * MSS);
+                cubic.on_ack(now, per_ack * MSS, in_flight, &rtte);
+            }
+        }
+        cubic.window()
+    }
+
+    /// A congestion window of `segs` segments right before a loss at time 0, after the full ACK
+    /// that ends its fast recovery.
+    fn after_loss(segs: usize) -> Cubic {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.set_remote_window(64 << 20);
+        cubic.cwnd = segs * MSS;
+        cubic.on_loss(Instant::from_millis(0), segs * MSS);
+        // The full ACK that ends recovery deflates cwnd to ssthresh.
+        cubic.on_ack(Instant::from_millis(RTT_MS), MSS, 0, &rtte());
+        cubic
+    }
+
+    /// After a loss at 58 segments (leaving cwnd at 41 segments, the benchmark's median), grow
+    /// for 128 round trips of 10 ms, the benchmark's mean time between one stream's loss events.
+    #[test]
+    fn stretch_acks_slow_congestion_avoidance() {
+        let mut per_seg = after_loss(58);
+        let mut stretch = after_loss(58);
+        let start = per_seg.window();
+        let a = grow(&mut per_seg, RTT_MS, 128, 1) - start;
+        let b = grow(&mut stretch, RTT_MS, 128, 5) - start;
+        std::println!(
+            "start {} segs; after 128 RTTs: +{} segs with an ACK per segment, +{} with an ACK \
+             per 5 segments",
+            start / MSS,
+            a / MSS,
+            b / MSS
+        );
+        // RFC 9438's Reno-friendly region alone gives about 0.53 segments per RTT with
+        // per-segment credit, so at least ~60 segments here.
+        assert!(a >= 55 * MSS, "per-segment ACKs grew only {} segs", a / MSS);
+        assert!(
+            b * 2 < a,
+            "stretch ACKs grew {} of {} segs",
+            b / MSS,
+            a / MSS
+        );
+    }
+
+    /// Slow start doubles the window per round trip with an ACK per segment, but grows it by
+    /// only a fifth with an ACK per five segments.
+    #[test]
+    fn stretch_acks_slow_slow_start() {
+        let fresh = || {
+            let mut c = Cubic::new();
+            c.set_mss(MSS);
+            c.set_remote_window(64 << 20);
+            c.cwnd = 10 * MSS;
+            c
+        };
+        let (mut a, mut b) = (fresh(), fresh());
+        assert_eq!(grow(&mut a, 0, 1, 1), 20 * MSS);
+        assert_eq!(grow(&mut b, 0, 1, 5), 12 * MSS);
+    }
+}
