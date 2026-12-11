@@ -218,6 +218,14 @@ inherits = "faststrip"
 debug = "line-tables-only"
 strip = false
 
+# `profiling` with parallel codegen and thin LTO, for quick A/B iterations. A rebuild after a
+# one-file change took 57 s instead of 208 s on an 8-vCPU dev box, and `netstack_path` ran about
+# 2% slower (3% less throughput per core). Don't compare runs built with different profiles.
+[profile.profiling-fast]
+inherits = "profiling"
+lto = "thin"
+codegen-units = 16
+
 [package]
 name = "tailscale"
 version.workspace = true

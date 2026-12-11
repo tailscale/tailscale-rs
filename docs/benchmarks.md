@@ -28,7 +28,9 @@ For the performance project these support, see [docs/perf](perf/100g-overview.md
   info kept), so benches don't need `--release`. Standalone bins like `udp_io` should be built with
   `--profile profiling` rather than `--release`: the `release` profile optimizes for size
   (`opt-level = "s"`). `profiling` has the same codegen as `faststrip` but keeps symbols and line
-  tables, so panic backtraces and `perf report` can be decoded.
+  tables, so panic backtraces and `perf report` can be decoded. `--profile profiling-fast`
+  rebuilds about 3.5× faster (thin LTO, 16 codegen units) for about 2% less throughput. Use it
+  for quick iterations, and don't compare its numbers with `profiling` builds.
 - **Tracing is off.** The bench profile compiles tracing out, so benches print warnings with
   `eprintln!`.
 - **Divan benches.** Most benches use [divan](https://docs.rs/divan). Useful flags after `--`:

@@ -19,7 +19,10 @@ On both hosts:
 - `mpstat` and `pidstat` (sysstat), `ethtool` and `perf` (only for `--perf`, with passwordless `sudo` unless
   `PERF_CMD` says otherwise), and `iperf3` for iperf3 runs.
 - A checkout at `TSPERF_REPO` with `tsperf` built:
-  `cargo build --profile profiling -p ts_devtools --bin tsperf`.
+  `cargo build --profile profiling -p ts_devtools --bin tsperf`. For quick iterations,
+  `--profile profiling-fast` rebuilds about 3.5× faster for about 2% less throughput. Run it with
+  `TSPERF_PROFILE=profiling-fast`, which `rig.txt` records, and compare only runs built with the
+  same profile.
 - `net.core.rmem_max` and `net.core.wmem_max` of at least the underlay socket buffer size
   tailscale-rs requests (7 MiB by default, or `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER`). Processes
   without `CAP_NET_ADMIN` are capped at these values, and the Linux defaults (212992) drop most
