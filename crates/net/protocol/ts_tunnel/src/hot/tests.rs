@@ -550,3 +550,33 @@ fn stats_survive_dropped_handles() {
     drop(a);
     assert_eq!(p.a.take_stats().encrypted_pkts, 1);
 }
+
+#[test]
+fn doorbell_waker_runs_once_per_notification() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut p = Pair::new();
+    let (a, b) = (p.a.hot(), p.b.hot());
+    let wakes = Arc::new(AtomicUsize::new(0));
+    // Set after the peer was created, so it must reach existing peers too.
+    p.b.set_doorbell_waker({
+        let wakes = wakes.clone();
+        move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    // Let the keepalive the slow path scheduled go out, so the next data rings.
+    p.b.dispatch_events(p.at(KEEPALIVE_TIMEOUT.as_secs() + 2));
+    let now = p.at(20);
+
+    open(&b, now, seal(&a, now, [1]));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    // Already rung: no notification, so no wakeup, until control resets the bell.
+    open(&b, now, seal(&a, now, [2]));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(p.b.process_doorbells_counted(now).1, 1);
+    open(&b, now, seal(&a, now, [3]));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(p.b.process_doorbells_counted(now).1, 1);
+}

@@ -13,7 +13,7 @@ use ts_time::{Handle, Scheduler, TimeRange};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, TimeoutError},
-    hot::{Doorbell, HotPath, HotShared, PeerHot},
+    hot::{Doorbell, DoorbellSender, HotPath, HotShared, PeerHot},
     ids::IdMap,
     macs::MACReceiver,
     messages::{HandshakeResponse, Message, MessageMut, SessionId},
@@ -368,7 +368,7 @@ pub struct Endpoint {
     peers: HashMap<PeerId, Peer>,
     /// State shared with [`HotPath`]s.
     hot: Arc<HotShared>,
-    doorbell_tx: mpsc::Sender<Doorbell>,
+    doorbell_tx: DoorbellSender,
     /// Notifications from the fast path.
     ///
     /// Unbounded, but a bell only sends again after control resets it, so a peer can't have
@@ -412,7 +412,7 @@ impl Endpoint {
             state,
             peers: HashMap::new(),
             hot,
-            doorbell_tx,
+            doorbell_tx: DoorbellSender::new(doorbell_tx),
             doorbell_rx,
         }
     }
@@ -429,6 +429,18 @@ impl Endpoint {
     #[doc(hidden)]
     pub fn process_doorbells(&mut self, now: Instant) -> EventResult {
         self.process_doorbells_counted(now).0
+    }
+
+    /// Call `waker` from the fast path whenever it rings a doorbell, so that the owner of this
+    /// endpoint knows to call [`Endpoint::process_doorbells`] soon. Replaces any earlier waker.
+    ///
+    /// The waker runs on whichever thread rang the bell, just after the notification is queued,
+    /// so it should be cheap and must not block: setting a flag or notifying a task is typical.
+    /// Each bell rings at most once until control resets it, so it's called rarely: about twice
+    /// per peer per keepalive period, plus once per rotation.
+    #[doc(hidden)]
+    pub fn set_doorbell_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.doorbell_tx.set_waker(Some(Box::new(waker)));
     }
 
     /// [`Endpoint::process_doorbells`], also returning how many notifications there were.

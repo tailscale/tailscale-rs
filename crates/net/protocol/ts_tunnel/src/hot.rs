@@ -57,7 +57,43 @@ pub struct PeerHot {
     rx_doorbell: AtomicBool,
     /// Set by the fast path when the send key is due for rotation.
     tx_doorbell: AtomicBool,
-    bells: mpsc::Sender<Doorbell>,
+    bells: DoorbellSender,
+}
+
+/// A function the fast path calls after queueing a doorbell, so whoever runs
+/// [`Endpoint::process_doorbells`](crate::Endpoint::process_doorbells) can wake up. See
+/// [`Endpoint::set_doorbell_waker`](crate::Endpoint::set_doorbell_waker).
+pub(crate) type DoorbellWaker = Box<dyn Fn() + Send + Sync>;
+
+/// The fast path's end of the doorbell channel, plus the endpoint's waker.
+#[derive(Clone)]
+pub(crate) struct DoorbellSender {
+    tx: mpsc::Sender<Doorbell>,
+    /// Shared by every peer of one endpoint, so setting it reaches peers created earlier.
+    waker: Arc<ArcSwapOption<DoorbellWaker>>,
+}
+
+impl DoorbellSender {
+    pub(crate) fn new(tx: mpsc::Sender<Doorbell>) -> Self {
+        Self {
+            tx,
+            waker: Arc::default(),
+        }
+    }
+
+    /// Replace the waker called after each notification.
+    pub(crate) fn set_waker(&self, waker: Option<DoorbellWaker>) {
+        self.waker.store(waker.map(Arc::new));
+    }
+
+    fn send(&self, msg: Doorbell) {
+        // Control dropped the receiver: the endpoint is gone, and nobody cares.
+        if self.tx.send(msg).is_ok()
+            && let Some(waker) = &*self.waker.load()
+        {
+            waker();
+        }
+    }
 }
 
 impl core::fmt::Debug for PeerHot {
@@ -71,7 +107,7 @@ impl core::fmt::Debug for PeerHot {
 }
 
 impl PeerHot {
-    pub(crate) fn new(peer: PeerId, bells: mpsc::Sender<Doorbell>) -> Self {
+    pub(crate) fn new(peer: PeerId, bells: DoorbellSender) -> Self {
         Self {
             peer,
             send: ArcSwapOption::empty(),
@@ -84,7 +120,7 @@ impl PeerHot {
     /// A `PeerHot` whose doorbells go nowhere, for tests that don't have an endpoint.
     #[cfg(test)]
     pub(crate) fn detached(peer: PeerId) -> Arc<Self> {
-        Arc::new(Self::new(peer, mpsc::channel().0))
+        Arc::new(Self::new(peer, DoorbellSender::new(mpsc::channel().0)))
     }
 
     /// The peer this state belongs to.
@@ -123,8 +159,7 @@ impl PeerHot {
         if bell.load(Ordering::Relaxed) || bell.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Control dropped the receiver: the endpoint is gone, and nobody cares.
-        let _ = self.bells.send(msg);
+        self.bells.send(msg);
     }
 
     /// Tell control data was received from this peer.
