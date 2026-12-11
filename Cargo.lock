@@ -6940,6 +6940,7 @@ dependencies = [
 name = "ts_udp"
 version = "0.8.0"
 dependencies = [
+ "bytes",
  "divan",
  "libc",
  "socket2",

@@ -1,9 +1,9 @@
 [package]
 name = "ts_udp"
 version.workspace = true
-description = "batched UDP sends (GSO, sendmmsg) for tailscale's direct underlay"
+description = "batched UDP sends and receives (GSO, GRO, sendmmsg, recvmmsg) for tailscale's direct underlay"
 categories = ["network-programming"]
-keywords = ["tailscale", "udp", "gso", "sendmmsg"]
+keywords = ["tailscale", "udp", "gso", "gro", "recvmmsg"]
 
 repository.workspace = true
 edition.workspace = true
@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 socket2 = "0.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -24,4 +25,8 @@ workspace = true
 
 [[bench]]
 name = "send"
+harness = false
+
+[[bench]]
+name = "recv"
 harness = false

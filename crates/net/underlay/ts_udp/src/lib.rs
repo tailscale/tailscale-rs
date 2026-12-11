@@ -1,4 +1,6 @@
-//! Batched UDP sends for the direct underlay.
+//! Batched UDP sends and receives for the direct underlay.
+//!
+//! # Sending
 //!
 //! A [`Socket`] wraps a UDP socket that any number of threads may send on at once. Each thread
 //! sends with its own [`Sender`], which holds the buffers a send needs, so threads never wait for
@@ -33,6 +35,45 @@
 //! exceptions are `EMSGSIZE`, and `EINVAL` on a socket where GSO has already worked: those can
 //! come from one destination's path MTU, so only that super-datagram is resent without GSO. Each
 //! resend is counted in [`SendStats::gso_fallbacks`].
+//!
+//! # Receiving
+//!
+//! A [`Receiver`] reads a socket in batches, from one thread (or task) at a time. Each
+//! [`Receiver::recv`] reads up to a given number of *messages*, depending on its [`RecvMode`]:
+//!
+//! - [`RecvMode::Gro`] (Linux 5.0+): one `recvmmsg` with `UDP_GRO` enabled on the socket. The
+//!   kernel coalesces consecutive datagrams of one flow with the same length (the last of which
+//!   may be shorter) into one message of up to 64 KiB, and a `UDP_GRO` control message gives
+//!   the segment size, so a message holds an unknown number of datagrams until it's read. A
+//!   datagram of a different length ends a run, so small control datagrams (disco, STUN) mixed
+//!   in with bulk traffic arrive as messages of their own.
+//! - [`RecvMode::Recvmmsg`] (Linux): one `recvmmsg`, a datagram per message. Used when the
+//!   kernel doesn't know `UDP_GRO`.
+//! - [`RecvMode::RecvFrom`]: one `recv_from` per datagram, until the socket is empty or the
+//!   batch is full. The only mode on other platforms, and the fallback if `recvmmsg` is
+//!   unavailable (`ENOSYS`), counted in [`RecvStats::fallbacks`].
+//!
+//! Every mode delivers the same datagrams, in order, each with its source address.
+//!
+//! # Memory
+//!
+//! Each message is received into its own slab of [`SLAB_LEN`] (64 KiB) bytes. A message of at
+//! least [`COPY_BELOW`] (32 KiB) bytes is split into its datagrams without copying: each is a
+//! `BytesMut` that shares the slab, and the slab is freed (or reused) only once all of them have
+//! been dropped. Shorter messages, which includes every datagram that GRO didn't coalesce, are
+//! copied into buffers of their own and the slab is reused at once, so the zero-copy path can't
+//! pin 64 KiB for a 100-byte datagram.
+//!
+//! So while every datagram of a message is alive, the memory held is at most 2× their bytes.
+//! The worst case is a consumer that keeps one datagram of a message and drops the rest: that
+//! datagram keeps the whole 64 KiB slab alive. Bounded either way by 64 KiB per live received
+//! datagram; anything holding received datagrams for long should copy them.
+//!
+//! A receiver also holds up to [`Receiver::max_msgs`] slabs to read into, and as many again of
+//! split slabs waiting to be reused: at most `2 × max_msgs × 64 KiB` (4 MiB with 32 messages per
+//! call) of its own, besides what consumers hold. Reuse only checks the oldest split slab, since
+//! consumers usually finish with datagrams in the order they arrived; when it's still in use, a
+//! new slab is allocated ([`RecvStats::slab_allocs`]).
 
 use std::{
     io,
@@ -43,6 +84,11 @@ use std::{
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod recv;
+#[cfg(target_os = "linux")]
+mod recv_linux;
+
+pub use recv::{COPY_BELOW, MAX_RECV_MSGS, Receiver, RecvMode, RecvStats, SLAB_LEN};
 
 /// Most segments in one GSO super-datagram. Linux's `UDP_MAX_SEGMENTS` is 64 on every kernel with
 /// GSO (newer ones allow 128).
@@ -341,5 +387,7 @@ fn send_each<P: AsRef<[u8]>>(
     Ok(())
 }
 
+#[cfg(test)]
+mod recv_tests;
 #[cfg(test)]
 mod tests;
