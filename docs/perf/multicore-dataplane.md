@@ -93,8 +93,8 @@ Each step can be measured on its own, and the profile above predicts what it sho
    - **Done: the receive path off the actor mailbox** (5c20de7). Each socket is read on its own
      task, which reserves ingress room and hands batches straight to the dataplane.
    - **Done: GSO sends from the crypto workers** (`ts_udp`, `UnderlaySink`; see below).
-   - **To do:** `recvmmsg` + GRO receive, with reservations sized as a soft limit (a GRO message
-     holds an unknown number of segments until it's read).
+   - **Done: `recvmmsg` + GRO receive** (`ts_udp::Receiver`), with soft-limit reservations; see
+     "Receiving with GRO" below.
 3. **Sharded smoltcp**, with app handles that share an SPSC byte ring with their shard instead of
    sending a command per operation.
 
@@ -284,9 +284,10 @@ to control. Control handles it in `Endpoint::process_doorbells`.
   never had a defined relative order, so none is lost.
 - **Order means arrival order, not nonce order.** The wire already looks ordered: the SRD run had
   `ooo=0` in both directions. Resequencing by counter would need gap timeouts.
-- **Chunk unit:** packets with the same receiver ID, taken from one GRO batch from one `recvmsg`.
-  A batch comes from one underlay 5-tuple, but it can straddle a key rotation, so it has to be
-  split by receiver ID before `open_chunk`. A packet with a mismatched ID returns
+- **Chunk unit:** packets with the same receiver ID, taken from one receive batch, and at most
+  `MAX_FAST_RUN` (64) of them. A batch comes from one underlay 5-tuple, but it can straddle a key
+  rotation, so it has to be split by receiver ID before `open_chunk`. Without the cap, a GRO batch
+  from one peer (16 messages × 7 jumbo datagrams) would be one chunk on one worker. A packet with a mismatched ID returns
   `WrongSession`. Never wait for a chunk to fill; a lone packet goes out as a chunk of one.
 - **Slow-path data takes ring slots too.** A run of packets that goes to the slow path reserves
   the next slot and fills it inline. Without that, the first packet of a new session (confirmed on
@@ -306,8 +307,9 @@ to control. Control handles it in `Endpoint::process_doorbells`.
   - On the first rig run, the ingress queue *dropped* packets when full (11–16K drops per 30 s
     run, at a 512-packet limit). That kept TCP's congestion window below its buffer.
   - Direct UDP now reserves room in the ingress queue before it reads the socket
-    (`UnderlayTx::reserve`). It reads at most that many datagrams and otherwise leaves them in the
-    kernel buffer. The time spent waiting shows up as `rxwait` in the run summary. DERP still
+    (`UnderlayTx::reserve`). It reads at most that many datagrams, or with GRO that many
+    messages (`reserve_soft`, see "Receiving with GRO"), and otherwise leaves them in the kernel
+    buffer. The time spent waiting shows up as `rxwait` in the run summary. DERP still
     drops. In theory, when a downstream
   queue is full the drain drops the packet and counts it, because stalling would block every flow
   behind it. In step 1 the overlay (netstack) queue is unbounded, so there is nothing to drop at
@@ -316,8 +318,8 @@ to control. Control handles it in `Endpoint::process_doorbells`.
   1.5 ms of queue when full, and that matters for the RTT goal. Size it from
   `tsrs_queue_crypto_ring_pkts_peak` and `steps_ring_full` on the rig.
 - **Buffers:** `PacketMut` is backed by `BytesMut`. Splitting a GRO buffer into segments uses
-  reference counts and doesn't copy. The pool has to account for one slow consumer keeping a
-  64 KiB slab alive.
+  reference counts and doesn't copy. As built, see "Receiving with GRO": messages under 32 KiB
+  are copied out instead, so a slab is only pinned by datagrams that filled half of it.
 
 ### Smaller items
 
@@ -401,6 +403,40 @@ per packet, 0.45 cores, 85% kernel, mailbox at its cap of 64. Growing TCP buffer
   actor 14.2 Gbit/s, from the workers with GSO 18.0. With 1 worker, GSO from the worker (8.1) is
   slower than through the actor (8.7), because there's no longer a second thread sending in
   parallel.
+
+### Receiving with GRO
+
+The socket readers call `recvmmsg` with `UDP_GRO` on (`ts_udp::Receiver`), 16 messages per call by
+default (`TS_RS_BENCH_UDP_RX_MSGS`). `TS_RS_BENCH_UDP_GRO=0` keeps the per-datagram reader.
+
+- **Soft-limit reservations.** One GRO message holds an unknown number of datagrams until it's
+  read, so `UnderlayTx::reserve_soft` grants permission for one read of up to N *messages*.
+  Whatever that read returns is admitted, even past the ingress limit, and nothing that was read
+  is dropped. No reservation of either kind is granted again until the queue is back under the
+  limit. A read can overshoot by `messages × (segments − 1)` datagrams, at most `messages ×
+  64 KiB` (1 MiB at 16 messages), once per socket task. The overshoot shows up as the
+  `dp_ul_over` peak in the run summary (`tsrs_queue_underlay_ingress_over_pkts`).
+- **Buffers.** Each message lands in its own 64 KiB `BytesMut`. Messages of 32 KiB or more are
+  split into datagrams with `split_to`, which doesn't copy. Shorter ones (which includes every
+  datagram GRO didn't coalesce) are copied out, and their slab is reused right away. A slab is
+  therefore pinned only by datagrams that filled at least half of it. That's at most 2× their
+  bytes while the whole message is alive, and 64 KiB per datagram if a consumer keeps just one.
+  Split slabs are kept FIFO and reclaimed oldest-first with `try_reclaim`. A receiver holds at
+  most `2 × messages × 64 KiB` (2 MiB at 16). Reuse measured the same as fresh allocation.
+- **Loopback bench** (8 vCPU dev box), 64 × 8832-byte datagrams:
+  - GRO: 211 Gbit/s in 1 syscall;
+  - GRO with the datagrams dropped on another thread: 155;
+  - plain `recvmmsg`: 89;
+  - `recv_from`, about the old reader: 88, in 64 syscalls.
+
+  The copy to user space dominates, so `recvmmsg` alone barely helps. GRO wins with fewer,
+  larger copies and no second copy into a `PacketMut`. Loopback doesn't include the NIC's or
+  softirq's share of GRO.
+- **Metrics:**
+  - New counters: `tsrs_direct_rx_{msgs,gro_msgs,gro_pkts,copied_msgs,slab_allocs,dropped,fallbacks,ingress_over_pkts}`.
+  - `rx_pkts` still counts datagrams.
+  - `rx_syscalls` now counts `recvmmsg` calls. A short read ends a batch, so there's no final
+    would-block call per batch any more.
 
 ### Testing
 
