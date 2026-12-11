@@ -1,0 +1,27 @@
+[package]
+name = "ts_udp"
+version.workspace = true
+description = "batched UDP sends (GSO, sendmmsg) for tailscale's direct underlay"
+categories = ["network-programming"]
+keywords = ["tailscale", "udp", "gso", "sendmmsg"]
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+socket2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+divan.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "send"
+harness = false

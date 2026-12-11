@@ -90,6 +90,7 @@ Crates that communicate with other Tailscale nodes on the tailnet. The data plan
 
   - [`ts_transport`](crates/net/ts_transport/src/lib.rs): traits that define transports and how they move traffic in and out of the overlay/underlay network.
   - [`ts_derp`](crates/net/underlay/ts_derp/src/lib.rs): an underlay transport that exchanges packets between nodes via Designated Encrypted Relay for Packets (DERP) relay servers.
+  - [`ts_udp`](crates/net/underlay/ts_udp/src/lib.rs): batched UDP sends (GSO, `sendmmsg`) that many threads can make on one socket, used by the direct UDP underlay's crypto workers.
 
 #### Tunneling
 

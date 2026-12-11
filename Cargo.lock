@@ -6923,6 +6923,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts_udp"
+version = "0.8.0"
+dependencies = [
+ "divan",
+ "libc",
+ "socket2",
+]
+
+[[package]]
 name = "ts_util"
 version = "0.8.0"
 dependencies = [
