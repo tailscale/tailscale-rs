@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (ts_dataplane): `async_tokio::UnderlaySink` and `UnderlaySinkWriter`, and
+  `DataPlane::set_underlay_sink`. An underlay transport with a sink has the crypto workers send
+  the packets they encrypt themselves, blocking while it's full, instead of queueing them for the
+  transport's task. Everything the dataplane task sends still goes through the queue. New
+  metrics: `tsrs_crypto_sink_pkts` and `tsrs_crypto_sink_batches`; `tsrs_crypto_send_ns` now
+  includes time sending (and blocked) in sinks.
+
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one
   level. `MetricsRegistry::snapshot_and_reset_peaks` restarts the peaks for a periodic sampler;

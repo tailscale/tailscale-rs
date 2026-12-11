@@ -14,15 +14,20 @@
 //!   delivers every completed chunk, in order, to the overlay transports.
 //! - **Transmit.** The task routes packets to peers as before, and hands those for peers with a
 //!   current send key to a worker chosen by a hash of each packet's inner flow, so one flow is
-//!   always sealed by one worker, in order. The worker seals the chunk and queues it for its
-//!   underlay transport. If the key expired or went away in the meantime, it hands the packets
-//!   back to the task, which sends them through the endpoint (queueing them and handshaking).
+//!   always sealed by one worker, in order. The worker seals the chunk and, if its underlay
+//!   transport has an [`UnderlaySink`], sends it there itself (blocking while the transport is
+//!   full); otherwise it queues it for the transport. If the key expired or went away in the
+//!   meantime, it hands the packets back to the task, which sends them through the endpoint
+//!   (queueing them and handshaking).
 //! - **Timers.** Where the endpoint would update keepalive or rotation timers, the fast path
 //!   rings a doorbell instead, and the endpoint wakes the task to process it.
 //!
 //! Everything in between is bounded: the ring by packets (backpressure: the task stops reading
 //! its underlay input while it's full), and packets queued for sealing (the task stops reading its
-//! overlay input). Neither adds a place where packets are dropped.
+//! overlay input). Neither adds a place where packets are dropped. A packet counts against the
+//! sealing budget until its worker has sent or queued it, so a worker blocked on a full sink
+//! pushes back on the overlay too. While it's blocked, it doesn't decrypt either: chunks already
+//! queued for it wait, though new ones go to less loaded workers.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -41,7 +46,7 @@ use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::{HotPath, RecvKey};
 
-use super::{QueueMetrics, ToOverlay, Tx, UnderlayQueue};
+use super::{QueueMetrics, ToOverlay, Tx, UnderlayQueue, UnderlaySink, UnderlaySinkWriter};
 use crate::{
     DataplaneMetrics, FastSeal, InboundPolicy, overlay_router,
     ring::{Drain, ReleaseRing, Ticket},
@@ -141,8 +146,15 @@ metric_set! {
         pub drain_ns: Counter,
         /// Time spent encrypting.
         pub seal_ns: Counter,
-        /// Time spent queueing encrypted packets for underlay transports.
+        /// Time spent handing encrypted packets to underlay transports: queueing them, or sending
+        /// them through the transport's [`UnderlaySink`], including any time blocked there
+        /// waiting for the transport to have room.
         pub send_ns: Counter,
+        /// Encrypted packets sent through an [`UnderlaySink`], rather than queued for the
+        /// transport's task.
+        pub sink_pkts: Counter,
+        /// Calls to [`UnderlaySinkWriter::send`]. Divided into `sink_pkts`, packets per call.
+        pub sink_batches: Counter,
         /// Chunks decrypted.
         pub open_chunks: Counter,
         /// Packets in the chunks decrypted. Divided by `open_chunks`, the mean chunk size.
@@ -368,6 +380,7 @@ impl Pool {
                     metrics: registry.register(),
                     crypto: registry.register(),
                     deliver: HashMap::new(),
+                    writers: HashMap::new(),
                 };
                 let handle = thread::Builder::new()
                     .name(format!("ts-crypto-{i}"))
@@ -566,6 +579,9 @@ impl Drain<RxChunk> for Deliver<'_> {
     }
 }
 
+/// A worker's writer for a sink, with the sink it came from.
+type SinkWriter = (Arc<dyn UnderlaySink>, Box<dyn UnderlaySinkWriter>);
+
 struct Worker {
     index: usize,
     shared: Arc<Shared>,
@@ -574,6 +590,8 @@ struct Worker {
     metrics: Registered<DataplaneMetrics>,
     crypto: Registered<CryptoMetrics>,
     deliver: HashMap<OverlayTransportId, Vec<PacketMut>>,
+    /// This worker's writer for each transport's sink, with the sink it came from.
+    writers: HashMap<UnderlayTransportId, SinkWriter>,
 }
 
 impl Worker {
@@ -716,6 +734,14 @@ impl Worker {
                     let Some(queue) = snapshot.underlay.get(&transport) else {
                         continue;
                     };
+                    let packets = match &queue.sink {
+                        Some(sink) => match self.sink_send(transport, sink, &ep, packets) {
+                            Ok(()) => continue,
+                            // The sink can't take them; the transport's task may.
+                            Err(rest) => rest,
+                        },
+                        None => packets,
+                    };
                     if let Ok(dropped) = queue.send((ep, packets))
                         && dropped > 0
                     {
@@ -745,6 +771,38 @@ impl Worker {
             .send_ns
             .add(end.duration_since(after_seal).as_nanos() as usize);
         end
+    }
+}
+
+impl Worker {
+    /// Send sealed packets through a transport's sink, with this worker's writer for it.
+    fn sink_send(
+        &mut self,
+        transport: UnderlayTransportId,
+        sink: &Arc<dyn UnderlaySink>,
+        ep: &ts_transport::DynEndpoint,
+        packets: Vec<PacketMut>,
+    ) -> Result<(), Vec<PacketMut>> {
+        let writer = match self.writers.get_mut(&transport) {
+            Some((had, writer)) if Arc::ptr_eq(had, sink) => writer,
+            _ => {
+                let writer = sink.writer();
+                &mut self
+                    .writers
+                    .entry(transport)
+                    .insert_entry((sink.clone(), writer))
+                    .into_mut()
+                    .1
+            }
+        };
+        let n = packets.len();
+        let shutdown = &self.shared.shutdown;
+        let stop = || shutdown.load(Ordering::Relaxed);
+        self.crypto.sink_batches.inc();
+        let res = writer.send(ep, packets, &stop);
+        let unsent = res.as_ref().err().map_or(0, Vec::len);
+        self.crypto.sink_pkts.add(n - unsent);
+        res
     }
 }
 

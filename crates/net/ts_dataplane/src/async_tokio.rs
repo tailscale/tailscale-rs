@@ -29,6 +29,46 @@ mod crypto;
 
 pub use crypto::{CryptoConfig, CryptoMetrics};
 
+/// A way for crypto workers to send encrypted packets on an underlay transport themselves,
+/// synchronously, instead of queueing them for the transport's task. See
+/// [`DataPlane::set_underlay_sink`].
+///
+/// A transport whose task does one syscall per packet is a serial stage that every encrypted
+/// packet has to pass through. With a sink, each worker sends the packets it sealed, on its own
+/// thread, in whatever batches the transport can do best (such as UDP GSO).
+///
+/// Only workers use sinks, and only for data they encrypted on the fast path. Everything the
+/// dataplane task sends (handshakes, keepalives, disco, data it encrypted itself) still goes
+/// through the transport's queue, [`UnderlayRx`].
+pub trait UnderlaySink: Send + Sync + 'static {
+    /// A writer for one sending thread. Each worker asks for its own the first time it sends on
+    /// this transport, and keeps it.
+    fn writer(&self) -> Box<dyn UnderlaySinkWriter>;
+}
+
+/// One thread's handle for sending on an [`UnderlaySink`].
+pub trait UnderlaySinkWriter: Send {
+    /// Send `packets`, in order, to `ep`.
+    ///
+    /// Blocks while the transport has no room: that is how a slow transport pushes back on the
+    /// workers, and through them on the dataplane (whose tx budget fills while workers are
+    /// blocked) and on overlay transports. It must not drop packets for lack of room.
+    ///
+    /// While blocked, it should call `stop` now and then (say, every few milliseconds), and
+    /// return what it hasn't sent once that returns true: the dataplane is shutting down.
+    ///
+    /// Returns the packets it didn't send, if it can't send them at all (not its kind of
+    /// endpoint, the transport has closed, or `stop`): the caller queues them for the transport
+    /// instead, as if it had no sink. Errors sending particular packets are the writer's to count
+    /// and drop, as the transport's task would.
+    fn send(
+        &mut self,
+        ep: &DynEndpoint,
+        packets: Vec<PacketMut>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Vec<PacketMut>>;
+}
+
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
 // (this is a "sender handle for receive packets on the overlay", vs. "receive handle for sender
@@ -422,6 +462,8 @@ impl UnderlayRx {
 struct UnderlayQueue {
     tx: Tx<ToUnderlay>,
     budget: Arc<PacketBudget>,
+    /// Where crypto workers send instead, if the transport registered one.
+    sink: Option<Arc<dyn UnderlaySink>>,
 }
 
 impl UnderlayQueue {
@@ -729,6 +771,7 @@ impl DataPlane {
             let queue = UnderlayQueue {
                 tx,
                 budget: budget.clone(),
+                sink: None,
             };
             rest.underlay_transports.insert(id, queue);
             rest.publish();
@@ -762,6 +805,33 @@ impl DataPlane {
         self.transports_changed.notify_waiters();
 
         (id, self.overlay_up.clone(), rx)
+    }
+
+    /// Have crypto workers send the packets they encrypt for an underlay transport through `sink`,
+    /// instead of queueing them for it, or (with `None`) stop. Returns false if there's no such
+    /// transport.
+    ///
+    /// Packets the dataplane task sends still go through the transport's queue, so the transport
+    /// must keep reading its [`UnderlayRx`]. The two paths aren't ordered relative to each other.
+    /// That matters only where one inner flow's packets take both, which happens at the edges of
+    /// a session: packets queued during a handshake are sent by the task when it completes, while
+    /// later packets of the same flows may already be going out through the sink; likewise
+    /// packets a worker hands back because the session expired under it. TCP sees that as brief
+    /// reordering. Within each path, every flow's packets stay in order.
+    ///
+    /// Without crypto workers, the sink is never used.
+    pub async fn set_underlay_sink(
+        &self,
+        id: UnderlayTransportId,
+        sink: Option<Arc<dyn UnderlaySink>>,
+    ) -> bool {
+        let mut core = self.core_state.lock().await;
+        let Some(queue) = core.underlay_transports.get_mut(&id) else {
+            return false;
+        };
+        queue.sink = sink;
+        core.publish();
+        true
     }
 
     /// Set the most packets that may wait for the dataplane from all underlay transports combined.

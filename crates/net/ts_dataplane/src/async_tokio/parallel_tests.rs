@@ -58,7 +58,7 @@ impl Node {
     }
 }
 
-/// What a forwarder saw going from one node to the other.
+/// What went from one node to the other, through its forwarder or its sink.
 struct Wire {
     /// Receiver IDs of transport data messages.
     receiver_ids: StdMutex<HashSet<u32>>,
@@ -66,13 +66,97 @@ struct Wire {
     keepalives: StdMutex<Vec<Duration>>,
     /// Handshake initiations.
     initiations: AtomicUsize,
-    /// While set, the forwarder holds batches back.
+    /// Transport data messages with a payload that went through the forwarder (the transport's
+    /// queue).
+    queued_data: AtomicUsize,
+    /// Packets that went through the sink, if the sending node has one. All are data.
+    sink_pkts: AtomicUsize,
+    /// Times the sink gave up waiting because the dataplane was stopping.
+    sink_stops: AtomicUsize,
+    /// While set, the forwarder holds batches back, and the sink blocks.
     held: watch::Sender<bool>,
 }
 
 impl Wire {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            receiver_ids: StdMutex::default(),
+            keepalives: StdMutex::default(),
+            initiations: AtomicUsize::new(0),
+            queued_data: AtomicUsize::new(0),
+            sink_pkts: AtomicUsize::new(0),
+            sink_stops: AtomicUsize::new(0),
+            held: watch::Sender::new(false),
+        })
+    }
+
     fn hold(&self, hold: bool) {
         self.held.send_replace(hold);
+    }
+
+    fn record(&self, packets: &[PacketMut], t0: Instant, sink: bool) {
+        for p in packets {
+            match p.as_ref() {
+                [1, ..] => {
+                    self.initiations.fetch_add(1, Ordering::Relaxed);
+                }
+                [4, 0, 0, 0, a, b, c, d, ..] => {
+                    let id = u32::from_le_bytes([*a, *b, *c, *d]);
+                    self.receiver_ids.lock().unwrap().insert(id);
+                    // Header and tag only: an empty plaintext.
+                    if p.len() == 32 {
+                        self.keepalives.lock().unwrap().push(t0.elapsed());
+                    } else if !sink {
+                        self.queued_data.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                _ => {}
+            }
+            if sink {
+                assert!(
+                    p.len() > 32 && p.as_ref()[0] == 4,
+                    "only fast-path data goes through the sink"
+                );
+                self.sink_pkts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// A sink that hands packets straight to the other node, as a socket would, blocking while its
+/// wire is held.
+struct TestSink(Arc<SinkInner>);
+
+struct SinkInner {
+    to: UnderlayTx,
+    to_id: UnderlayTransportId,
+    wire: Arc<Wire>,
+    t0: Instant,
+}
+
+impl UnderlaySink for TestSink {
+    fn writer(&self) -> Box<dyn UnderlaySinkWriter> {
+        Box::new(TestSink(self.0.clone()))
+    }
+}
+
+impl UnderlaySinkWriter for TestSink {
+    fn send(
+        &mut self,
+        ep: &DynEndpoint,
+        packets: Vec<PacketMut>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Vec<PacketMut>> {
+        let s = &*self.0;
+        while *s.wire.held.borrow() {
+            if stop() {
+                s.wire.sink_stops.fetch_add(1, Ordering::Relaxed);
+                return Err(packets);
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        s.wire.record(&packets, s.t0, true);
+        s.to.send((s.to_id, ep.clone(), packets)).map_err(|e| e.0.2)
     }
 }
 
@@ -158,22 +242,7 @@ async fn forward(
     while let Some((ep, packets)) = from.recv().await {
         // Can't fail: `wire` holds the sender.
         let _held = held.wait_for(|h| !h).await;
-        for p in &packets {
-            match p.as_ref() {
-                [1, ..] => {
-                    wire.initiations.fetch_add(1, Ordering::Relaxed);
-                }
-                [4, 0, 0, 0, a, b, c, d, ..] => {
-                    let id = u32::from_le_bytes([*a, *b, *c, *d]);
-                    wire.receiver_ids.lock().unwrap().insert(id);
-                    // Header and tag only: an empty plaintext.
-                    if p.len() == 32 {
-                        wire.keepalives.lock().unwrap().push(t0.elapsed());
-                    }
-                }
-                _ => {}
-            }
-        }
+        wire.record(&packets, t0, false);
         if to.send((to_id, ep, packets)).is_err() {
             return;
         }
@@ -189,19 +258,38 @@ async fn pair(workers: usize) -> Pair {
 }
 
 async fn pair_with(config_a: CryptoConfig, config_b: CryptoConfig) -> Pair {
+    pair_with_sinks(config_a, config_b, (false, false)).await
+}
+
+/// [`pair_with`], with A's and B's workers sending through a [`TestSink`] where `sinks` says so.
+async fn pair_with_sinks(
+    config_a: CryptoConfig,
+    config_b: CryptoConfig,
+    sinks: (bool, bool),
+) -> Pair {
     let (key_a, key_b) = (NodeKeyPair::random(), NodeKeyPair::random());
     let (a, a_id, a_out, a_in) = node(config_a, key_a.clone(), key_b.public, A_IP, B_IP).await;
     let (b, b_id, b_out, b_in) = node(config_b, key_b, key_a.public, B_IP, A_IP).await;
-    let wire = || {
-        Arc::new(Wire {
-            receiver_ids: StdMutex::default(),
-            keepalives: StdMutex::default(),
-            initiations: AtomicUsize::new(0),
-            held: watch::Sender::new(false),
-        })
-    };
-    let (a_to_b, b_to_a) = (wire(), wire());
+    let (a_to_b, b_to_a) = (Wire::new(), Wire::new());
     let t0 = Instant::now();
+    for (on, from, from_id, to, to_id, wire) in [
+        (sinks.0, &a, a_id, &b_in, b_id, &a_to_b),
+        (sinks.1, &b, b_id, &a_in, a_id, &b_to_a),
+    ] {
+        if on {
+            let sink = TestSink(Arc::new(SinkInner {
+                to: to.clone(),
+                to_id,
+                wire: wire.clone(),
+                t0,
+            }));
+            assert!(
+                from.dp
+                    .set_underlay_sink(from_id, Some(Arc::new(sink)))
+                    .await
+            );
+        }
+    }
     let tasks = vec![
         tokio::spawn(run(a.dp.clone())),
         tokio::spawn(run(b.dp.clone())),
@@ -316,7 +404,11 @@ struct Outcome {
 /// Bidirectional traffic over several flows: packets queued before the handshake (slow path),
 /// then steady traffic, then a key rotation mid-stream, then more traffic on the new session.
 async fn mixed_workload(workers: usize) -> (Outcome, Pair) {
-    let mut p = pair(workers).await;
+    mixed_workload_on(pair(workers).await).await
+}
+
+/// [`mixed_workload`] on a given pair.
+async fn mixed_workload_on(mut p: Pair) -> (Outcome, Pair) {
     // The dataplanes' clock: real time plus an offset the test moves to make rotation due, so
     // timers stay far in the (real) future and nothing but traffic drives the sessions.
     let offset = Arc::new(AtomicU64::new(0));
@@ -404,21 +496,140 @@ async fn workers_deliver_the_same_packets_in_the_same_order() {
     }
     // Nothing was lost or rejected in either.
     for node in [&p0.a, &p0.b, &p4.a, &p4.b] {
-        for drop in [
-            "drop_ingress_full",
-            "drop_egress_full",
-            "drop_replay_duplicate",
-            "drop_replay_too_old",
-            "drop_decrypt",
-            "drop_unknown_session",
-            "drop_src_filter",
-            "drop_packet_filter",
-            "drop_no_route",
-            "drop_malformed",
-        ] {
-            assert_eq!(node.metric(&format!("tsrs_network_{drop}")), 0, "{drop}");
+        check_no_drops(node);
+    }
+}
+
+/// Nothing was lost or rejected.
+fn check_no_drops(node: &Node) {
+    for drop in [
+        "drop_ingress_full",
+        "drop_egress_full",
+        "drop_replay_duplicate",
+        "drop_replay_too_old",
+        "drop_decrypt",
+        "drop_unknown_session",
+        "drop_src_filter",
+        "drop_packet_filter",
+        "drop_no_route",
+        "drop_malformed",
+    ] {
+        assert_eq!(node.metric(&format!("tsrs_network_{drop}")), 0, "{drop}");
+    }
+}
+
+/// Workers sending through sinks deliver the same packets in the same order as the inline
+/// dataplane. Only fast-path data goes through a sink: handshakes, keepalives and data the
+/// dataplane task sends itself (here, what was queued before the first handshake) go through the
+/// transport's queue. A node without a sink queues everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sinks_deliver_the_same_packets_in_the_same_order() {
+    let (inline, _p0) = mixed_workload(0).await;
+    let config = CryptoConfig {
+        workers: 4,
+        ..CryptoConfig::default()
+    };
+    for sinks in [(true, true), (false, true)] {
+        let pair = pair_with_sinks(config.clone(), config.clone(), sinks).await;
+        let (outcome, p) = mixed_workload_on(pair).await;
+        assert_eq!(inline, outcome, "sinks {sinks:?}");
+
+        for (node, wire, sink) in [(&p.a, &p.a_to_b, sinks.0), (&p.b, &p.b_to_a, sinks.1)] {
+            let sink_pkts = wire.sink_pkts.load(Ordering::Relaxed) as u64;
+            assert_eq!(node.metric("tsrs_crypto_sink_pkts"), sink_pkts);
+            if sink {
+                // Unless a session expires under a worker (none does here), every packet sealed
+                // on the fast path goes through the sink.
+                assert!(sink_pkts > 0);
+                assert_eq!(node.metric("tsrs_crypto_seal_fallback_pkts"), 0);
+                assert_eq!(node.metric("tsrs_crypto_seal_pkts"), sink_pkts);
+            } else {
+                assert_eq!(sink_pkts, 0);
+            }
+            check_no_drops(node);
+        }
+        // The handshakes went through the queue, and so did the data A queued before the first
+        // one, which its dataplane task sent.
+        assert!(p.a_to_b.initiations.load(Ordering::Relaxed) >= 2);
+        assert!(p.a_to_b.queued_data.load(Ordering::Relaxed) >= 5 * FLOWS.len());
+        if sinks.1 {
+            assert_eq!(p.b_to_a.queued_data.load(Ordering::Relaxed), 0);
         }
     }
+}
+
+/// A sink that blocks pushes back on the dataplane: once the tx budget is full of packets
+/// waiting for blocked workers, the dataplane stops reading its overlay. Nothing is dropped,
+/// and everything arrives in order once the sink unblocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_sink_pushes_back_without_drops() {
+    let small = CryptoConfig {
+        workers: 2,
+        tx_packets: 8,
+        ..CryptoConfig::default()
+    };
+    let mut p = pair_with_sinks(small, CryptoConfig::inline(), (true, false)).await;
+    let mut at_b = Delivered::new();
+    p.a.send(vec![packet(A_IP, B_IP, 0, 0)]);
+    collect(&mut p.b, &mut at_b, 1).await;
+
+    p.a_to_b.hold(true);
+    let n = 300;
+    for seq in 1..=n {
+        p.a.send(vec![packet(A_IP, B_IP, (seq % 3) as usize, seq)]);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The workers hold at most the budget (plus the batch that reached it); the rest waits in
+    // the overlay queue.
+    assert!(p.a.metric("tsrs_dataplane_steps_tx_full") > 0);
+    let peak = p.a.metric("tsrs_queue_crypto_tx_pkts_peak");
+    assert!(
+        (1..=8 + OVERLAY_COALESCE_PKTS as u64).contains(&peak),
+        "peak {peak}"
+    );
+    assert!(p.a.metric("tsrs_dataplane_overlay_down_pkts") < u64::from(n));
+
+    p.a_to_b.hold(false);
+    collect(&mut p.b, &mut at_b, n as usize).await;
+    for (flow, seqs) in &at_b {
+        let want: Vec<u32> = (0..=n).filter(|s| s % 3 == u32::from(*flow)).collect();
+        assert_eq!(*seqs, want, "flow {flow}");
+    }
+    assert_eq!(p.a_to_b.sink_pkts.load(Ordering::Relaxed), n as usize);
+    check_no_drops(&p.a);
+    check_no_drops(&p.b);
+}
+
+/// A worker blocked in a sink gives up when the dataplane is dropped, rather than keeping the
+/// drop (which joins the workers) waiting forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_sink_stops_at_shutdown() {
+    let config = CryptoConfig {
+        workers: 1,
+        ..CryptoConfig::default()
+    };
+    let mut p = pair_with_sinks(config, CryptoConfig::inline(), (true, false)).await;
+    let mut at_b = Delivered::new();
+    p.a.send(vec![packet(A_IP, B_IP, 0, 0)]);
+    collect(&mut p.b, &mut at_b, 1).await;
+
+    p.a_to_b.hold(true);
+    p.a.send(vec![packet(A_IP, B_IP, 0, 1)]);
+    let wire = p.a_to_b.clone();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(wire.sink_stops.load(Ordering::Relaxed), 0);
+
+    // Drop every handle on A's dataplane: the pair's, and (once aborted) its run task's. The
+    // last one stops and joins the worker, which has to give up on the sink for that to finish.
+    drop(p);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while wire.sink_stops.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("worker still blocked in the sink");
+    assert_eq!(wire.sink_stops.load(Ordering::Relaxed), 1);
 }
 
 /// Run the dataplanes until nothing more happens, without letting tokio's paused clock advance
