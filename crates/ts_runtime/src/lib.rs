@@ -26,6 +26,8 @@ mod metrics;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
+#[doc(hidden)]
+pub mod netstack_io;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;

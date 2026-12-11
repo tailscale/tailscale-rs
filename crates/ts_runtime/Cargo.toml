@@ -64,6 +64,7 @@ socket2 = "0.6"
 libc = "0.2"
 
 [dev-dependencies]
+clap.workspace = true
 ts_metrics = { workspace = true, features = ["metrics"] }
 itertools.workspace = true
 tokio-test = "0.4"
@@ -75,3 +76,7 @@ metrics = ["ts_logtail", "ts_metrics/metrics"]
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "netstack_path"
+harness = false

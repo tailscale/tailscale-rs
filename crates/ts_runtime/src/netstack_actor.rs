@@ -5,34 +5,23 @@ use kameo::{
     message::{Context, Message},
 };
 use netstack::{
-    HasChannel,
     netcore::{Channel, NetstackControl},
     smoltcp::socket::tcp::RecoveryStats,
 };
 use tokio::{sync::Mutex, time::MissedTickBehavior};
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_metrics::{metric_set, metrics::Gauge, registry::Registered};
-use ts_packet::PacketMut;
+use ts_metrics::{metric_set, registry::Registered};
 use ts_transport::OverlayTransportId;
 
-use crate::{
-    Error,
-    env::Env,
-    task::Task,
-    task_metrics::{Monitored, monitored},
-};
+use crate::{Error, env::Env, netstack_io::NetstackQueueMetrics, task::Task};
 
 /// How often the netstack's TCP counters are copied into the metrics.
 const SYNC_TCP_METRICS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Most packets the netstack-to-dataplane relay hands over in one batch, matching how many the
-/// dataplane coalesces per step.
-const RELAY_BATCH: usize = 64;
-
 pub struct NetstackActor {
     channel: Channel,
     metrics: Registered<NetstackMetrics>,
-    /// Held so the queue gauges stay registered; the relay tasks and pipe hold clones.
+    /// Held so the queue gauges stay registered; the netstack's tasks hold clones.
     _queues: Registered<NetstackQueueMetrics>,
     /// The netstack's TCP totals when they were last copied into `metrics`.
     synced_tcp: RecoveryStats,
@@ -56,33 +45,6 @@ metric_set! {
     }
 }
 
-metric_set! {
-    /// Depths of the queues between the netstack and the dataplane. Each is also exported with a
-    /// `_peak` suffix.
-    struct NetstackQueueMetrics: "queue" {
-        /// Packets the netstack has sent that the relay to the dataplane hasn't taken yet.
-        netstack_egress_pkts: Gauge,
-        /// Packets relayed from the dataplane that the netstack hasn't taken yet.
-        netstack_ingress_pkts: Gauge,
-        /// Batches from the dataplane waiting for the relay to the netstack, read from the channel
-        /// before each receive.
-        overlay_up_batches: Gauge,
-    }
-}
-
-/// Reports a netstack pipe's depth to a gauge.
-struct PipeDepth(Gauge);
-
-impl netstack::DepthObserver for PipeDepth {
-    fn pushed(&self, n: usize) {
-        self.0.add(n);
-    }
-
-    fn popped(&self, n: usize) {
-        self.0.sub(n);
-    }
-}
-
 impl kameo::Actor for NetstackActor {
     type Args = (
         Env,
@@ -99,78 +61,14 @@ impl kameo::Actor for NetstackActor {
     ) -> Result<Self, Self::Error> {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
-        let queues = env.metrics.register::<NetstackQueueMetrics>();
-        let overlay_up_depth = queues.overlay_up_batches.clone();
-
-        let (
-            mut netstack,
-            netstack::WakingPipe {
-                rx: mut netstack_down_rx,
-                tx: netstack_down_tx,
-            },
-        ) = netstack::piped_observed(
-            config,
-            Some(Arc::new(PipeDepth(queues.netstack_egress_pkts.clone()))),
-            Some(Arc::new(PipeDepth(queues.netstack_ingress_pkts.clone()))),
-        );
-        let channel = netstack.command_channel();
-
-        Task::spawn_link(
-            &slf,
-            monitored(Monitored::Netstack, env.metrics.register(), async move {
-                netstack.run_tokio().await;
-            }),
-        )
-        .await;
-
-        // Netstack to dataplane. Takes every packet waiting (up to RELAY_BATCH) per wakeup, so the
-        // dataplane gets real batches, and hands the netstack's buffers over without copying them.
-        let relay_down_metrics = env.metrics.register();
-        Task::spawn_link(
-            &slf,
-            monitored(Monitored::RelayDown, relay_down_metrics, async move {
-                while let Some(first) = netstack_down_rx.recv_async().await {
-                    let mut batch = Vec::with_capacity(RELAY_BATCH);
-                    batch.push(PacketMut::from(first));
-                    while batch.len() < RELAY_BATCH
-                        && let Some(buf) = netstack_down_rx.try_recv()
-                    {
-                        batch.push(PacketMut::from(buf));
-                    }
-                    if netstack_up.send((id, batch)).is_err() {
-                        break;
-                    }
-                }
-
-                tracing::warn!("netstack downlink shut down!");
-            }),
-        )
-        .await;
-
-        let relay_up_metrics = env.metrics.register();
-        Task::spawn_link(
-            &slf,
-            monitored(Monitored::RelayUp, relay_up_metrics, async move {
-                // NetstackActor is supervised, so the same netstack down channel may be handed to
-                // another actor instance if this one panics. We hold this mutex open indefinitely,
-                // relying on the Drop of this future to clean it up when the owning joinset drops.
-                let mut netstack_down = netstack_down.lock().await;
-
-                loop {
-                    overlay_up_depth.set(netstack_down.len());
-                    let Some(bufs) = netstack_down.recv().await else {
-                        break;
-                    };
-                    for buf in bufs {
-                        let buf: PacketMut = buf;
-                        netstack_down_tx.send_bytes_async(buf.into()).await;
-                    }
-                }
-
-                tracing::warn!("netstack uplink shut down!");
-            }),
-        )
-        .await;
+        let crate::netstack_io::NetstackIo {
+            channel,
+            queues,
+            tasks,
+        } = crate::netstack_io::connect(config, id, netstack_up, netstack_down, &env.metrics);
+        for task in tasks {
+            Task::spawn_link(&slf, task).await;
+        }
 
         env.scheduler
             .tell(
