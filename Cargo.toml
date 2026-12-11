@@ -168,6 +168,9 @@ ts_test_util = { path = "crates/utils/ts_test_util" }
 ts_time = { path = "crates/utils/ts_time", version = "0.8.0" }
 
 [workspace.lints.rust]
+# `tokio_unstable` is set by .cargo/config.toml for tokio's unstable runtime options (tsperf's
+# `TS_RS_BENCH_TOKIO_LIFO_SLOT`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 closure_returning_async_block = "warn"
 let_underscore = "warn"
 missing_docs = "warn"

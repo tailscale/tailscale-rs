@@ -1,0 +1,5 @@
+# tokio's unstable APIs, for benchmark experiments with its scheduler (tsperf's
+# `TS_RS_BENCH_TOKIO_LIFO_SLOT`). This only adds APIs; tokio behaves the same unless they're used.
+# A RUSTFLAGS environment variable replaces this, and the code still builds without it.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

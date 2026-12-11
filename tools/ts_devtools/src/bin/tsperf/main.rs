@@ -44,6 +44,36 @@ use proto::Mode;
 pub(crate) type Result<T> =
     core::result::Result<T, Box<dyn core::error::Error + Send + Sync + 'static>>;
 
+/// Whether tokio's multi-threaded scheduler uses its LIFO slot: `1` (tokio's default) or `0`.
+///
+/// A task woken from a worker thread goes into that worker's LIFO slot, which other workers
+/// can't steal from, so it waits for the waking task's poll to end. The dataplane task is woken
+/// this way by the netstack's long polls. Disabling the slot needs a build with
+/// `--cfg tokio_unstable`, which the repo's `.cargo/config.toml` sets.
+const LIFO_SLOT: &str = "TS_RS_BENCH_TOKIO_LIFO_SLOT";
+
+/// The [`LIFO_SLOT`] setting: whether to use the LIFO slot.
+fn lifo_slot() -> Result<bool> {
+    match std::env::var(LIFO_SLOT).as_deref() {
+        Err(_) | Ok("1") => Ok(true),
+        Ok("0") => Ok(false),
+        Ok(v) => Err(format!("{LIFO_SLOT}={v:?}: expected 0 or 1").into()),
+    }
+}
+
+#[cfg(tokio_unstable)]
+fn disable_lifo_slot(rt: &mut tokio::runtime::Builder) -> Result<()> {
+    rt.disable_lifo_slot();
+    Ok(())
+}
+
+/// Without `tokio_unstable` tokio can't disable the slot, so fail rather than run a test that
+/// isn't what was asked for.
+#[cfg(not(tokio_unstable))]
+fn disable_lifo_slot(_rt: &mut tokio::runtime::Builder) -> Result<()> {
+    Err(format!("{LIFO_SLOT}=0 needs a build with --cfg tokio_unstable").into())
+}
+
 #[derive(Debug, Clone, clap::Parser)]
 #[command(about = "In-process load generator for tailscale-rs")]
 struct Args {
@@ -167,7 +197,7 @@ impl core::str::FromStr for Bitrate {
 }
 
 /// Settings that change what's measured: the runtime's hidden `TS_RS_BENCH_*` variables, tokio's
-/// worker count, smoltcp's build-time TCP reassembly limit, and whether this is a tailscale-rs or
+/// worker count and LIFO slot, smoltcp's build-time TCP reassembly limit, and whether this is a tailscale-rs or
 /// kernel run.
 pub fn settings() -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = std::env::vars()
@@ -179,6 +209,11 @@ pub fn settings() -> BTreeMap<String, String> {
             .metrics()
             .num_workers()
             .to_string(),
+    );
+    // main() refuses to start with a bad or unsupported value, so this is what the runtime uses.
+    out.insert(
+        "tokio_lifo_slot".into(),
+        u8::from(lifo_slot().unwrap_or(true)).to_string(),
     );
     out.insert(
         "tcp_reassembly_max_holes".into(),
@@ -261,6 +296,9 @@ fn main() -> Result<()> {
     rt.enable_all();
     if let Some(n) = args.workers {
         rt.worker_threads(n);
+    }
+    if !lifo_slot()? {
+        disable_lifo_slot(&mut rt)?;
     }
 
     rt.build()?.block_on(async move {

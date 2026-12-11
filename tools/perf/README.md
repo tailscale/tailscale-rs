@@ -77,6 +77,7 @@ The runtime reads these hidden, unsupported settings from the environment
 | `TS_RS_BENCH_CRYPTO_TX_PACKETS` | Outbound packets queued for the crypto workers before the dataplane stops reading overlays | 256 |
 | `TS_RS_BENCH_CRYPTO_SPIN_US` | How long an idle crypto worker spins before sleeping, µs | 50 |
 | `TOKIO_WORKER_THREADS` | Tokio worker threads (tokio's own variable; `tsperf --workers` overrides it) | one per CPU |
+| `TS_RS_BENCH_TOKIO_LIFO_SLOT` | Whether tsperf's tokio runtime uses its LIFO slot (1) or not (0). A task woken from a worker sits in that worker's unstealable LIFO slot until the waker's poll ends. 0 needs a `--cfg tokio_unstable` build, which `.cargo/config.toml` provides unless `RUSTFLAGS` is set; otherwise tsperf refuses to start | 1 |
 
 `tsperf -J` records the values each side ran with under `.start.tsperf.settings`.
 

@@ -30,7 +30,8 @@
 //! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
 //!
 //! The tokio worker count isn't the runtime's to set, since it runs on the caller's runtime;
-//! tokio's own `TOKIO_WORKER_THREADS` variable covers it.
+//! tokio's own `TOKIO_WORKER_THREADS` variable covers it. tsperf reads `TS_RS_BENCH_TOKIO_LIFO_SLOT`
+//! for its runtime's LIFO slot.
 
 use ts_dataplane::async_tokio::CryptoConfig;
 use ts_netstack_smoltcp::netcore::Config;
