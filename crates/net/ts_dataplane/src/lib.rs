@@ -412,6 +412,13 @@ fn transport_receiver_id(packet: &[u8]) -> Option<u32> {
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);
 
+/// Most packets in one fast-path run of received WireGuard data, and so in one decrypt chunk.
+///
+/// A GRO read from one peer can carry over a hundred jumbo datagrams with the same receiver ID.
+/// As one chunk, it would all go to one crypto worker; split, it spreads across them, and the
+/// release ring still delivers it in order.
+pub(crate) const MAX_FAST_RUN: usize = 64;
+
 /// A data plane subsystem that can be the subject of timer events.
 pub enum Subsystem {
     /// The wireguard component.
@@ -778,7 +785,7 @@ impl DataPlane {
 
     /// Split received WireGuard packets into runs for the fast and slow paths, keeping their
     /// order. Transport data for an established, unexpired session is fast; everything else is
-    /// slow.
+    /// slow. Each run has one receiver ID, and fast runs are at most [`MAX_FAST_RUN`] long.
     pub(crate) fn split_fast(&self, wireguard: Vec<PacketMut>) -> Vec<WgRun> {
         let now = self.now();
         let mut runs: Vec<WgRun> = vec![];
@@ -789,8 +796,15 @@ impl DataPlane {
             if let (Some(id), Some(WgRun::Fast(key, run))) = (id, runs.last_mut())
                 && u32::from(key.id()) == id
             {
-                run.push(packet);
                 n_fast += 1;
+                if run.len() < MAX_FAST_RUN {
+                    run.push(packet);
+                } else {
+                    // A new run (so a new ring slot and chunk) with the same key, so one peer's
+                    // large batch is decrypted by several workers and still released in order.
+                    let key = key.clone();
+                    runs.push(WgRun::Fast(key, vec![packet]));
+                }
                 continue;
             }
             let key = id

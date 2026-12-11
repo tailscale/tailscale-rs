@@ -797,6 +797,33 @@ async fn full_ring_pushes_back_without_drops() {
     assert!((1..=4).contains(&peak), "peak {peak}");
 }
 
+/// One large batch from a peer is decrypted as several chunks of at most `MAX_FAST_RUN`, so it
+/// spreads across workers, and still arrives in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_batches_split_into_bounded_chunks() {
+    let workers = CryptoConfig {
+        workers: 2,
+        ..CryptoConfig::default()
+    };
+    let mut p = pair_with(CryptoConfig::inline(), workers).await;
+    let mut at_b = Delivered::new();
+    p.a.send(vec![packet(A_IP, B_IP, 0, 0)]);
+    collect(&mut p.b, &mut at_b, 1).await;
+    let chunks_before = p.b.metric("tsrs_crypto_open_chunks");
+
+    // One overlay batch at A becomes one underlay batch for B.
+    let n = 3 * crate::MAX_FAST_RUN as u32 + 8;
+    p.a_to_b.hold(true);
+    p.a.send((1..=n).map(|seq| packet(A_IP, B_IP, 0, seq)).collect());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    p.a_to_b.hold(false);
+    collect(&mut p.b, &mut at_b, n as usize).await;
+
+    assert_eq!(at_b[&0], (0..=n).collect::<Vec<_>>());
+    let chunks = p.b.metric("tsrs_crypto_open_chunks") - chunks_before;
+    assert_eq!(chunks, 4, "chunks for one batch of {n}");
+}
+
 async fn run(dp: Arc<DataPlane>) {
     match dp.run().await {}
 }
