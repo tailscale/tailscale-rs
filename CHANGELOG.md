@@ -82,6 +82,8 @@ Put changes for the upcoming release here!
   ChaCha20-Poly1305 instead of RustCrypto's, about 2.5-3x faster per core. The wire format is
   unchanged. ts_tunnel now depends on aws-lc-rs, which the `tailscale` crate already pulled in
   through rustls.
+- Fixed (ts_tunnel): if a keepalive timer fired after its session had expired, that peer never
+  scheduled a keepalive again, on any later session.
 - **Breaking** (ts_tunnel): the WireGuard replay window grows from 192 to 8128 packets, so
   packets reordered by up to that many are still accepted. `EndpointStats::replay` is split into
   `replay_too_old` (counter fell behind the window) and `replay_duplicate`, and the

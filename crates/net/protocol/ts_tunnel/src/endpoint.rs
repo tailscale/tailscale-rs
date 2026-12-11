@@ -241,13 +241,17 @@ impl Peer {
         now: Instant,
         out: &mut EventResult,
     ) {
+        // The timer has fired, so its handle is spent whether or not we send anything. Leaving
+        // it in place would make `schedule_keepalive` think a timer is still pending, and no
+        // keepalive would ever be scheduled again.
+        self.keepalive = None;
+
         let Some(packet) = self.session.send_keepalive(now) else {
             tracing::trace!("send keepalive: session expired, skipping");
+            self.send_another_keepalive = false;
             return;
         };
         out.queue_to_peer(self.config.id, [packet]);
-
-        self.keepalive = None;
 
         if self.send_another_keepalive {
             self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -1075,6 +1079,40 @@ mod tests {
         assert_no_packets(&p.b_to_a);
         // B never receives packet(1), it was dropped when the first handshake failed.
         p.assert_received_at_b([packet(2)]);
+    }
+
+    /// A keepalive timer that fires after the session expired doesn't stop later sessions from
+    /// scheduling keepalives.
+    #[test]
+    fn keepalive_after_expiry() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        // Establish a session; B receiving data schedules a keepalive.
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+
+        // B doesn't run its timers until both the keepalive and the session are overdue.
+        let late = 3 + SESSION_LIFETIME.as_secs() + 10;
+        p.event_b(t.at(late));
+        assert_no_packets(&p.b_to_a);
+        p.event_a(t.at(late));
+        p.drop_a_to_b();
+
+        // A new session, and B receives data again: B must send a keepalive later.
+        p.send_from_a(t.at(late + 1), [packet(2)]);
+        p.recv_at_b(t.at(late + 2));
+        p.recv_at_a(t.at(late + 3));
+        p.recv_at_b(t.at(late + 4));
+        p.assert_received_at_b([packet(2)]);
+        assert_no_packets(&p.b_to_a);
+        p.event_b(t.at(late + 4 + KEEPALIVE_TIMEOUT.as_secs() + 1));
+        p.assert_b_to_a([TransportData]);
     }
 
     #[test]
