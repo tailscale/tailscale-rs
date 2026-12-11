@@ -70,7 +70,7 @@
 //! datagram; anything holding received datagrams for long should copy them.
 //!
 //! A receiver also holds up to [`Receiver::max_msgs`] slabs to read into, and as many again of
-//! split slabs waiting to be reused: at most `2 × max_msgs × 64 KiB` (4 MiB with 32 messages per
+//! split slabs waiting to be reused: at most `2 × max_msgs × 64 KiB` (2 MiB with 16 messages per
 //! call) of its own, besides what consumers hold. Reuse only checks the oldest split slab, since
 //! consumers usually finish with datagrams in the order they arrived; when it's still in use, a
 //! new slab is allocated ([`RecvStats::slab_allocs`]).

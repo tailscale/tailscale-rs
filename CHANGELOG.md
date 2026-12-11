@@ -42,7 +42,7 @@ Put changes for the upcoming release here!
   queue can pass its limit by at most what one read returns beyond its room; nothing is
   dropped. `IngressReservation::is_soft` and `over_limit`, and the
   `tsrs_queue_underlay_ingress_over_pkts` gauge, report the overshoot.
-- Changed (ts_runtime): direct UDP reads its sockets with `recvmmsg` and UDP GRO, up to 32
+- Changed (ts_runtime): direct UDP reads its sockets with `recvmmsg` and UDP GRO, up to 16
   messages per syscall, instead of one `recvfrom` per datagram, holding back with soft ingress
   reservations. `tsrs_direct_rx_syscalls` now counts `recvmmsg` calls, without the final
   would-block call per batch (a short read ends the batch). New counters:

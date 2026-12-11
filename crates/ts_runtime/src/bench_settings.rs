@@ -22,7 +22,7 @@
 //! | `TS_RS_BENCH_DIRECT_TX_WORKERS` | Whether crypto workers send the direct UDP packets they encrypt themselves (1), or queue them all for the direct UDP actor, one `sendto` per packet (0) | 1 |
 //! | `TS_RS_BENCH_UDP_GSO` | Whether those worker sends use UDP GSO where available (1), or plain `sendmmsg` (0). No effect with `TS_RS_BENCH_DIRECT_TX_WORKERS=0` | 1 |
 //! | `TS_RS_BENCH_UDP_GRO` | Whether direct UDP reads its sockets with `recvmmsg` and UDP GRO where available (1), or one `recvfrom` per datagram (0) | 1 |
-//! | `TS_RS_BENCH_UDP_RX_MSGS` | With `TS_RS_BENCH_UDP_GRO=1`, most messages (each up to 64 KiB) per `recvmmsg` (1–1024) | 32 |
+//! | `TS_RS_BENCH_UDP_RX_MSGS` | With `TS_RS_BENCH_UDP_GRO=1`, most messages (each up to 64 KiB) per `recvmmsg` (1–1024) | 16 |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
 //! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
@@ -194,6 +194,10 @@ pub(crate) struct DirectRx {
     /// per datagram.
     pub(crate) gro: bool,
     /// Most messages per `recvmmsg`, with `gro`.
+    ///
+    /// The default of 16 keeps a batch of jumbo datagrams (7 per GRO message at an 8800-byte
+    /// MTU) near the 128 datagrams the `recvfrom` reader batches, since a batch from one peer
+    /// becomes one decrypt chunk, on one crypto worker. That's still one syscall per MiB.
     pub(crate) msgs: usize,
 }
 
@@ -201,7 +205,7 @@ impl Default for DirectRx {
     fn default() -> Self {
         Self {
             gro: true,
-            msgs: 32,
+            msgs: 16,
         }
     }
 }
@@ -377,7 +381,7 @@ mod tests {
             config(&[]),
             DirectRx {
                 gro: true,
-                msgs: 32
+                msgs: 16
             }
         );
         assert_eq!(
