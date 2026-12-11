@@ -35,7 +35,8 @@ import sys
 # Tasks recognized by default: (name, regex matched against the whole stack). The first match
 # wins, and samples matching none are counted as `other`.
 DEFAULT_TASKS = [
-    ("netstack", r"ts_runtime::netstack_actor"),
+    # The netstack task and its relays (if any); `netstack_io` since the wiring moved there.
+    ("netstack", r"ts_runtime::netstack_(actor|io)"),
     # Before dataplane: direct UDP's receive tasks and send handler call into
     # `ts_dataplane::async_tokio` (UnderlayTx / UnderlayRx), but the dataplane task's stacks never
     # contain `ts_runtime::direct`.
