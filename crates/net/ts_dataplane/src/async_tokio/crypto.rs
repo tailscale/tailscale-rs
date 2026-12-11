@@ -74,8 +74,6 @@ pub struct CryptoConfig {
 }
 
 impl CryptoConfig {
-    /// The most workers [`Self::default_workers`] picks.
-    pub const MAX_DEFAULT_WORKERS: usize = 4;
     /// The default for [`Self::ring_packets`].
     pub const DEFAULT_RING_PACKETS: usize = 256;
     /// The default for [`Self::tx_packets`].
@@ -83,25 +81,20 @@ impl CryptoConfig {
     /// The default for [`Self::spin`].
     pub const DEFAULT_SPIN: Duration = Duration::from_micros(50);
 
-    /// The default worker count: none with fewer than 4 CPUs, otherwise half of them, at most
-    /// [`Self::MAX_DEFAULT_WORKERS`].
+    /// The default worker count: none with fewer than 4 CPUs, otherwise half of them.
     ///
-    /// The rest of the dataplane (the netstack, the dataplane task, the UDP underlay and the
-    /// application) needs about 3–4 busy cores at the throughput 4 workers can encrypt and
-    /// decrypt (one core of ChaCha20-Poly1305 is about 11 Gbit/s), so more workers would only
-    /// idle. On small machines a pool just adds thread hand-offs, and the dataplane task can
-    /// keep up on its own.
+    /// The workers do the encryption, decryption and sending (and, once the netstack is
+    /// sharded, run its shards), leaving the other half of the CPUs for the rest of the process
+    /// and the application. On small machines a pool just adds thread hand-offs, and the
+    /// dataplane task can keep up on its own. There's no upper cap; very large hosts are
+    /// untested.
     pub fn default_workers() -> usize {
         let cpus = thread::available_parallelism().map_or(1, usize::from);
         Self::workers_for(cpus)
     }
 
     fn workers_for(cpus: usize) -> usize {
-        if cpus < 4 {
-            0
-        } else {
-            (cpus / 2).min(Self::MAX_DEFAULT_WORKERS)
-        }
+        if cpus < 4 { 0 } else { cpus / 2 }
     }
 
     /// No workers: everything stays on the dataplane task.
@@ -902,7 +895,8 @@ mod tests {
         assert_eq!(CryptoConfig::workers_for(3), 0);
         assert_eq!(CryptoConfig::workers_for(4), 2);
         assert_eq!(CryptoConfig::workers_for(8), 4);
-        assert_eq!(CryptoConfig::workers_for(64), 4);
+        assert_eq!(CryptoConfig::workers_for(16), 8);
+        assert_eq!(CryptoConfig::workers_for(64), 32);
     }
 
     fn udp(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {

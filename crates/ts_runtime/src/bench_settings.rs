@@ -16,7 +16,7 @@
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
 //! | `TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS` | Most packets waiting to be sent by each underlay transport; more are dropped (`tsrs_network_drop_egress_full`) | 8192 |
 //! | `TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS` | Most packets waiting for the dataplane from all underlays. Direct UDP stops reading its sockets until there is room (`tsrs_direct_rx_backpressure_*`); DERP drops the excess (`tsrs_network_drop_ingress_full`) | 8192 |
-//! | `TS_RS_BENCH_CRYPTO_WORKERS` | Dataplane crypto worker threads (0–64; 0 = encrypt and decrypt on the dataplane task) | half the CPUs, at most 4; 0 below 4 CPUs |
+//! | `TS_RS_BENCH_CRYPTO_WORKERS` | Dataplane crypto worker threads (0–64; 0 = encrypt and decrypt on the dataplane task) | half the CPUs; 0 below 4 CPUs |
 //! | `TS_RS_BENCH_CRYPTO_RING_PACKETS` | Received packets in flight through the crypto workers before the dataplane stops reading underlays | 256 |
 //! | `TS_RS_BENCH_CRYPTO_TX_PACKETS` | Outbound packets queued for the crypto workers before the dataplane stops reading overlays | 256 |
 //! | `TS_RS_BENCH_CRYPTO_SPIN_US` | How long an idle crypto worker spins before sleeping, µs | 50 |

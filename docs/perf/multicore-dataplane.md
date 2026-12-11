@@ -337,8 +337,8 @@ to control. Control handles it in `Endpoint::process_doorbells`.
 - **Threads:** N worker OS threads (`ts-crypto-i`). Each waits on its own queue, spins for 50 µs,
   then parks. The existing dataplane tokio task acts as the rx thread, and it is the only thing
   that touches `Endpoint`.
-- **Worker count:** no workers below 4 CPUs, otherwise half the CPUs, at most 4. That gives 4 on
-  the rig. `TS_RS_BENCH_CRYPTO_WORKERS=0` runs the old code paths unchanged, for exact A/B
+- **Worker count:** no workers below 4 CPUs, otherwise half the CPUs. The cap of 4 it was built
+  with was removed later, so the rig now gets 8. `TS_RS_BENCH_CRYPTO_WORKERS=0` runs the old code paths unchanged, for exact A/B
   comparisons.
 - **Single producer:** DERP and direct traffic arrive on one channel into one task, so the ring
   has one producer in practice.

@@ -61,7 +61,7 @@ This is a prototype. Nothing here is bound by API compatibility: `ts_netstack_sm
 | Question | Decision | Rejected, and why |
 |---|---|---|
 | Where shards run | On the crypto worker threads (fused) | **Tokio tasks:** work stealing breaks cache affinity, the blocking `sendmmsg`/`poll` of run-to-completion tx can't run there, and shards would share run queues with app tasks. **Dedicated shard threads as the end state:** every tx batch is handed to another core, plus a wake, and 2N busy threads don't fit 16 vCPUs. Their one advantage, a single-flow send rate above one core of AEAD, isn't needed (see [Single-flow rate](#single-flow-rate)). Dedicated threads remain only as an optional intermediate step (step 3). |
-| Worker and shard count | Shards = crypto workers = half the CPUs (0 below 4 CPUs), overridable with `TS_RS_BENCH_CRYPTO_WORKERS` | **The current cap of 4** (`CryptoConfig::MAX_DEFAULT_WORKERS`, `crypto.rs:78`): too few for fused shards at 25G. **More shards than workers:** a hand-off again. **Fewer shards than workers:** caps hot flows at one netstack core per shard. |
+| Worker and shard count | Shards = crypto workers = half the CPUs (0 below 4 CPUs), overridable with `TS_RS_BENCH_CRYPTO_WORKERS` | **The old cap of 4** (`CryptoConfig::MAX_DEFAULT_WORKERS`, now removed): too few for fused shards at 25G. **More shards than workers:** a hand-off again. **Fewer shards than workers:** caps hot flows at one netstack core per shard. |
 | Flow → shard | Symmetric 5-tuple hash for TCP. Everything else to shard 0 | **Per-flow steering table** (a concurrent map of 5-tuple → shard): a lookup per rx packet, and table state to keep consistent across shards for no gain over the hash. **Hash of the local port only, for TCP:** a listener's connections would all land on one shard. |
 | Choosing the shard for connects | Pick the least loaded shard, then search for a port that hashes to it (about N probes) | **Pick any free port and accept the shard it hashes to:** random placement, so 32 flows over 8 shards often put 7–8 on one shard. |
 | Listeners | Replicate on all shards, with one merged accept queue | **One listening shard that hands accepted sockets to others:** smoltcp sockets can't move between `Interface`s with their state intact. |
@@ -209,8 +209,8 @@ transmitted packets are carved from 64 KiB buffers. See "Netstack wins" in
 - **Waiting.** The current spin (`DEFAULT_SPIN`, 50 µs) and park stay. The park becomes
   `park_timeout(poll_at - now)` using `Netstack::poll_at` (`netcore/mod.rs:125`). Shards read the
   clock once per pass, through the injected `Clock` (`lib.rs:39`), so tests can supply their own.
-- **Worker count.** `CryptoConfig::workers_for` (`crypto.rs:99-105`) drops the
-  `MAX_DEFAULT_WORKERS` cap: 0 below 4 CPUs, otherwise `cpus / 2`. `TS_RS_BENCH_CRYPTO_WORKERS`
+- **Worker count.** Done: `CryptoConfig::workers_for` no longer caps the default at 4: 0 below
+  4 CPUs, otherwise `cpus / 2`. `TS_RS_BENCH_CRYPTO_WORKERS`
   (`ts_runtime/src/bench_settings.rs:45`) overrides it, as now. On large hosts this means many
   shards; the costs that grow with N (listener replicas, broadcast control, the connect port
   search) are covered in [Risks](#risks).
@@ -528,7 +528,7 @@ it.
 |---|---|
 | `tailscale` | `Device.channel: Channel` becomes `NetstackHandle`. `bench::TcpSocketInfo` gains `shard: usize`. Behaviour: cancel-safe `send`/`recv`, `poll_shutdown` sends a FIN, and the close on drop is never lost (a CHANGELOG entry). Signatures can change wherever that's simpler. |
 | `ts_netstack_smoltcp` | `HasChannel`/`CreateSocket`/`NetstackControl` over `Channel` are replaced by methods on `NetstackHandle`. `tcp::stream::Command::{Send, Recv}` go away. `TcpStream` loses its `unsafe impl Sync` (`netsock/tcp/stream.rs:58`), because it no longer holds boxed futures. `piped`/`piped_pair` take a shard count. |
-| `ts_dataplane` | `ShardedOverlay`, `OverlayShard`, `DataPlane::set_overlay`; `CryptoConfig` loses `MAX_DEFAULT_WORKERS`. |
+| `ts_dataplane` | `ShardedOverlay`, `OverlayShard`, `DataPlane::set_overlay`. (`CryptoConfig::MAX_DEFAULT_WORKERS` is already gone.) |
 | `ts_runtime` | `NetstackActor` no longer owns the netstack task or the relays (`netstack_actor.rs:111-173`). It holds the `NetstackHandle`, forwards `StateUpdate` → `set_ips`, and syncs metrics. Shards live as long as the dataplane's worker pool, not the supervised actor. |
 
 ## Shared state
