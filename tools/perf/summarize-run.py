@@ -415,7 +415,8 @@ def pipeline(metrics, wall, samples):
     peak: each queue's highest depth over the test (see QUEUES), in packets except dp_ov and
     relay (batches) and mbox (messages).
     tasks: for each monitored tokio task, the share of wall time it ran (polled) and, after the
-    slash, the share it was woken but waiting for a thread. Run near 100% is a saturated task;
+    slash, the share it was woken but waiting for a thread. Then, where recorded, the share of
+    its polls followed by an idle (`i`): the rest were woken during the poll. Run near 100% is a saturated task;
     a large wait share is a task starved of worker threads. Needs the cutoff wall time.
 
     Returns None if there's nothing to report, as for runs from before these were recorded.
@@ -478,7 +479,13 @@ def pipeline(metrics, wall, samples):
                 continue
             run = 100.0 * m.get(f"{TASK}{name}_poll_ns", 0) / (wall * 1e9)
             wait = 100.0 * m.get(f"{TASK}{name}_scheduled_ns", 0) / (wall * 1e9)
-            tasks.append(f"{short}={run:.0f}/{wait:.0f}%")
+            entry = f"{short}={run:.0f}/{wait:.0f}%"
+            # Share of polls that ran out of work (not woken again before the poll ended), for
+            # runs that record it.
+            idled = m.get(f"{TASK}{name}_idled")
+            if idled is not None:
+                entry += f"/{100.0 * idled / m[f'{TASK}{name}_polls']:.0f}i"
+            tasks.append(entry)
         if tasks:
             parts.append("tasks " + " ".join(tasks))
 

@@ -230,7 +230,12 @@ the G2 fields:
     from it to the dataplane, the dataplane, the relay back, and the direct UDP socket readers),
     the share of the test it ran and, after the slash, the share it was woken but waiting for a
     worker thread (`tsrs_task_*`, from `tokio-metrics`). Unlike a cycle profile, this shows a
-    saturated task (run near 100%) or a starved one (a large wait).
+    saturated task (run near 100%) or a starved one (a large wait). The wait share includes the
+    rest of the poll when a task is woken during its own poll, so it overlaps the run share. The
+    real wait for a thread is then 100% minus the run share and the idle share
+    (`tsrs_task_*_idle_ns`). Since the `idled` counter, a third figure (`/41i`) gives the share of
+    the task's polls followed by an idle. The rest were woken again before the poll ended, so a
+    task near `0i` is almost always runnable.
   - `sock rxq= txq= drops=`: the queues behind the pipeline, in the kernel: the mean and peak
     bytes in the program's UDP socket receive and send buffers (summed over its sockets, as
     charged to the buffers, so including per-packet overhead), and the datagrams the kernel

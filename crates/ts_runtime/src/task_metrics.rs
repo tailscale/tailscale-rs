@@ -9,10 +9,16 @@
 //! - `scheduled_ns`: time spent woken but waiting to be polled (runnable, not running).
 //! - `idle_ns`: time spent waiting to be woken.
 //! - `polls` and `scheduled`: how many polls and wakeups, for averages.
+//! - `idled`: how many polls were followed by an idle, that is, the task wasn't woken again
+//!   before the poll ended. The rest were woken during the poll (by themselves or another task)
+//!   and went straight back to the run queue. `idled / polls` near 1 means the task usually runs
+//!   out of work; near 0 means it's almost always runnable.
 //!
 //! Over a span of wall time, `poll_ns + scheduled_ns + idle_ns` adds up to it (for a task that
 //! lives throughout), so `poll_ns` close to the span means the task is saturated, and a large
-//! `scheduled_ns` means it's being starved of threads.
+//! `scheduled_ns` means it's being starved of threads. One exception: a task woken during its
+//! own poll counts as scheduled from that wakeup, so `scheduled_ns` overlaps `poll_ns`. The time
+//! really spent waiting for a thread is then the span minus `poll_ns` and `idle_ns`.
 
 use core::time::Duration;
 use std::future::Future;
@@ -36,6 +42,8 @@ metric_set! {
         pub netstack_polls: Counter,
         /// The netstack task: wakeups.
         pub netstack_scheduled: Counter,
+        /// The netstack task: polls followed by an idle (not woken again during the poll).
+        pub netstack_idled: Counter,
 
         /// The relay from the netstack to the dataplane: time polled.
         pub relay_down_poll_ns: Counter,
@@ -47,6 +55,8 @@ metric_set! {
         pub relay_down_polls: Counter,
         /// The relay from the netstack to the dataplane: wakeups.
         pub relay_down_scheduled: Counter,
+        /// The relay from the netstack to the dataplane: polls followed by an idle (not woken again during the poll).
+        pub relay_down_idled: Counter,
 
         /// The relay from the dataplane to the netstack: time polled.
         pub relay_up_poll_ns: Counter,
@@ -58,6 +68,8 @@ metric_set! {
         pub relay_up_polls: Counter,
         /// The relay from the dataplane to the netstack: wakeups.
         pub relay_up_scheduled: Counter,
+        /// The relay from the dataplane to the netstack: polls followed by an idle (not woken again during the poll).
+        pub relay_up_idled: Counter,
 
         /// The dataplane task: time polled.
         pub dataplane_poll_ns: Counter,
@@ -69,6 +81,8 @@ metric_set! {
         pub dataplane_polls: Counter,
         /// The dataplane task: wakeups.
         pub dataplane_scheduled: Counter,
+        /// The dataplane task: polls followed by an idle (not woken again during the poll).
+        pub dataplane_idled: Counter,
 
         /// The direct UDP socket readers (all sockets together): time polled.
         pub direct_rx_poll_ns: Counter,
@@ -80,6 +94,8 @@ metric_set! {
         pub direct_rx_polls: Counter,
         /// The direct UDP socket readers: wakeups.
         pub direct_rx_scheduled: Counter,
+        /// The direct UDP socket readers: polls followed by an idle (not woken again during the poll).
+        pub direct_rx_idled: Counter,
     }
 }
 
@@ -99,8 +115,8 @@ pub(crate) enum Monitored {
 }
 
 impl Monitored {
-    /// The counters for this task: poll, scheduled and idle time, polls, wakeups.
-    fn counters(self, m: &TaskMetrics) -> [&Counter; 5] {
+    /// The counters for this task: poll, scheduled and idle time, polls, wakeups, idles.
+    fn counters(self, m: &TaskMetrics) -> [&Counter; 6] {
         match self {
             Self::Netstack => [
                 &m.netstack_poll_ns,
@@ -108,6 +124,7 @@ impl Monitored {
                 &m.netstack_idle_ns,
                 &m.netstack_polls,
                 &m.netstack_scheduled,
+                &m.netstack_idled,
             ],
             Self::RelayDown => [
                 &m.relay_down_poll_ns,
@@ -115,6 +132,7 @@ impl Monitored {
                 &m.relay_down_idle_ns,
                 &m.relay_down_polls,
                 &m.relay_down_scheduled,
+                &m.relay_down_idled,
             ],
             Self::RelayUp => [
                 &m.relay_up_poll_ns,
@@ -122,6 +140,7 @@ impl Monitored {
                 &m.relay_up_idle_ns,
                 &m.relay_up_polls,
                 &m.relay_up_scheduled,
+                &m.relay_up_idled,
             ],
             Self::Dataplane => [
                 &m.dataplane_poll_ns,
@@ -129,6 +148,7 @@ impl Monitored {
                 &m.dataplane_idle_ns,
                 &m.dataplane_polls,
                 &m.dataplane_scheduled,
+                &m.dataplane_idled,
             ],
             Self::DirectRx => [
                 &m.direct_rx_poll_ns,
@@ -136,6 +156,7 @@ impl Monitored {
                 &m.direct_rx_idle_ns,
                 &m.direct_rx_polls,
                 &m.direct_rx_scheduled,
+                &m.direct_rx_idled,
             ],
         }
     }
@@ -143,7 +164,7 @@ impl Monitored {
 
 /// The totals a [`Monitored`] task's counters track, as of the last sync.
 #[derive(Debug, Default, Clone, Copy)]
-struct Totals([u64; 5]);
+struct Totals([u64; 6]);
 
 impl Totals {
     fn of(m: &tokio_metrics::TaskMetrics) -> Self {
@@ -154,6 +175,7 @@ impl Totals {
             ns(m.total_idle_duration),
             m.total_poll_count,
             m.total_scheduled_count,
+            m.total_idled_count,
         ])
     }
 }
@@ -246,6 +268,8 @@ mod tests {
         // A first poll and one per sleep.
         assert_eq!(counter(&registry, "tsrs_task_netstack_polls"), 4);
         assert_eq!(counter(&registry, "tsrs_task_netstack_scheduled"), 3);
+        // Each sleep's poll ends before its timer fires.
+        assert_eq!(counter(&registry, "tsrs_task_netstack_idled"), 3);
         assert!(idle >= 3 * SLEEP.as_nanos() as u64, "idle {idle}");
         assert!(poll > 0);
         assert!(
