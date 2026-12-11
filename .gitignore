@@ -23,3 +23,7 @@ tailscale.h
 **/results/*/summary.json
 **/results/*/client
 **/results/*/server
+
+# Python bytecode
+__pycache__/
+*.py[cod]
