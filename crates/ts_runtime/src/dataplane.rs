@@ -98,10 +98,12 @@ impl kameo::Actor for DataplaneActor {
     type Error = Error;
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let (dataplane, disco, stun, active_peers) = ts_dataplane::async_tokio::DataPlane::new(
-            env.keys.node_keys.clone(),
-            env.metrics.register(),
-        );
+        let (dataplane, disco, stun, active_peers) =
+            ts_dataplane::async_tokio::DataPlane::with_crypto(
+                env.keys.node_keys.clone(),
+                env.metrics.register(),
+                crate::bench_settings::crypto_config(),
+            );
 
         if let Some(limit) = crate::bench_settings::underlay_ingress_limit() {
             dataplane.set_underlay_ingress_limit(limit);

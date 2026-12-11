@@ -72,6 +72,10 @@ The runtime reads these hidden, unsupported settings from the environment
 | `TS_RS_BENCH_UDP_BUFFER_SIZE` | Per-socket UDP buffer, bytes | 4096, or the MTU if larger |
 | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length | 32 |
 | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer for the direct UDP underlay sockets, bytes (0 = OS default) | 7340032 (7 MiB) |
+| `TS_RS_BENCH_CRYPTO_WORKERS` | Dataplane crypto worker threads (0–64; 0 = all crypto on the dataplane task, as before) | half the CPUs, at most 4; 0 below 4 CPUs |
+| `TS_RS_BENCH_CRYPTO_RING_PACKETS` | Received packets in flight through the crypto workers before the dataplane stops reading underlays | 256 |
+| `TS_RS_BENCH_CRYPTO_TX_PACKETS` | Outbound packets queued for the crypto workers before the dataplane stops reading overlays | 256 |
+| `TS_RS_BENCH_CRYPTO_SPIN_US` | How long an idle crypto worker spins before sleeping, µs | 50 |
 | `TOKIO_WORKER_THREADS` | Tokio worker threads (tokio's own variable; `tsperf --workers` overrides it) | one per CPU |
 
 `tsperf -J` records the values each side ran with under `.start.tsperf.settings`.

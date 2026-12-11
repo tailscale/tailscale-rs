@@ -14,6 +14,10 @@
 //! | `TS_RS_BENCH_UDP_MESSAGE_COUNT` | Per-socket UDP queue length, datagrams | 32 |
 //! | `TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS` | Most packets waiting to be sent by each underlay transport; more are dropped (`tsrs_network_drop_egress_full`) | 8192 |
 //! | `TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS` | Most packets waiting for the dataplane from all underlays; more are dropped (`tsrs_network_drop_ingress_full`) | 8192 |
+//! | `TS_RS_BENCH_CRYPTO_WORKERS` | Dataplane crypto worker threads (0–64; 0 = encrypt and decrypt on the dataplane task) | half the CPUs, at most 4; 0 below 4 CPUs |
+//! | `TS_RS_BENCH_CRYPTO_RING_PACKETS` | Received packets in flight through the crypto workers before the dataplane stops reading underlays | 256 |
+//! | `TS_RS_BENCH_CRYPTO_TX_PACKETS` | Outbound packets queued for the crypto workers before the dataplane stops reading overlays | 256 |
+//! | `TS_RS_BENCH_CRYPTO_SPIN_US` | How long an idle crypto worker spins before sleeping, µs | 50 |
 //! | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer requested for the direct UDP underlay sockets, bytes (0 = OS default) | 7 MiB |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
@@ -22,6 +26,7 @@
 //! The tokio worker count isn't the runtime's to set, since it runs on the caller's runtime;
 //! tokio's own `TOKIO_WORKER_THREADS` variable covers it.
 
+use ts_dataplane::async_tokio::CryptoConfig;
 use ts_netstack_smoltcp::netcore::Config;
 
 const MTU: &str = "TS_RS_BENCH_MTU";
@@ -33,6 +38,10 @@ const UDP_MESSAGE_COUNT: &str = "TS_RS_BENCH_UDP_MESSAGE_COUNT";
 const UNDERLAY_SOCKET_BUFFER: &str = "TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER";
 const UNDERLAY_INGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_INGRESS_PACKETS";
 const UNDERLAY_EGRESS_PACKETS: &str = "TS_RS_BENCH_UNDERLAY_EGRESS_PACKETS";
+const CRYPTO_WORKERS: &str = "TS_RS_BENCH_CRYPTO_WORKERS";
+const CRYPTO_RING_PACKETS: &str = "TS_RS_BENCH_CRYPTO_RING_PACKETS";
+const CRYPTO_TX_PACKETS: &str = "TS_RS_BENCH_CRYPTO_TX_PACKETS";
+const CRYPTO_SPIN_US: &str = "TS_RS_BENCH_CRYPTO_SPIN_US";
 
 /// The netstack configuration the runtime uses when nothing is overridden.
 fn default_config() -> Config {
@@ -123,6 +132,29 @@ pub(crate) fn underlay_egress_limit() -> Option<usize> {
 
 fn underlay_egress_limit_from(get: impl Fn(&str) -> Option<String>) -> Option<usize> {
     parse_var(&get, UNDERLAY_EGRESS_PACKETS, 1..=1 << 24)
+}
+
+/// The dataplane's crypto worker settings, with any overrides from the environment applied.
+pub(crate) fn crypto_config() -> CryptoConfig {
+    crypto_config_from(|name| std::env::var(name).ok())
+}
+
+fn crypto_config_from(get: impl Fn(&str) -> Option<String>) -> CryptoConfig {
+    let mut config = CryptoConfig::default();
+    let parse = |name: &str, range| parse_var(&get, name, range);
+    if let Some(n) = parse(CRYPTO_WORKERS, 0..=64) {
+        config.workers = n;
+    }
+    if let Some(n) = parse(CRYPTO_RING_PACKETS, 1..=1 << 20) {
+        config.ring_packets = n;
+    }
+    if let Some(n) = parse(CRYPTO_TX_PACKETS, 1..=1 << 20) {
+        config.tx_packets = n;
+    }
+    if let Some(us) = parse(CRYPTO_SPIN_US, 0..=1_000_000) {
+        config.spin = core::time::Duration::from_micros(us as u64);
+    }
+    config
 }
 
 #[cfg(test)]
@@ -217,5 +249,33 @@ mod tests {
         check_packet_limit(UNDERLAY_EGRESS_PACKETS, |get| {
             underlay_egress_limit_from(get)
         });
+    }
+
+    #[test]
+    fn crypto_settings() {
+        let config = |vars: &[(&str, &str)]| {
+            let vars: HashMap<_, _> = vars.iter().copied().collect();
+            crypto_config_from(|name| vars.get(name).map(|v| v.to_string()))
+        };
+        assert_eq!(config(&[]), CryptoConfig::default());
+
+        let c = config(&[
+            (CRYPTO_WORKERS, "0"),
+            (CRYPTO_RING_PACKETS, "512"),
+            (CRYPTO_TX_PACKETS, "128"),
+            (CRYPTO_SPIN_US, "0"),
+        ]);
+        assert_eq!(
+            c,
+            CryptoConfig {
+                workers: 0,
+                ring_packets: 512,
+                tx_packets: 128,
+                spin: core::time::Duration::ZERO,
+            }
+        );
+
+        let c = config(&[(CRYPTO_WORKERS, "100"), (CRYPTO_RING_PACKETS, "0")]);
+        assert_eq!(c, CryptoConfig::default());
     }
 }
