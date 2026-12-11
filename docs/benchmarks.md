@@ -1,6 +1,6 @@
 # Benchmarks
 
-Last updated 2026-12-07.
+Last updated 2026-12-11.
 
 This lists every benchmark in the repo: what it's for, how to run it and how to read its output.
 For the performance project these support, see [docs/perf](perf/100g-overview.md); the
@@ -13,6 +13,7 @@ For the performance project these support, see [docs/perf](perf/100g-overview.md
 | `ts_dataplane` | `async_tokio` | The same packets through the async dataplane | C3, C6 |
 | `ts_netstack_smoltcp` | `throughput_tcp` | TCP between two netstacks | C4, C6 |
 | `ts_netstack_smoltcp` | `throughput_udp` | UDP between two netstacks | C4, C6 |
+| `ts_runtime` | `netstack_path` | TCP through two nodes' netstack, dataplane and loopback UDP | — |
 | `ts_devtools` | `udp_io` (bin) | Kernel UDP send/receive methods | C5 |
 | `ts_metrics` | `counters` | Counter update cost vs. other metrics crates | — |
 | `ts_packetfilter_state` | `access` | Packet filter lookups and construction | — |
@@ -214,6 +215,44 @@ and a bounded pipe, where it hangs.
 - `TS_BENCH_COUNT_ALLOCS=0` turns alloc counting off.
 - Numbers from before this bench was reworked (no MTU cap, 14000 B UDP datagrams, MB/s labelled
   `mbps`) aren't comparable.
+
+## `ts_runtime`: `netstack_path`
+
+`crates/ts_runtime/benches/netstack_path.rs`
+
+**Purpose.** The netstack's cost in its real surroundings, without a tailnet: what `tsperf -m tcp`
+exercises on the rig, minus control and the NIC.
+
+**What it does.**
+- Two nodes run in one process. Each has a netstack connected to an async dataplane by
+  `ts_runtime::netstack_io::connect` (the code the netstack actor uses, so the
+  `TS_RS_BENCH_*` netstack settings apply), crypto workers, and a loopback UDP socket. The
+  workers send through an `UnderlaySink` with UDP GSO, and a reader receives with `recvmmsg`
+  and GRO behind soft ingress reservations, as direct UDP does.
+- `-P` TCP streams carry 128 KiB writes from B to A, and as many from A to B with `--bidir`.
+- After `--warmup`, it measures for `--time` seconds.
+
+**Run.**
+```sh
+cargo bench -p ts_runtime --bench netstack_path -- --help
+cargo bench -p ts_runtime --bench netstack_path -- -P 16 --bidir --crypto-workers 2
+TS_RS_BENCH_NETSTACK_RELAYS=1 cargo bench -p ts_runtime --bench netstack_path -- -P 16 --bidir
+```
+
+Defaults: 8 streams, 5 s after 1 s of warmup, MTU 8800, 1 MiB TCP buffers, 4 tokio workers,
+1 crypto worker per node.
+
+**Interpret.**
+- `throughput` is payload received, both directions together; `cpu` is the whole process.
+- Per node: each monitored task's share of wall time (`busy`), its cost per KB of payload
+  received (both directions, so comparable across runs with different throughput), its mean
+  poll and its mean wait from wakeup to poll. The netstack task's `ns/KB` is the number to
+  compare for netstack changes. The dataplane line has its step-accounting busy time and the
+  dataplane task's mean wait.
+- `peaks` are the queue gauges' highest levels over the run, plus TCP retransmissions and RTOs.
+- Both nodes share the machine, so on a small one the crypto workers or the scheduler can be
+  the limit rather than the netstack: check `seal` and `ring` near their limits (256 + a batch)
+  before reading throughput as the netstack's. Run A and B alternately, several times.
 
 ## `ts_devtools`: `udp_io` (C5)
 
