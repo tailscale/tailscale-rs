@@ -6434,12 +6434,15 @@ dependencies = [
 name = "ts_dataplane"
 version = "0.8.0"
 dependencies = [
+ "arc-swap",
  "bitrs",
  "bytes",
+ "crossbeam-utils",
  "divan",
  "etherparse",
  "ipnet",
  "itertools 0.14.0",
+ "loom",
  "tokio",
  "tracing",
  "ts_bart",

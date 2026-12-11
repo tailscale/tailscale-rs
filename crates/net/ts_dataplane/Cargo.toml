@@ -31,6 +31,8 @@ etherparse = "0.19"
 tracing.workspace = true
 bitrs = "0.11"
 itertools.workspace = true
+arc-swap.workspace = true
+crossbeam-utils.workspace = true
 
 # Required dependencies for the async_tokio feature.
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }
@@ -38,6 +40,7 @@ tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 [dev-dependencies]
 divan.workspace = true
 ipnet.workspace = true
+loom.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

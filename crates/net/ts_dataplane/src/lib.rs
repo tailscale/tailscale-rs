@@ -19,6 +19,8 @@ use ts_tunnel::{Endpoint, NodeKeyPair};
 pub mod async_tokio;
 pub mod overlay_router;
 mod packet_ident;
+#[allow(dead_code, unused_imports, reason = "used by the crypto worker pool")]
+mod ring;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};

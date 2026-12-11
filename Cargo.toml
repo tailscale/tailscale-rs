@@ -91,6 +91,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["http1"] }
 ipnet = { version = "2.12", default-features = false }
 kameo = "0.21"
 lazy_static = "1.5"
+loom = "0.7"
 pin-project-lite = "0.2"
 proptest = "1"
 itertools = "0.14"
