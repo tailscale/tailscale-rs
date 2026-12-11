@@ -40,7 +40,7 @@ use kameo::{
     error::ActorStopReason,
     message::{Context, Message, StreamMessage},
 };
-use tokio::net::UdpSocket;
+use tokio::{io::Interest, net::UdpSocket};
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{
@@ -54,7 +54,8 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
-    Task, dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress,
+    Task, bench_settings::DirectRx, dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon,
+    stunner::StunAddress,
 };
 
 pub struct DirectActor {
@@ -123,10 +124,37 @@ metric_set! {
         rx_batches: Counter,
         /// Time spent handing `rx_batches` to the dataplane.
         rx_ns: Counter,
-        /// Receive syscalls (`recvfrom`), including the final one of each batch that would block.
+        /// Receive syscalls (`recvmmsg`, or `recvfrom` with `TS_RS_BENCH_UDP_GRO=0` or off Linux),
+        /// including ones that found nothing to read. With `recvfrom`, that's the final one of
+        /// every batch; with `recvmmsg`, only wakeups that found nothing at all, since a call that
+        /// returns less than it asked for ends the batch.
         rx_syscalls: Counter,
-        /// Datagrams received.
+        /// Datagrams received, counting each one of a GRO message.
         rx_pkts: Counter,
+        /// Messages received: datagrams, or GRO messages that the kernel coalesced from several.
+        /// `rx_pkts` divided by this is datagrams per message; `rx_msgs` divided by `rx_syscalls`
+        /// is messages per syscall.
+        rx_msgs: Counter,
+        /// Of `rx_msgs`, GRO messages that held more than one datagram.
+        rx_gro_msgs: Counter,
+        /// Datagrams in `rx_gro_msgs`. Divided by `rx_gro_msgs`, segments per coalesced message.
+        rx_gro_pkts: Counter,
+        /// Messages under 32 KiB, copied out of their receive buffer rather than shared with it
+        /// (every message without GRO; see `ts_udp`).
+        rx_copied_msgs: Counter,
+        /// 64 KiB receive buffers allocated because none was free to reuse: the datagrams cut
+        /// from the oldest were still in the pipeline.
+        rx_slab_allocs: Counter,
+        /// Messages dropped on receipt: too big for a receive buffer, or with an unreadable source
+        /// address. Never expected.
+        rx_dropped: Counter,
+        /// Times a socket's reader fell back to a simpler way of reading than it asked for: no
+        /// UDP GRO in the kernel (plain `recvmmsg`), or no `recvmmsg` (`recvfrom`).
+        rx_fallbacks: Counter,
+        /// Datagrams handed to the dataplane while its ingress queue was past its limit. With
+        /// GRO a read is admitted whole, so the queue can overshoot by what one read returns
+        /// beyond the room it reserved; see `tsrs_queue_underlay_ingress_over_pkts`.
+        rx_ingress_over_pkts: Counter,
         /// Bytes received.
         rx_bytes: Counter,
         /// Receive errors, other than would-block.
@@ -164,9 +192,8 @@ pub struct NewEndpoints(pub Arc<[Endpoint]>);
 /// Datagrams from one receive wakeup, grouped by sender, plus the counts needed for metrics.
 struct RxBatch {
     by_sender: HashMap<SocketAddr, Vec<PacketMut>>,
-    syscalls: usize,
-    pkts: usize,
-    bytes: usize,
+    /// What reading the batch took. Without GRO, only `syscalls`, `msgs`, `pkts` and `bytes`.
+    stats: ts_udp::RecvStats,
     /// Room in the dataplane's ingress queue for this batch, if the reader reserved it.
     reservation: Option<IngressReservation>,
     /// Time spent waiting for that room, if the reader had to wait.
@@ -396,9 +423,16 @@ impl kameo::Actor for DirectActor {
         let sock4 = Arc::new(sock4);
         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
 
+        let rx_settings = crate::bench_settings::direct_rx();
         Task::spawn_link(
             &slf,
-            udp_rx_task(sock4.clone(), tx.clone(), id, env.metrics.register()),
+            udp_rx_task(
+                sock4.clone(),
+                tx.clone(),
+                id,
+                rx_settings,
+                env.metrics.register(),
+            ),
         )
         .await;
 
@@ -410,7 +444,13 @@ impl kameo::Actor for DirectActor {
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
             Task::spawn_link(
                 &slf,
-                udp_rx_task(sock6.clone(), tx.clone(), id, env.metrics.register()),
+                udp_rx_task(
+                    sock6.clone(),
+                    tx.clone(),
+                    id,
+                    rx_settings,
+                    env.metrics.register(),
+                ),
             )
             .await;
         } else {
@@ -508,6 +548,7 @@ async fn udp_rx_task(
     sock: Arc<UdpSocket>,
     tx: UnderlayTx,
     transport_id: UnderlayTransportId,
+    settings: DirectRx,
     metrics: Registered<DirectMetrics>,
 ) {
     const ACCEPTABLE_ERR: &[io::ErrorKind] = {
@@ -515,7 +556,12 @@ async fn udp_rx_task(
         &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
     };
 
-    let mut batches = core::pin::pin!(udp_rx(sock, Some(tx.clone())));
+    let mut batches: core::pin::Pin<Box<dyn Stream<Item = io::Result<RxBatch>> + Send>> =
+        if settings.gro {
+            Box::pin(udp_rx_mmsg(sock, Some(tx.clone()), settings.msgs))
+        } else {
+            Box::pin(udp_rx(sock, Some(tx.clone())))
+        };
     while let Some(batch) = batches.next().await {
         match batch {
             Ok(batch) => {
@@ -548,17 +594,22 @@ fn forward_rx(
 ) -> Result<(), ()> {
     let RxBatch {
         by_sender,
-        syscalls,
-        pkts,
-        bytes,
+        stats,
         mut reservation,
         backpressure,
     } = batch;
 
     let start = Instant::now();
-    metrics.rx_syscalls.add(syscalls);
-    metrics.rx_pkts.add(pkts);
-    metrics.rx_bytes.add(bytes);
+    metrics.rx_syscalls.add(stats.syscalls as usize);
+    metrics.rx_msgs.add(stats.msgs as usize);
+    metrics.rx_pkts.add(stats.pkts as usize);
+    metrics.rx_bytes.add(stats.bytes as usize);
+    metrics.rx_gro_msgs.add(stats.gro_msgs as usize);
+    metrics.rx_gro_pkts.add(stats.gro_pkts as usize);
+    metrics.rx_copied_msgs.add(stats.copied_msgs as usize);
+    metrics.rx_slab_allocs.add(stats.slab_allocs as usize);
+    metrics.rx_dropped.add(stats.dropped as usize);
+    metrics.rx_fallbacks.add(stats.fallbacks as usize);
     if let Some(waited) = backpressure {
         metrics.rx_backpressure_waits.inc();
         metrics.rx_backpressure_ns.add(waited.as_nanos() as usize);
@@ -573,6 +624,9 @@ fn forward_rx(
             None => tx.send(msg),
         }
         .map_err(|_| ())?;
+    }
+    if let Some(r) = &reservation {
+        metrics.rx_ingress_over_pkts.add(r.over_limit());
     }
     metrics.rx_batches.inc();
     metrics.rx_ns.add(elapsed_ns(start));
@@ -657,16 +711,127 @@ fn udp_rx(
         }
 
         let batch = RxBatch {
-            pkts: v.len(),
+            stats: ts_udp::RecvStats {
+                syscalls: syscalls as u64,
+                msgs: v.len() as u64,
+                pkts: v.len() as u64,
+                bytes: bytes as u64,
+                ..Default::default()
+            },
             by_sender: v.into_iter().into_group_map(),
-            syscalls,
-            bytes,
             reservation,
             backpressure,
         };
 
         Ok(Some((batch, (sock, buf, ingress))))
     })
+}
+
+/// [`udp_rx`] with `recvmmsg` and UDP GRO ([`ts_udp::Receiver`]), where the platform has them:
+/// one syscall per batch, of up to `max_msgs` messages, each of which may hold many datagrams.
+///
+/// Each batch takes a [soft](UnderlayTx::reserve_soft) reservation in the dataplane's ingress
+/// queue and reads at most as many messages as it has room for datagrams. Everything read is
+/// admitted, so the queue can pass its limit by what the batch's messages held beyond one
+/// datagram each, at most `max_msgs` × 64 KiB per socket; once it's past the limit, no socket
+/// reads again until the dataplane brings it back under.
+///
+/// Datagrams that GRO coalesced share their receive buffer (see `ts_udp` for the memory bound);
+/// the rest are copied, as [`udp_rx`] does.
+fn udp_rx_mmsg<S: Borrow<UdpSocket>>(
+    sock: S,
+    ingress: Option<UnderlayTx>,
+    max_msgs: usize,
+) -> impl Stream<Item = io::Result<RxBatch>> {
+    let receiver = ts_udp::Receiver::new(
+        socket2::SockRef::from(sock.borrow()),
+        ts_udp::RecvMode::Gro,
+        max_msgs,
+    );
+    let fell_back = receiver.mode() != ts_udp::RecvMode::Gro;
+    if fell_back {
+        tracing::warn!(mode = ?receiver.mode(), "udp gro unavailable");
+    }
+    let state = (sock, receiver, ingress, Vec::new(), fell_back);
+
+    futures_util::stream::try_unfold(
+        state,
+        async |(sock, mut receiver, ingress, mut out, fell_back)| {
+            let mut stats = ts_udp::RecvStats::default();
+            if fell_back {
+                stats.fallbacks += 1;
+            }
+            let mut reservation = None;
+            let mut backpressure = None;
+
+            let full = {
+                let sock = sock.borrow();
+                sock.readable().await?;
+
+                // Reserve after the socket is readable, so an idle socket doesn't hold room that
+                // other transports could use.
+                let mut cap = receiver.max_msgs();
+                if let Some(ingress) = &ingress {
+                    let start = Instant::now();
+                    let Some(r) = ingress.reserve_soft(cap).await else {
+                        return Ok(None);
+                    };
+                    if r.waited() {
+                        backpressure = Some(start.elapsed());
+                    }
+                    cap = r.len();
+                    reservation = Some(r);
+                }
+
+                let mode = receiver.mode();
+                let mut drained = false;
+                let res = sock.try_io(Interest::READABLE, || {
+                    let got =
+                        receiver.recv(socket2::SockRef::from(sock), cap, &mut out, &mut stats)?;
+                    if got < cap {
+                        // The socket is empty. Saying so clears its readiness, saving the syscall
+                        // that would otherwise find that out on the next wakeup. What was read is
+                        // already in `out`.
+                        drained = true;
+                        return Err(ErrorKind::WouldBlock.into());
+                    }
+                    Ok(())
+                });
+                match res {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => drained = true,
+                    Err(e) => return Err(e),
+                }
+                if receiver.mode() != mode {
+                    tracing::warn!(mode = ?receiver.mode(), "udp recvmmsg unavailable");
+                }
+                !drained
+            };
+
+            // As in `udp_rx`: don't starve the tasks queued behind this one.
+            if full {
+                tokio::task::yield_now().await;
+            }
+
+            tracing::trace!(n_pkts = out.len(), n_msgs = stats.msgs, "udp rx batch");
+
+            if let Some(r) = reservation.as_mut() {
+                r.shrink_to(out.len());
+            }
+
+            let batch = RxBatch {
+                by_sender: out
+                    .drain(..)
+                    .map(|(src, d)| (src, PacketMut::from(d)))
+                    .into_group_map(),
+                stats,
+                reservation,
+                backpressure,
+            };
+
+            Ok(Some((batch, (sock, receiver, ingress, out, false))))
+        },
+    )
 }
 
 impl Message<SendDisco> for DirectActor {
@@ -915,102 +1080,297 @@ mod tests {
         assert_eq!(named(&registry, "tsrs_direct_tx_pkts"), sent);
     }
 
+    /// How a test reads: [`udp_rx`] (`TS_RS_BENCH_UDP_GRO=0`), or [`udp_rx_mmsg`] with this many
+    /// messages per call.
+    #[derive(Debug, Clone, Copy)]
+    enum Reader {
+        RecvFrom,
+        Mmsg(usize),
+    }
+
+    impl Reader {
+        fn stream(
+            self,
+            sock: UdpSocket,
+            ingress: Option<UnderlayTx>,
+        ) -> core::pin::Pin<Box<dyn Stream<Item = io::Result<RxBatch>> + Send>> {
+            match self {
+                Self::RecvFrom => Box::pin(udp_rx(sock, ingress)),
+                Self::Mmsg(n) => Box::pin(udp_rx_mmsg(sock, ingress, n)),
+            }
+        }
+
+        /// The most datagrams a batch of single-datagram messages holds.
+        fn cap(self) -> usize {
+            match self {
+                Self::RecvFrom => MAX_RX_BATCH,
+                Self::Mmsg(n) => n,
+            }
+        }
+    }
+
+    /// A receiving socket with room for every datagram a test sends, even with stock sysctls, so
+    /// the kernel doesn't drop any.
+    async fn rx_socket(addr: &str) -> Option<UdpSocket> {
+        let rx = UdpSocket::bind(addr).await.ok()?;
+        crate::sockbuf::configure(&rx, 1 << 20, "test");
+        Some(rx)
+    }
+
     /// A socket with more datagrams waiting than fit in one batch is read in capped batches.
     #[tokio::test]
     async fn udp_rx_batches_are_capped() {
-        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // Room for every datagram below even with stock sysctls, so the kernel doesn't drop any.
-        crate::sockbuf::configure(&rx, 1 << 20, "test");
-        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let to = rx.local_addr().unwrap();
+        for reader in [Reader::RecvFrom, Reader::Mmsg(16)] {
+            let rx = rx_socket("127.0.0.1:0").await.unwrap();
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = rx.local_addr().unwrap();
 
-        let total = MAX_RX_BATCH * 2 + 5;
-        for i in 0..total {
-            tx.send_to(&(i as u32).to_be_bytes(), to).unwrap();
+            let cap = reader.cap();
+            let total = cap * 2 + 5;
+            for i in 0..total {
+                tx.send_to(&(i as u32).to_be_bytes(), to).unwrap();
+            }
+
+            let mut stream = reader.stream(rx, None);
+            let mut sizes = vec![];
+            // Read until the socket has been quiet for a moment; a hang here would mean the cap
+            // broke the stream.
+            while let Ok(Some(batch)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+            {
+                sizes.push(batch.unwrap().stats.pkts as usize);
+            }
+
+            assert_eq!(sizes.first(), Some(&cap), "{reader:?} batches: {sizes:?}");
+            assert!(
+                sizes.iter().all(|&n| n <= cap),
+                "{reader:?} batches: {sizes:?}"
+            );
+            // Every datagram was read, so the stream kept reading after full batches.
+            assert_eq!(
+                sizes.iter().sum::<usize>(),
+                total,
+                "{reader:?} batches: {sizes:?}"
+            );
         }
+    }
 
-        let mut stream = Box::pin(udp_rx(rx, None));
-        let mut sizes = vec![];
-        // Read until the socket has been quiet for a moment; a hang here would mean the cap broke
-        // the stream.
-        while let Ok(Some(batch)) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
-        {
-            sizes.push(batch.unwrap().pkts);
-        }
+    /// A dataplane with an ingress limit, and the sending half of an underlay transport.
+    async fn dataplane(
+        limit: usize,
+    ) -> (
+        ts_dataplane::async_tokio::DataPlane,
+        UnderlayTransportId,
+        UnderlayTx,
+        MetricsRegistry,
+    ) {
+        use ts_dataplane::async_tokio::DataPlane;
 
-        assert_eq!(sizes.first(), Some(&MAX_RX_BATCH), "batches: {sizes:?}");
-        assert!(
-            sizes.iter().all(|&n| n <= MAX_RX_BATCH),
-            "batches: {sizes:?}"
-        );
-        // Some datagrams arrived after the first batch, so the stream kept reading.
-        assert!(
-            sizes.iter().sum::<usize>() > MAX_RX_BATCH,
-            "batches: {sizes:?}"
-        );
+        let registry = MetricsRegistry::default();
+        let (dp, _disco, _stun, _active) =
+            DataPlane::new(ts_tunnel::NodeKeyPair::random(), registry.register());
+        dp.set_underlay_ingress_limit(limit);
+        let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+        (dp, id, tx, registry)
+    }
+
+    /// Received datagrams the dataplane dropped because its ingress queue was full.
+    fn ingress_drops(registry: &MetricsRegistry) -> u64 {
+        registry
+            .snapshot()
+            .points()
+            .iter()
+            .find(|p| registry.get_metric_name(p.id) == Some("tsrs_network_drop_ingress_full"))
+            .map_or(0, |p| p.value)
     }
 
     /// With the dataplane's ingress queue full, the reader stops reading the socket, so the
     /// datagrams wait in the kernel instead of being read and dropped.
     #[tokio::test]
     async fn udp_rx_waits_for_dataplane_room() {
-        use ts_dataplane::async_tokio::DataPlane;
-        use ts_metrics::registry::MetricsRegistry;
-
         const LIMIT: usize = 10;
 
-        let registry = MetricsRegistry::default();
-        let (dp, _disco, _stun, _active) =
-            DataPlane::new(ts_tunnel::NodeKeyPair::random(), registry.register());
-        dp.set_underlay_ingress_limit(LIMIT);
-        let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+        for reader in [Reader::RecvFrom, Reader::Mmsg(64)] {
+            let (dp, id, tx, registry) = dataplane(LIMIT).await;
 
-        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        crate::sockbuf::configure(&rx, 1 << 20, "test");
-        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let to = rx.local_addr().unwrap();
-        let total = LIMIT * 2 + 5;
-        for i in 0..total {
-            sender.send_to(&(i as u32).to_be_bytes(), to).unwrap();
+            let rx = rx_socket("127.0.0.1:0").await.unwrap();
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = rx.local_addr().unwrap();
+            let total = LIMIT * 2 + 5;
+            for i in 0..total {
+                sender.send_to(&(i as u32).to_be_bytes(), to).unwrap();
+            }
+
+            let mut stream = reader.stream(rx, Some(tx.clone()));
+            let mut next = async || stream.next().await.unwrap().unwrap();
+            let metrics: Registered<DirectMetrics> = registry.register();
+            let forward = |batch: RxBatch| {
+                assert!(batch.reservation.is_some());
+                forward_rx(batch, &tx, id, &metrics).unwrap();
+            };
+
+            // The first batch is capped by the room in the dataplane, not by the batch size.
+            let batch = next().await;
+            assert_eq!((batch.stats.pkts, batch.backpressure), (LIMIT as u64, None));
+            forward(batch);
+
+            // The queue is full, so the reader waits rather than reading more.
+            let wait = Duration::from_millis(50);
+            assert!(
+                tokio::time::timeout(wait, next()).await.is_err(),
+                "{reader:?}"
+            );
+
+            // Once the dataplane takes the queued packets, reading resumes, and the wait is
+            // reported.
+            dp.step().await;
+            let batch = next().await;
+            assert_eq!(batch.stats.pkts, LIMIT as u64);
+            assert!(batch.backpressure.is_some());
+            forward(batch);
+            dp.step().await;
+            let batch = next().await;
+            assert_eq!(batch.stats.pkts as usize, total - 2 * LIMIT);
+            forward(batch);
+            dp.step().await;
+
+            // Nothing was dropped along the way.
+            assert_eq!(ingress_drops(&registry), 0, "{reader:?}");
         }
+    }
 
-        let mut stream = Box::pin(udp_rx(rx, Some(tx.clone())));
-        let mut next = async || stream.next().await.unwrap().unwrap();
+    /// Datagram `i` of a test: its index, then filler, `len` bytes in all.
+    fn datagram(i: usize, len: usize) -> Vec<u8> {
+        let mut d = (i as u32).to_be_bytes().to_vec();
+        d.resize(len, i as u8);
+        d
+    }
+
+    /// Send runs of datagrams with GSO, with small lone datagrams (like disco) between them.
+    /// Returns every datagram, in order.
+    fn send_mixed(tx: &ts_udp::Socket, to: SocketAddr) -> Vec<Vec<u8>> {
+        let mut all = vec![];
+        let mut sender = ts_udp::Sender::new();
+        let mut stats = ts_udp::SendStats::default();
+        for (run, len) in [(7, 8832), (5, 1200), (7, 8832)] {
+            let packets: Vec<_> = (0..run).map(|i| datagram(all.len() + i, len)).collect();
+            sender
+                .send(tx, to, &packets, &|| false, &mut stats)
+                .unwrap();
+            all.extend(packets);
+            let disco = datagram(all.len(), 60);
+            tx.get_ref().send_to(&disco, to).unwrap();
+            all.push(disco);
+        }
+        all
+    }
+
+    /// With GRO, coalesced datagrams and lone ones mixed in arrive intact, in order and from the
+    /// right source, over IPv4 and IPv6.
+    #[tokio::test]
+    async fn udp_rx_gro_delivers_mixed_datagrams_in_order() {
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let Some(rx) = rx_socket(addr).await else {
+                continue;
+            };
+            let to = rx.local_addr().unwrap();
+            let mut stream = Reader::Mmsg(64).stream(rx, None);
+            let tx =
+                ts_udp::Socket::new(std::net::UdpSocket::bind(addr).unwrap(), ts_udp::Mode::Gso);
+            let src = tx.get_ref().local_addr().unwrap();
+            let want = send_mixed(&tx, to);
+
+            let mut got = vec![];
+            let mut stats = ts_udp::RecvStats::default();
+            while got.len() < want.len() {
+                let batch = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                    .await
+                    .expect("datagrams missing")
+                    .unwrap()
+                    .unwrap();
+                for (from, pkts) in batch.by_sender {
+                    assert_eq!(from, src, "{addr}");
+                    got.extend(pkts.into_iter().map(|p| p.to_vec()));
+                }
+                stats.gro_msgs += batch.stats.gro_msgs;
+                stats.msgs += batch.stats.msgs;
+            }
+            assert_eq!(got, want, "{addr}");
+            if tx.mode() == ts_udp::Mode::Gso && cfg!(target_os = "linux") {
+                // Loopback keeps GSO runs whole for a GRO socket: 3 runs, 3 lone datagrams.
+                assert_eq!((stats.msgs, stats.gro_msgs), (6, 3), "{addr}");
+            }
+        }
+    }
+
+    /// With GRO, a read that holds more datagrams than the reservation had room for is admitted
+    /// whole, past the ingress limit; nothing is dropped, and nothing more is read until the
+    /// dataplane brings the queue back under its limit.
+    #[tokio::test]
+    async fn udp_rx_gro_overshoots_the_ingress_limit_boundedly() {
+        const LIMIT: usize = 4;
+        const RUN: usize = 12;
+
+        let (dp, id, tx, registry) = dataplane(LIMIT).await;
+        let rx = rx_socket("127.0.0.1:0").await.unwrap();
+        let to = rx.local_addr().unwrap();
+        let mut stream = Reader::Mmsg(64).stream(rx, Some(tx.clone()));
+        let sock = ts_udp::Socket::new(
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            ts_udp::Mode::Gso,
+        );
+        if sock.mode() != ts_udp::Mode::Gso || !cfg!(target_os = "linux") {
+            eprintln!("skipping: no gso");
+            return;
+        }
         let metrics: Registered<DirectMetrics> = registry.register();
-        let forward = |batch: RxBatch| {
-            assert!(batch.reservation.is_some());
-            forward_rx(batch, &tx, id, &metrics).unwrap();
+        let mut sender = ts_udp::Sender::new();
+        let mut send_stats = ts_udp::SendStats::default();
+        // A run of RUN 5000-byte datagrams: one GSO send, and one GRO message.
+        let mut send_run = || {
+            let packets: Vec<_> = (0..RUN).map(|i| datagram(i, 5000)).collect();
+            sender
+                .send(&sock, to, &packets, &|| false, &mut send_stats)
+                .unwrap();
         };
-
-        // The first batch is capped by the room in the dataplane, not by MAX_RX_BATCH.
-        let batch = next().await;
-        assert_eq!((batch.pkts, batch.backpressure), (LIMIT, None));
-        forward(batch);
-
-        // The queue is full, so the reader waits rather than reading more.
         let wait = Duration::from_millis(50);
-        assert!(tokio::time::timeout(wait, next()).await.is_err());
 
-        // Once the dataplane takes the queued packets, reading resumes, and the wait is reported.
+        // Three messages, all read at once since there's room for 4 reads: 36 datagrams for 4
+        // datagrams of room, all admitted.
+        for _ in 0..3 {
+            send_run();
+        }
+        let batch = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("datagrams missing")
+            .unwrap()
+            .unwrap();
+        assert_eq!((batch.stats.msgs, batch.stats.pkts), (3, 3 * RUN as u64));
+        assert!(batch.reservation.as_ref().unwrap().is_soft());
+        forward_rx(batch, &tx, id, &metrics).unwrap();
+
+        // Past the limit, the reader waits, leaving the next message in the kernel.
+        send_run();
+        assert!(tokio::time::timeout(wait, stream.next()).await.is_err());
+
+        // Under it again, it reads, and is told it waited.
         dp.step().await;
-        let batch = next().await;
-        assert_eq!(batch.pkts, LIMIT);
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!((batch.stats.msgs, batch.stats.pkts), (1, RUN as u64));
         assert!(batch.backpressure.is_some());
-        forward(batch);
-        dp.step().await;
-        let batch = next().await;
-        assert_eq!(batch.pkts, total - 2 * LIMIT);
-        forward(batch);
+        forward_rx(batch, &tx, id, &metrics).unwrap();
         dp.step().await;
 
-        // Nothing was dropped along the way.
-        let dropped = registry
-            .snapshot()
-            .points()
-            .iter()
-            .find(|p| registry.get_metric_name(p.id) == Some("tsrs_network_drop_ingress_full"))
-            .map_or(0, |p| p.value);
-        assert_eq!(dropped, 0);
+        // Over by 32 then 8: at most each read's messages beyond one datagram each.
+        if cfg!(feature = "metrics") {
+            assert_eq!(named(&registry, "tsrs_direct_rx_ingress_over_pkts"), 32 + 8);
+            assert_eq!(named(&registry, "tsrs_direct_rx_gro_msgs"), 4);
+            assert_eq!(
+                named(&registry, "tsrs_queue_underlay_ingress_over_pkts_peak"),
+                32
+            );
+            assert_eq!(named(&registry, "tsrs_queue_underlay_ingress_over_pkts"), 0);
+        }
+        assert_eq!(ingress_drops(&registry), 0);
     }
 }

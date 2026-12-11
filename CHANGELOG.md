@@ -34,6 +34,21 @@ Put changes for the upcoming release here!
   workers' share (`tx_worker_{batches,ns,blocked_ns,waits}`) and GSO (`tx_msgs`,
   `tx_gso_{msgs,pkts,fallbacks}`). `TS_RS_BENCH_DIRECT_TX_WORKERS=0` restores the old path, and
   `TS_RS_BENCH_UDP_GSO=0` turns GSO off.
+- Added (ts_udp): `Receiver`, batched receives with `recvmmsg` and UDP GRO on Linux (plain
+  `recvmmsg` without GRO, `recv_from` elsewhere). Coalesced messages are split into datagrams
+  that share the 64 KiB receive buffer instead of being copied.
+- Added (ts_dataplane): `UnderlayTx::reserve_soft`, an ingress reservation that admits every
+  packet sent against it, for reads that return an unknown number of packets (UDP GRO). The
+  queue can pass its limit by at most what one read returns beyond its room; nothing is
+  dropped. `IngressReservation::is_soft` and `over_limit`, and the
+  `tsrs_queue_underlay_ingress_over_pkts` gauge, report the overshoot.
+- Changed (ts_runtime): direct UDP reads its sockets with `recvmmsg` and UDP GRO, up to 32
+  messages per syscall, instead of one `recvfrom` per datagram, holding back with soft ingress
+  reservations. `tsrs_direct_rx_syscalls` now counts `recvmmsg` calls, without the final
+  would-block call per batch (a short read ends the batch). New counters:
+  `tsrs_direct_rx_{msgs,gro_msgs,gro_pkts,copied_msgs,slab_allocs,dropped,fallbacks,ingress_over_pkts}`.
+  `TS_RS_BENCH_UDP_GRO=0` restores the old reader, and `TS_RS_BENCH_UDP_RX_MSGS` sets the
+  messages per call.
 
 - **Breaking** (ts_metrics): new `metrics::Gauge`, a level such as a queue depth, exported as
   `<name>` and `<name>_peak`. It takes atomic updates from many writers, and clones share one

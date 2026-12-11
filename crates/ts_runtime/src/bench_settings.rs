@@ -21,6 +21,8 @@
 //! | `TS_RS_BENCH_UNDERLAY_SOCKET_BUFFER` | Kernel send/receive buffer requested for the direct UDP underlay sockets, bytes (0 = OS default) | 7 MiB |
 //! | `TS_RS_BENCH_DIRECT_TX_WORKERS` | Whether crypto workers send the direct UDP packets they encrypt themselves (1), or queue them all for the direct UDP actor, one `sendto` per packet (0) | 1 |
 //! | `TS_RS_BENCH_UDP_GSO` | Whether those worker sends use UDP GSO where available (1), or plain `sendmmsg` (0). No effect with `TS_RS_BENCH_DIRECT_TX_WORKERS=0` | 1 |
+//! | `TS_RS_BENCH_UDP_GRO` | Whether direct UDP reads its sockets with `recvmmsg` and UDP GRO where available (1), or one `recvfrom` per datagram (0) | 1 |
+//! | `TS_RS_BENCH_UDP_RX_MSGS` | With `TS_RS_BENCH_UDP_GRO=1`, most messages (each up to 64 KiB) per `recvmmsg` (1–1024) | 32 |
 //!
 //! A jumbo MTU only works between two tailscale-rs nodes that both set it, over an underlay whose
 //! MTU fits the packet plus WireGuard and UDP overhead (60 bytes over IPv4, 80 over IPv6).
@@ -46,6 +48,8 @@ const CRYPTO_TX_PACKETS: &str = "TS_RS_BENCH_CRYPTO_TX_PACKETS";
 const CRYPTO_SPIN_US: &str = "TS_RS_BENCH_CRYPTO_SPIN_US";
 const DIRECT_TX_WORKERS: &str = "TS_RS_BENCH_DIRECT_TX_WORKERS";
 const UDP_GSO: &str = "TS_RS_BENCH_UDP_GSO";
+const UDP_GRO: &str = "TS_RS_BENCH_UDP_GRO";
+const UDP_RX_MSGS: &str = "TS_RS_BENCH_UDP_RX_MSGS";
 
 /// The netstack configuration the runtime uses when nothing is overridden.
 fn default_config() -> Config {
@@ -181,6 +185,41 @@ fn direct_tx_from(get: impl Fn(&str) -> Option<String>) -> DirectTx {
         workers: flag(DIRECT_TX_WORKERS),
         gso: flag(UDP_GSO),
     }
+}
+
+/// How the direct UDP underlay reads its sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectRx {
+    /// Read with `recvmmsg` and UDP GRO where the platform has them, instead of one `recvfrom`
+    /// per datagram.
+    pub(crate) gro: bool,
+    /// Most messages per `recvmmsg`, with `gro`.
+    pub(crate) msgs: usize,
+}
+
+impl Default for DirectRx {
+    fn default() -> Self {
+        Self {
+            gro: true,
+            msgs: 32,
+        }
+    }
+}
+
+/// The direct UDP receive settings, with any overrides from the environment applied.
+pub(crate) fn direct_rx() -> DirectRx {
+    direct_rx_from(|name| std::env::var(name).ok())
+}
+
+fn direct_rx_from(get: impl Fn(&str) -> Option<String>) -> DirectRx {
+    let mut rx = DirectRx::default();
+    if let Some(v) = parse_var(&get, UDP_GRO, 0..=1) {
+        rx.gro = v == 1;
+    }
+    if let Some(n) = parse_var(&get, UDP_RX_MSGS, 1..=ts_udp::MAX_RECV_MSGS) {
+        rx.msgs = n;
+    }
+    rx
 }
 
 #[cfg(test)]
@@ -326,5 +365,33 @@ mod tests {
         assert_eq!(config(&[(DIRECT_TX_WORKERS, "1"), (UDP_GSO, "1")]), on);
         // Invalid values keep the defaults.
         assert_eq!(config(&[(DIRECT_TX_WORKERS, "2"), (UDP_GSO, "off")]), on);
+    }
+
+    #[test]
+    fn direct_rx_settings() {
+        let config = |vars: &[(&str, &str)]| {
+            let vars: HashMap<_, _> = vars.iter().copied().collect();
+            direct_rx_from(|name| vars.get(name).map(|v| v.to_string()))
+        };
+        assert_eq!(
+            config(&[]),
+            DirectRx {
+                gro: true,
+                msgs: 32
+            }
+        );
+        assert_eq!(
+            config(&[(UDP_GRO, "0"), (UDP_RX_MSGS, "64")]),
+            DirectRx {
+                gro: false,
+                msgs: 64,
+            }
+        );
+        // Invalid values keep the defaults.
+        assert_eq!(
+            config(&[(UDP_GRO, "2"), (UDP_RX_MSGS, "0")]),
+            DirectRx::default()
+        );
+        assert_eq!(config(&[(UDP_RX_MSGS, "2000")]), DirectRx::default());
     }
 }
