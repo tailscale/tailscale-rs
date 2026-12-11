@@ -1244,3 +1244,384 @@ async fn size_selective_loss_recovers_at_next_rto() {
         stall.detail
     );
 }
+
+/// What one direction's middlebox saw of the packets passing through it.
+#[derive(Debug, Default)]
+struct Ledger {
+    /// Packets dropped (any kind), data segments among them, and drop bursts.
+    dropped_pkts: usize,
+    dropped_data: usize,
+    bursts: usize,
+    /// Data segments whose sequence number had been seen before, split by whether an earlier
+    /// copy had been delivered (a spurious resend: the receiver already had it) or not.
+    resent_needed: usize,
+    resent_spurious: usize,
+    /// Data segments starting at a sequence number not seen before but below the flow's highest
+    /// sent: resends that don't line up with an original segment.
+    resent_unaligned: usize,
+    /// Data segments in all, and packets without data (ACKs).
+    data: usize,
+    acks: usize,
+    /// ACKs whose window's right edge (ACK number plus scaled window) was left of the furthest
+    /// edge advertised before on the flow, and the largest such retreat in bytes. RFC 9293
+    /// (3.8.6.2.2) says a receiver shouldn't shrink the window like this: data the sender sent up
+    /// to the old edge falls outside the new one.
+    edge_retreats: usize,
+    /// Retreats of at least one window scale unit, which rounding the window down can't explain.
+    edge_retreats_over_scale: usize,
+    max_edge_retreat: u32,
+}
+
+/// Per flow: the highest sequence number sent, and for each data segment's sequence number
+/// whether a copy was delivered.
+type Seen = std::collections::HashMap<(u16, u16), (u32, std::collections::HashMap<u32, bool>)>;
+
+/// Drop bursts of `burst` consecutive packets, each packet starting one with probability `p`,
+/// after `warmup`, and record every data segment in `ledger`. With `per_flow` unset a burst takes
+/// whatever arrives, as a kernel UDP socket overflow drops a run of datagrams; with it set, a
+/// burst starts on a data segment and takes the next `burst` data segments of that flow only, as
+/// when the dropped skb is one GRO batch of a flow's GSO run.
+fn burst_ledger(
+    p: f64,
+    burst: usize,
+    per_flow: bool,
+    win_shift: u32,
+    seed: u64,
+    warmup: Duration,
+    ledger: Arc<std::sync::Mutex<Ledger>>,
+    trace: Option<Trace>,
+) -> Filter {
+    let mut start = drop_random(p, seed, Arc::new(AtomicUsize::new(0)));
+    let mut left = 0usize;
+    let mut burst_flow = None;
+    let mut seen = Seen::new();
+    let mut edges = std::collections::HashMap::new();
+    let t0 = std::time::Instant::now();
+    Box::new(move |pkt| {
+        let active = t0.elapsed() >= warmup;
+        let starts = start(pkt);
+        let mut l = ledger.lock().unwrap();
+        let data = tcp_data(pkt);
+        let ports = data.map(|_| {
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            (
+                u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
+                u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
+            )
+        });
+        let is_data = data.is_some_and(|(_, len)| len > 0);
+        let drop = if per_flow {
+            if left > 0 && is_data && ports == burst_flow {
+                left -= 1;
+                true
+            } else if left == 0 && active && starts && is_data {
+                left = burst - 1;
+                burst_flow = ports;
+                l.bursts += 1;
+                true
+            } else {
+                false
+            }
+        } else if left > 0 {
+            left -= 1;
+            true
+        } else if active && starts {
+            left = burst - 1;
+            l.bursts += 1;
+            true
+        } else {
+            false
+        };
+        if drop {
+            l.dropped_pkts += 1;
+        }
+        let (Some((seq, len)), Some(ports)) = (data, ports) else {
+            return drop;
+        };
+        if len == 0 {
+            l.acks += 1;
+            // The right edge of the window this ACK advertises. A SYN's window isn't scaled.
+            if tcp_flags(pkt) != Some(TCP_ACK) {
+                return drop;
+            }
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            let ack = u32::from_be_bytes(pkt[ihl + 8..ihl + 12].try_into().unwrap());
+            let win = u32::from(u16::from_be_bytes([pkt[ihl + 14], pkt[ihl + 15]]));
+            let edge = ack.wrapping_add(win << win_shift);
+            if let Some(prev) = edges.insert(ports, edge) {
+                let back = prev.wrapping_sub(edge) as i32;
+                if back > 0 {
+                    l.edge_retreats += 1;
+                    if back >= 1 << win_shift {
+                        l.edge_retreats_over_scale += 1;
+                    }
+                    l.max_edge_retreat = l.max_edge_retreat.max(back as u32);
+                    // Keep the furthest edge advertised: that's what the sender may fill.
+                    edges.insert(ports, prev);
+                }
+            }
+            return drop;
+        }
+        l.data += 1;
+        if drop {
+            l.dropped_data += 1;
+        }
+        let (high, segs) = seen.entry(ports).or_insert((seq, Default::default()));
+        match segs.get_mut(&seq) {
+            Some(delivered) => {
+                if *delivered {
+                    l.resent_spurious += 1;
+                } else {
+                    l.resent_needed += 1;
+                }
+                *delivered |= !drop;
+            }
+            None => {
+                if (seq.wrapping_sub(*high) as i32) < 0 {
+                    l.resent_unaligned += 1;
+                    if let Some(trace) = trace.as_ref().filter(|_| l.resent_unaligned <= 2) {
+                        let port = if ports.1 == SERVER.port() {
+                            ports.0
+                        } else {
+                            ports.1
+                        };
+                        eprintln!(
+                            "unaligned resend on flow {ports:?}: seq={seq} len={len}; last \
+                             packets:\n  {}",
+                            trace.flow(port).join("\n  ")
+                        );
+                    }
+                }
+                segs.insert(seq, !drop);
+            }
+        }
+        let end = seq.wrapping_add(len as u32);
+        if (end.wrapping_sub(*high) as i32) > 0 {
+            *high = end;
+        }
+        drop
+    })
+}
+
+/// How [`ledger_run`] drives the streams and the middlebox.
+#[derive(Clone, Copy, Debug)]
+struct LedgerRun {
+    /// Streams in each direction.
+    streams: u16,
+    /// The middlebox's one-way delay.
+    delay: Duration,
+    /// Burst starts per packet, packets per burst, and whether a burst takes one flow's data
+    /// segments only (see [`burst_ledger`]).
+    p: f64,
+    burst: usize,
+    per_flow: bool,
+    /// How long the senders send.
+    send_for: Duration,
+    /// Each TCP socket's buffer size.
+    buf: usize,
+}
+
+impl LedgerRun {
+    /// The benchmark's settings, overridden from the environment: `TCP_RETX_STREAMS` (default
+    /// 8), `TCP_RETX_DELAY_MS` (2), `TCP_RETX_P` (`p`), `TCP_RETX_BURST` (5), `TCP_RETX_PER_FLOW`
+    /// (set or not), `TCP_RETX_SECS` (5), `TCP_RETX_BUF_KIB` (1024).
+    fn from_env(p: f64) -> Self {
+        LedgerRun {
+            streams: env_or("TCP_RETX_STREAMS", 8),
+            delay: Duration::from_millis(env_or("TCP_RETX_DELAY_MS", 2)),
+            p: env_or("TCP_RETX_P", p),
+            burst: env_or("TCP_RETX_BURST", 5),
+            per_flow: std::env::var("TCP_RETX_PER_FLOW").is_ok(),
+            send_for: Duration::from_secs(env_or("TCP_RETX_SECS", 5)),
+            buf: env_or::<usize>("TCP_RETX_BUF_KIB", 1024) << 10,
+        }
+    }
+}
+
+/// One direction's view after a [`ledger_run`]: what the middlebox saw, and the sending stack's
+/// recovery counters.
+struct LedgerSide {
+    name: &'static str,
+    ledger: Ledger,
+    sender: smoltcp::socket::tcp::RecoveryStats,
+}
+
+/// Run `run.streams` bulk streams in each direction over a jumbo MTU with `run.buf` buffers and a
+/// 200 ms minimum RTO, through a middlebox applying [`burst_ledger`] each way. Returns the
+/// to-server and to-client sides.
+///
+/// With `TCP_RETX_DEBUG` set, prints a flow's last packets at its first unaligned resends.
+async fn ledger_run(run: LedgerRun) -> [LedgerSide; 2] {
+    const WARMUP: Duration = Duration::from_millis(500);
+    // smoltcp's window scale: the buffer size's bit length less 16 (5 for 1 MiB).
+    let win_shift = (run.buf.ilog2() + 1).saturating_sub(16);
+    let trace = std::env::var("TCP_RETX_DEBUG").is_ok().then(Trace::new);
+    let filter = |to_server: bool, seed, ledger: &Arc<std::sync::Mutex<Ledger>>| {
+        let f = burst_ledger(
+            run.p,
+            run.burst,
+            run.per_flow,
+            win_shift,
+            seed,
+            WARMUP,
+            ledger.clone(),
+            trace.clone(),
+        );
+        match &trace {
+            Some(t) => t.record(to_server, f),
+            None => f,
+        }
+    };
+
+    let config = ts_netstack_smoltcp::netcore::Config {
+        tcp_buffer_size: run.buf,
+        tcp_min_rto: Some(Duration::from_millis(200)),
+        command_channel_capacity: Some(1024),
+        ..Default::default()
+    };
+    let (up, down) = (
+        Arc::new(std::sync::Mutex::new(Ledger::default())),
+        Arc::new(std::sync::Mutex::new(Ledger::default())),
+    );
+    let (client_ch, server_ch, _) = connect_through_injecting(
+        filter(true, 11, &up),
+        filter(false, 12, &down),
+        8800,
+        config,
+        run.delay,
+    )
+    .await;
+    let listener = Arc::new(server_ch.tcp_listen(SERVER).await.unwrap());
+
+    // Even ids: the client sends; odd: the server sends.
+    let stop = tokio::time::Instant::now() + run.send_for;
+    let mut readers = tokio::task::JoinSet::new();
+    for id in 0..run.streams * 2 {
+        let accept = {
+            let l = listener.clone();
+            tokio::spawn(async move { l.accept().await })
+        };
+        let client = step(
+            "connecting",
+            client_ch.tcp_connect(CLIENT.ip(), Some(40000 + id), SERVER),
+        )
+        .await
+        .unwrap();
+        let server = step("accepting", accept).await.unwrap().unwrap();
+        let (tx, rx) = if id % 2 == 0 {
+            (client, server)
+        } else {
+            (server, client)
+        };
+        tokio::spawn(async move {
+            let data = vec![0xa5u8; 128 << 10];
+            while let Ok(Ok(_)) = tokio::time::timeout_at(stop, tx.send(&data)).await {}
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        readers.spawn(async move {
+            let mut buf = vec![0u8; 128 << 10];
+            let mut got = 0usize;
+            while let Ok(Ok(n)) = tokio::time::timeout_at(stop, rx.recv(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            got
+        });
+    }
+    let got: usize = readers.join_all().await.iter().sum();
+    let (client_stats, server_stats) = (
+        client_ch.tcp_recovery_stats().await.unwrap(),
+        server_ch.tcp_recovery_stats().await.unwrap(),
+    );
+    let take = |l: &Arc<std::sync::Mutex<Ledger>>| std::mem::take(&mut *l.lock().unwrap());
+    let sides = [
+        LedgerSide {
+            name: "to server",
+            ledger: take(&up),
+            sender: client_stats,
+        },
+        LedgerSide {
+            name: "to client",
+            ledger: take(&down),
+            sender: server_stats,
+        },
+    ];
+    eprintln!(
+        "{run:?}: {:.2} Gbit/s total",
+        got as f64 * 8.0 / run.send_for.as_secs_f64() / 1e9
+    );
+    for s in &sides {
+        eprintln!("  {}: {:?}\n    sender: {:?}", s.name, s.ledger, s.sender);
+    }
+    sides
+}
+
+/// The benchmark's loss pattern, to see whether the retransmissions it causes are all needed:
+/// drop bursts of consecutive packets, as an overflowing UDP socket on the receiving host drops a
+/// whole GRO batch (about five tunnel packets) or a run of datagrams, and classify each resend
+/// the middlebox sees (needed: no earlier copy delivered; spurious: the middlebox delivered one
+/// before). Asserts that only retransmission timeouts resend whole segments the middlebox had
+/// delivered.
+///
+/// Resends that don't start on an original segment boundary (`resent_unaligned`) aren't checked
+/// here: they come from [`lossless_link_has_no_fast_retransmits`]'s window trimming.
+///
+/// Slow, so ignored by default. See [`LedgerRun::from_env`] for the knobs; `TCP_RETX_P`
+/// defaults to 0.0005.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn burst_loss_resends_are_needed() {
+    for s in ledger_run(LedgerRun::from_env(0.0005)).await {
+        let (l, r) = (&s.ledger, &s.sender);
+        // Data the receiver already had, resent: only a timeout's go-back-N should do that.
+        let allowed = 2 + (r.rto_expirations as usize) * 64;
+        assert!(
+            l.resent_spurious <= allowed,
+            "{}: {} spurious resends with {} RTOs: {l:?} {r:?}",
+            s.name,
+            l.resent_spurious,
+            r.rto_expirations
+        );
+    }
+}
+
+/// Bulk streams over a link that loses nothing should never fast-retransmit. With 1 MiB buffers
+/// smoltcp's do: its advertised window is `rx_buffer.window() >> shift`, rounded down, so the
+/// right edge (ACK + window << shift) moves back by up to `2^shift - 1` bytes whenever the
+/// buffered length isn't a multiple of `2^shift`. A sender filling the window it was offered
+/// then has the tail of its last segment trimmed by the receiver (`overlap_end =
+/// window_end.min(segment_end)` in `Socket::process`), leaving a hole of a few bytes; the
+/// segments after it arrive out of order, their duplicate ACKs trigger a fast retransmit of a
+/// whole MSS, and the congestion window is cut for a loss that never happened.
+///
+/// The shift is the buffer size's bit length less 16: 5 for 1 MiB, so the edge moves in 32-byte
+/// steps, and 8760-byte segments (8760 mod 32 = 24) step it back by 8, 16 or 24 bytes. At
+/// 256 KiB (shift 3; 8760 mod 8 = 0) the edge never moves back, matching the benchmark's zero
+/// fast retransmits with 256 KiB buffers.
+///
+/// Fails today with 1 MiB buffers (the default here); passes with `TCP_RETX_BUF_KIB=256`.
+/// Ignored: slow, and a known failure. See [`LedgerRun::from_env`] for the knobs; `TCP_RETX_P`
+/// defaults to 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore]
+async fn lossless_link_has_no_fast_retransmits() {
+    let sides = ledger_run(LedgerRun::from_env(0.0)).await;
+    let failures: Vec<String> = sides
+        .iter()
+        .filter(|s| s.sender.fast_retransmits > 0 || s.ledger.edge_retreats > 0)
+        .map(|s| {
+            format!(
+                "{}: {} fast retransmits, {} of {} ACKs moved the window's right edge back (by \
+                 up to {} bytes)",
+                s.name,
+                s.sender.fast_retransmits,
+                s.ledger.edge_retreats,
+                s.ledger.acks,
+                s.ledger.max_edge_retreat
+            )
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
