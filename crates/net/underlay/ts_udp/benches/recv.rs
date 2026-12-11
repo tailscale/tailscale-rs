@@ -6,8 +6,10 @@
 //! datagrams as it queues them, during the untimed send; with GRO they stay coalesced, as they
 //! would arriving from a NIC that does GRO.
 //!
-//! `gro_fresh` is `gro` with every slab freshly allocated instead of reused once its datagrams
-//! are dropped. `recv_from` is what the direct UDP reader did before `ts_udp` received: one
+//! `GroFresh` is `Gro` with every slab freshly allocated instead of reused once its datagrams
+//! are dropped. The `Handoff` cases hand each batch's datagrams to another thread to drop, as the
+//! runtime does (crypto workers and the netstack drop them), so slabs are freed, or found free
+//! for reuse, across threads. `RecvFrom` is what the direct UDP reader did before `ts_udp` received: one
 //! `recvfrom` and one copy per datagram.
 //!
 //! ```sh
@@ -35,6 +37,8 @@ fn main() {
 enum Case {
     Gro,
     GroFresh,
+    GroHandoff,
+    GroFreshHandoff,
     Recvmmsg,
     RecvFrom,
 }
@@ -42,7 +46,7 @@ enum Case {
 impl Case {
     fn mode(self) -> RecvMode {
         match self {
-            Self::Gro | Self::GroFresh => RecvMode::Gro,
+            Self::Gro | Self::GroFresh | Self::GroHandoff | Self::GroFreshHandoff => RecvMode::Gro,
             Self::Recvmmsg => RecvMode::Recvmmsg,
             Self::RecvFrom => RecvMode::RecvFrom,
         }
@@ -50,7 +54,14 @@ impl Case {
 }
 
 #[divan::bench(
-    args = [Case::Gro, Case::GroFresh, Case::Recvmmsg, Case::RecvFrom],
+    args = [
+        Case::Gro,
+        Case::GroFresh,
+        Case::GroHandoff,
+        Case::GroFreshHandoff,
+        Case::Recvmmsg,
+        Case::RecvFrom,
+    ],
     sample_size = 1,
     sample_count = 2000,
 )]
@@ -59,7 +70,7 @@ fn recv_batch(bencher: Bencher, case: Case) {
     rx.set_nonblocking(true).unwrap();
     SockRef::from(&rx).set_recv_buffer_size(4 << 20).unwrap();
     let mut receiver = Receiver::new(SockRef::from(&rx), case.mode(), 64);
-    if matches!(case, Case::GroFresh) {
+    if matches!(case, Case::GroFresh | Case::GroFreshHandoff) {
         receiver = receiver.without_slab_reuse();
     }
     assert_eq!(receiver.mode(), case.mode(), "mode not supported here");
@@ -71,6 +82,11 @@ fn recv_batch(bencher: Bencher, case: Case) {
     let mut send_stats = SendStats::default();
     let mut stats = RecvStats::default();
     let mut out = Vec::with_capacity(BATCH);
+    let handoff = matches!(case, Case::GroHandoff | Case::GroFreshHandoff).then(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<_>>();
+        std::thread::spawn(move || rx.into_iter().for_each(drop));
+        tx
+    });
 
     bencher
         .counter(BytesCount::new(LEN * BATCH))
@@ -88,7 +104,10 @@ fn recv_batch(bencher: Bencher, case: Case) {
                     Err(e) => panic!("{e}"),
                 }
                 got += out.len();
-                out.clear();
+                match &handoff {
+                    Some(tx) => tx.send(core::mem::take(&mut out)).unwrap(),
+                    None => out.clear(),
+                }
             }
             assert_eq!(got, BATCH, "datagrams were lost");
         });
