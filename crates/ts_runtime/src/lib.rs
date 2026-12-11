@@ -37,6 +37,7 @@ mod sockbuf;
 mod src_filter;
 mod stunner;
 mod task;
+mod task_metrics;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};

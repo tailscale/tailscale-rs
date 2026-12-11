@@ -14,6 +14,9 @@ Put changes for the upcoming release here!
 - Added (ts_packet): `From<Bytes> for PacketMut` (no copy when the buffer isn't shared),
   `From<Packet> for Bytes` and `From<PacketMut> for Bytes`. `From<Vec<u8>> for PacketMut` no
   longer copies.
+- Added (metrics): wall-clock accounting for the data path's tokio tasks, `tsrs_task_<task>_*`
+  (`poll_ns`, `scheduled_ns`, `idle_ns`, `polls`, `scheduled`) for the netstack, its two relays
+  and the dataplane, from `tokio-metrics` task monitors.
 - Changed (ts_runtime): the netstack relays pass packets between the netstack and the dataplane
   without copying them, and the netstack-to-dataplane relay hands over up to 64 waiting packets
   per batch instead of one.

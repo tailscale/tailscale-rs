@@ -888,15 +888,9 @@ mod tests {
                 assert_eq!(from.port(), sock.local_addr().unwrap().port());
             }
         }
-        // Without the `metrics` feature, every counter reads 0.
-        let metrics = cfg!(feature = "metrics");
-        let sent = if !metrics {
-            0
-        } else if sock6.is_some() {
-            40
-        } else {
-            20
-        };
+        // Tests always count metrics: the dev-dependency on ts_metrics enables its `metrics`
+        // feature.
+        let sent = if sock6.is_some() { 40 } else { 20 };
         assert_eq!(named(&registry, "tsrs_direct_tx_pkts"), sent);
         assert_eq!(named(&registry, "tsrs_direct_tx_bytes"), sent * 1200);
         assert_eq!(named(&registry, "tsrs_direct_tx_errors"), 0);

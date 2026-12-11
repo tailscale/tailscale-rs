@@ -223,6 +223,11 @@ the G2 fields:
     messages, bounded at 64), `dp_ul` (UDP actor to dataplane, packets, bounded by the ingress
     limit), `relay` (dataplane to relay, batches) and `ns_rx` (relay to netstack, packets). The
     full queue sits before the slow stage.
+  - `tasks ns= rdown= dp= rup= rx=`: for each monitored tokio task (the netstack, the relay
+    from it to the dataplane, the dataplane, the relay back, and the direct UDP socket readers),
+    the share of the test it ran and, after the slash, the share it was woken but waiting for a
+    worker thread (`tsrs_task_*`, from `tokio-metrics`). Unlike a cycle profile, this shows a
+    saturated task (run near 100%) or a starved one (a large wait).
   - `sock rxq= txq= drops=`: the queues behind the pipeline, in the kernel: the mean and peak
     bytes in the program's UDP socket receive and send buffers (summed over its sockets, as
     charged to the buffers, so including per-packet overhead), and the datagrams the kernel

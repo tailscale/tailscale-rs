@@ -15,7 +15,12 @@ use ts_metrics::{metric_set, metrics::Gauge, registry::Registered};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, env::Env, task::Task};
+use crate::{
+    Error,
+    env::Env,
+    task::Task,
+    task_metrics::{Monitored, monitored},
+};
 
 /// How often the netstack's TCP counters are copied into the metrics.
 const SYNC_TCP_METRICS_INTERVAL: Duration = Duration::from_secs(5);
@@ -110,50 +115,61 @@ impl kameo::Actor for NetstackActor {
         );
         let channel = netstack.command_channel();
 
-        Task::spawn_link(&slf, async move {
-            netstack.run_tokio().await;
-        })
+        Task::spawn_link(
+            &slf,
+            monitored(Monitored::Netstack, env.metrics.register(), async move {
+                netstack.run_tokio().await;
+            }),
+        )
         .await;
 
         // Netstack to dataplane. Takes every packet waiting (up to RELAY_BATCH) per wakeup, so the
         // dataplane gets real batches, and hands the netstack's buffers over without copying them.
-        Task::spawn_link(&slf, async move {
-            while let Some(first) = netstack_down_rx.recv_async().await {
-                let mut batch = Vec::with_capacity(RELAY_BATCH);
-                batch.push(PacketMut::from(first));
-                while batch.len() < RELAY_BATCH
-                    && let Some(buf) = netstack_down_rx.try_recv()
-                {
-                    batch.push(PacketMut::from(buf));
+        let relay_down_metrics = env.metrics.register();
+        Task::spawn_link(
+            &slf,
+            monitored(Monitored::RelayDown, relay_down_metrics, async move {
+                while let Some(first) = netstack_down_rx.recv_async().await {
+                    let mut batch = Vec::with_capacity(RELAY_BATCH);
+                    batch.push(PacketMut::from(first));
+                    while batch.len() < RELAY_BATCH
+                        && let Some(buf) = netstack_down_rx.try_recv()
+                    {
+                        batch.push(PacketMut::from(buf));
+                    }
+                    if netstack_up.send((id, batch)).is_err() {
+                        break;
+                    }
                 }
-                if netstack_up.send((id, batch)).is_err() {
-                    break;
-                }
-            }
 
-            tracing::warn!("netstack downlink shut down!");
-        })
+                tracing::warn!("netstack downlink shut down!");
+            }),
+        )
         .await;
 
-        Task::spawn_link(&slf, async move {
-            // NetstackActor is supervised, so the same netstack down channel may be handed to
-            // another actor instance if this one panics. We hold this mutex open indefinitely,
-            // relying on the Drop of this future to clean it up when the owning joinset drops.
-            let mut netstack_down = netstack_down.lock().await;
+        let relay_up_metrics = env.metrics.register();
+        Task::spawn_link(
+            &slf,
+            monitored(Monitored::RelayUp, relay_up_metrics, async move {
+                // NetstackActor is supervised, so the same netstack down channel may be handed to
+                // another actor instance if this one panics. We hold this mutex open indefinitely,
+                // relying on the Drop of this future to clean it up when the owning joinset drops.
+                let mut netstack_down = netstack_down.lock().await;
 
-            loop {
-                overlay_up_depth.set(netstack_down.len());
-                let Some(bufs) = netstack_down.recv().await else {
-                    break;
-                };
-                for buf in bufs {
-                    let buf: PacketMut = buf;
-                    netstack_down_tx.send_bytes_async(buf.into()).await;
+                loop {
+                    overlay_up_depth.set(netstack_down.len());
+                    let Some(bufs) = netstack_down.recv().await else {
+                        break;
+                    };
+                    for buf in bufs {
+                        let buf: PacketMut = buf;
+                        netstack_down_tx.send_bytes_async(buf.into()).await;
+                    }
                 }
-            }
 
-            tracing::warn!("netstack uplink shut down!");
-        })
+                tracing::warn!("netstack uplink shut down!");
+            }),
+        )
         .await;
 
         env.scheduler

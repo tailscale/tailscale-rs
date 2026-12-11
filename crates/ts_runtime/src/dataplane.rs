@@ -24,6 +24,7 @@ use crate::{
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
+    task_metrics::{Monitored, monitored},
 };
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
@@ -151,9 +152,12 @@ impl kameo::Actor for DataplaneActor {
 
         let task_dataplane = dataplane.clone();
 
-        Task::spawn_link(&slf, async move {
-            task_dataplane.run().await;
-        })
+        Task::spawn_link(
+            &slf,
+            monitored(Monitored::Dataplane, env.metrics.register(), async move {
+                task_dataplane.run().await;
+            }),
+        )
         .await;
 
         tracing::trace!("dataplane running");

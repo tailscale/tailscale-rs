@@ -59,6 +59,10 @@ DP_STEP = "tsrs_dataplane_"
 DIRECT = "tsrs_direct_"
 # Dataplane crypto workers (see pipeline()). Per-worker busy counters exist for the first 8.
 CRYPTO = "tsrs_crypto_"
+TASK = "tsrs_task_"
+# Monitored tokio tasks (ts_runtime's task_metrics), in path order, with their short names.
+TASKS = [("netstack", "ns"), ("relay_down", "rdown"), ("dataplane", "dp"),
+         ("relay_up", "rup"), ("direct_rx", "rx")]
 NET = "tsrs_network_"
 CRYPTO_BUSY_COUNTERS = 8
 
@@ -409,6 +413,9 @@ def pipeline(metrics, wall, samples):
     ring or tx queue full (backpressure).
     peak: each queue's highest depth over the test (see QUEUES), in packets except dp_ov and
     relay (batches) and mbox (messages).
+    tasks: for each monitored tokio task, the share of wall time it ran (polled) and, after the
+    slash, the share it was woken but waiting for a thread. Run near 100% is a saturated task;
+    a large wait share is a task starved of worker threads. Needs the cutoff wall time.
 
     Returns None if there's nothing to report, as for runs from before these were recorded.
     """
@@ -450,6 +457,17 @@ def pipeline(metrics, wall, samples):
         crypto = crypto_summary(m, wall, samples, steps)
         if crypto:
             parts.append(crypto)
+
+    if wall:
+        tasks = []
+        for name, short in TASKS:
+            if not m.get(f"{TASK}{name}_polls"):
+                continue
+            run = 100.0 * m.get(f"{TASK}{name}_poll_ns", 0) / (wall * 1e9)
+            wait = 100.0 * m.get(f"{TASK}{name}_scheduled_ns", 0) / (wall * 1e9)
+            tasks.append(f"{short}={run:.0f}/{wait:.0f}%")
+        if tasks:
+            parts.append("tasks " + " ".join(tasks))
 
     peaks = {}
     for sample in samples or []:

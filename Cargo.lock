@@ -5921,6 +5921,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-metrics"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01f967a7d11cf59ebeb361546fcc207763de7a885db18176e7042dfc28665f1c"
+dependencies = [
+ "futures-util",
+ "pin-project-lite",
+ "tokio-stream",
+]
+
+[[package]]
 name = "tokio-rustls"
 version = "0.26.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6832,6 +6843,7 @@ dependencies = [
  "socket2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-metrics",
  "tokio-stream",
  "tokio-test",
  "tokio-util",
