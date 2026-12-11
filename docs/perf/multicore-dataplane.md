@@ -51,7 +51,7 @@ Per-host cost at 5.85 Gbit/s, about 2.8 Gbit/s per core overall:
   ┌──────────────┬───────────────┼────────────────┬─────────────┐
   │ worker 0     │ worker 1      │ ...            │ worker N-1  │  pinned OS threads
   │ smoltcp shard│ smoltcp shard │                │             │
-  │  tx: build → reserve nonces → encrypt in place → GSO sendmsg│ → shared UDP socket
+  │  tx: build → reserve nonces → encrypt in place → GSO sendmmsg│→ shared UDP socket
   │  rx: ← shard rx ring         │                │             │
   │  + decrypt chunks from the pool               │             │
   └──────▲───────┴───────▲───────┴────────────────┴─────────────┘
@@ -77,7 +77,9 @@ Per-host cost at 5.85 Gbit/s, about 2.8 Gbit/s per core overall:
 
 Estimated budget at 25G full duplex (50 Gbit/s through each stage per host): crypto about 4.6
 cores, netstack 2–3 (sharded, wrapper slimmed), UDP with GSO/GRO about 0.6, app 1–1.5. That is
-about 10–11 of the rig's 16 vCPUs.
+about 10–11 of the rig's 16 vCPUs. Since the crypto workers send what they seal, the send half of
+the UDP cost now lands on the worker cores, competing with AEAD time, rather than on a separate
+stage.
 
 ### Migration order
 
@@ -88,6 +90,11 @@ Each step can be measured on its own, and the profile above predicts what it sho
    about 2× (roughly 12G), with RTT back under 1 ms. The next ceilings are the netstack and
    direct-udp tasks, each about 13 Gbit/s total on one core.
 2. **GSO/GRO underlay.** `udp_io` showed 25G in about 0.6 cores.
+   - **Done: the receive path off the actor mailbox** (5c20de7). Each socket is read on its own
+     task, which reserves ingress room and hands batches straight to the dataplane.
+   - **Done: GSO sends from the crypto workers** (`ts_udp`, `UnderlaySink`; see below).
+   - **To do:** `recvmmsg` + GRO receive, with reservations sized as a soft limit (a GRO message
+     holds an unknown number of segments until it's read).
 3. **Sharded smoltcp**, with app handles that share an SPSC byte ring with their shard instead of
    sending a command per operation.
 
@@ -334,7 +341,9 @@ to control. Control handles it in `Endpoint::process_doorbells`.
 - **Single producer:** DERP and direct traffic arrive on one channel into one task, so the ring
   has one producer in practice.
 - **Transmit:** batches are split by inner flow hash across workers. Each worker seals with
-  `seal_chunk` and writes straight to the underlay channel. Any `SealError` sends the packets back
+  `seal_chunk` and then sends the packets itself through the transport's `UnderlaySink`, if it
+  has one, or writes them to the underlay channel as before (DERP). Since dc40e6c, direct UDP
+  registers a sink. Any `SealError` sends the packets back
   to the task, which uses `Endpoint::send`. The netstack sends one packet per batch, so the task
   coalesces up to 64 overlay batches per step. Even so, tx chunk size is just whatever is waiting
   when a step runs, so watch `seal_pkts / seal_chunks`.
@@ -354,7 +363,44 @@ to control. Control handles it in `Endpoint::process_doorbells`.
   - The flow hash doesn't walk IPv6 extension headers.
   - Stats from workers are merged every 100 ms, because `take_stats` locks and walks every slot.
   - `open_chunk` allocates a `Vec` per chunk.
-  - N tx workers share one tokio mpsc into the direct-udp actor, which may wake it more often.
+  - A worker blocked on a full socket also stops decrypting the chunks already queued for it.
+    New chunks go to less loaded workers.
+
+### Sending from the workers (dc40e6c)
+
+The profile at 5c20de7 put the remaining serial send stage in the direct-UDP actor: one `sendto`
+per packet, 0.45 cores, 85% kernel, mailbox at its cap of 64. Growing TCP buffers from 256 KiB to
+1 MiB only grew the send-side queues.
+
+- **`UnderlaySink`** (`ts_dataplane::async_tokio`): a transport can register a thread-safe sink
+  with `DataPlane::set_underlay_sink`. Each crypto worker takes its own `UnderlaySinkWriter` and
+  sends the packets it sealed synchronously, so one inner flow's packets leave in order. DERP has
+  no sink and keeps using the queue.
+- **`ts_udp`** (new crate, `crates/net/underlay/ts_udp`) does the sending:
+  - It splits a batch into runs of equal-length packets. Each run becomes a GSO super-datagram,
+    with one iovec per segment and no copying.
+  - A run is at most 64 segments and 65000 bytes. At an 8800-byte MTU that's only 7 segments per
+    super-datagram, so GSO saves about 7× in skbs and syscalls, not 64×.
+  - Up to 64 super-datagrams go in one `sendmmsg`.
+  - It falls back to plain `sendmmsg` for good when the socket can't do GSO. After `EMSGSIZE`, or
+    `EINVAL` once GSO has worked, it resends only the super-datagram that failed.
+- **Direct UDP's sink** sends on duplicates of the actor's sockets.
+- **Backpressure:** on `EAGAIN` a worker waits (`poll` for writable, in slices of at most 50 ms);
+  on `ENOBUFS` it sleeps briefly. It never drops. Packets count against the crypto tx budget
+  until they're sent, so a full socket backs up into the netstack.
+- **Ordering caveat:** the slow path (handshakes, keepalives, disco, packets queued during a
+  handshake, packets that fell back from `seal_chunk`) still goes through the actor. The two
+  paths aren't ordered against each other, so at session edges a few packets can be reordered on
+  transmit. The receive ring has no such gap.
+- **Knobs:**
+  - `TS_RS_BENCH_DIRECT_TX_WORKERS=0` turns the sink off (the 5c20de7 path).
+  - `TS_RS_BENCH_UDP_GSO=0` keeps worker sending but uses plain `sendmmsg`.
+- **Metrics:** `tsrs_direct_tx_*` now covers the actor and the workers together. The
+  `tx_worker_*` counters are the workers' part, and `tx_gso_{msgs,pkts,fallbacks}` cover GSO.
+- **Loopback bench** (8 vCPU dev box), seal + send of 8800-byte packets, 4 workers: through the
+  actor 14.2 Gbit/s, from the workers with GSO 18.0. With 1 worker, GSO from the worker (8.1) is
+  slower than through the actor (8.7), because there's no longer a second thread sending in
+  parallel.
 
 ### Testing
 
