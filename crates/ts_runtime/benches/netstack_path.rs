@@ -84,6 +84,12 @@ struct Args {
     /// Crypto worker threads per node.
     #[arg(long, default_value_t = 1)]
     crypto_workers: usize,
+    /// Passed by `cargo bench` to `harness = false` benches; ignored.
+    #[arg(long, hide = true)]
+    bench: bool,
+    /// Bench name filters passed through by `cargo bench`; ignored.
+    #[arg(hide = true)]
+    _filters: Vec<String>,
 }
 
 const A_IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
