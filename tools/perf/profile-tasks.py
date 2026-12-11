@@ -36,8 +36,14 @@ import sys
 # wins, and samples matching none are counted as `other`.
 DEFAULT_TASKS = [
     ("netstack", r"ts_runtime::netstack_actor"),
-    ("dataplane", r"ts_dataplane::async_tokio"),
+    # Before dataplane: direct UDP's receive tasks and send handler call into
+    # `ts_dataplane::async_tokio` (UnderlayTx / UnderlayRx), but the dataplane task's stacks never
+    # contain `ts_runtime::direct`.
+    # The socket readers (now a task per socket; in older runs, a stream attached to the actor),
+    # then the rest of the direct UDP actor, which is mostly sends.
+    ("direct-rx", r"ts_runtime::direct::udp_rx"),
     ("direct-udp", r"ts_runtime::direct"),
+    ("dataplane", r"ts_dataplane::async_tokio"),
     ("tsperf", r"tsperf::"),
 ]
 

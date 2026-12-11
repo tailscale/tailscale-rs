@@ -33,7 +33,7 @@ use futures::Stream;
 use futures_util::StreamExt;
 use itertools::Itertools;
 use kameo::{
-    actor::{ActorRef, WeakActorRef},
+    actor::{ActorRef, Spawn, WeakActorRef},
     error::ActorStopReason,
     message::{Context, Message, StreamMessage},
 };
@@ -45,15 +45,15 @@ use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
-use crate::{dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress};
+use crate::{
+    Task, dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress,
+};
 
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
     sock4: Arc<UdpSocket>,
     sock6: Option<Arc<UdpSocket>>,
-
-    tx: UnderlayTx,
 
     stun_addr: Option<SocketAddr>,
     addrs_v4: Vec<Endpoint>,
@@ -111,17 +111,15 @@ metric_set! {
 metric_set! {
     /// Depth of the [`DirectActor`]'s mailbox, also exported with a `_peak` suffix.
     struct DirectQueueMetrics: "queue" {
-        /// Messages waiting in the actor's mailbox (its own send and receive batches, plus control
-        /// messages), read as each batch is handled. The mailbox is bounded, so a full one stalls
-        /// both the dataplane's egress queue and the socket reader.
+        /// Messages waiting in the actor's mailbox (send batches from the dataplane, plus control
+        /// messages), read as each send batch is handled. The mailbox is bounded, so a full one
+        /// stalls the dataplane's egress queue. Received datagrams don't pass through it.
         direct_mailbox_msgs: Gauge,
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
-
-struct UdpRx(io::Result<RxBatch>);
 
 /// Datagrams from one receive wakeup, grouped by sender, plus the counts needed for metrics.
 struct RxBatch {
@@ -219,7 +217,11 @@ impl kameo::Actor for DirectActor {
         let sock4 = Arc::new(sock4);
         tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
 
-        slf.attach_stream(udp_rx(sock4.clone(), Some(tx.clone())).boxed(), (), ());
+        Task::spawn_link(
+            &slf,
+            udp_rx_task(sock4.clone(), tx.clone(), id, env.metrics.register()),
+        )
+        .await;
 
         let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
         if let Some(sock6) = sock6.as_ref() {
@@ -227,7 +229,11 @@ impl kameo::Actor for DirectActor {
                 crate::sockbuf::configure(sock6, size, "udp6");
             }
             tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
-            slf.attach_stream(udp_rx(sock6.clone(), Some(tx.clone())).boxed(), (), ());
+            Task::spawn_link(
+                &slf,
+                udp_rx_task(sock6.clone(), tx.clone(), id, env.metrics.register()),
+            )
+            .await;
         } else {
             tracing::debug!("could not bind ipv6 direct");
         }
@@ -254,7 +260,6 @@ impl kameo::Actor for DirectActor {
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
-            tx,
         })
     }
 
@@ -291,13 +296,97 @@ impl DirectActor {
 /// gigabytes of memory in one batch, and starved the dataplane while it grew.
 const MAX_RX_BATCH: usize = 128;
 
+/// Read datagrams from `sock` and hand them straight to the dataplane, until it goes away.
+///
+/// This runs as its own task, linked to the actor, rather than as a stream attached to the actor.
+/// Received batches then never wait in the actor's mailbox behind its send batches: on the rig, a
+/// mailbox full of sends kept the reader from draining the socket, and the kernel buffer
+/// overflowed even with the dataplane keeping up.
+async fn udp_rx_task(
+    sock: Arc<UdpSocket>,
+    tx: UnderlayTx,
+    transport_id: UnderlayTransportId,
+    metrics: Registered<DirectMetrics>,
+) {
+    const ACCEPTABLE_ERR: &[io::ErrorKind] = {
+        use io::ErrorKind::*;
+        &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
+    };
+
+    let mut batches = core::pin::pin!(udp_rx(sock, Some(tx.clone())));
+    while let Some(batch) = batches.next().await {
+        match batch {
+            Ok(batch) => {
+                if forward_rx(batch, &tx, transport_id, &metrics).is_err() {
+                    tracing::warn!("dataplane gone, stopping udp rx");
+                    return;
+                }
+            }
+            Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
+                metrics.rx_errors.inc();
+                tracing::error!(error = %e, "udp receive error");
+            }
+            Err(e) => {
+                metrics.rx_errors.inc();
+                tracing::error!(error = %e, "unrecoverable error, die");
+                // Kills the linked actor too, as when this ran inside it.
+                panic!("unrecoverable udp receive error: {e}");
+            }
+        }
+    }
+    tracing::warn!("udp rx stream shut down");
+}
+
+/// Hand one received batch to the dataplane and record it. Fails if the dataplane has gone away.
+fn forward_rx(
+    batch: RxBatch,
+    tx: &UnderlayTx,
+    transport_id: UnderlayTransportId,
+    metrics: &DirectMetrics,
+) -> Result<(), ()> {
+    let RxBatch {
+        by_sender,
+        syscalls,
+        pkts,
+        bytes,
+        mut reservation,
+        backpressure,
+    } = batch;
+
+    let start = Instant::now();
+    metrics.rx_syscalls.add(syscalls);
+    metrics.rx_pkts.add(pkts);
+    metrics.rx_bytes.add(bytes);
+    if let Some(waited) = backpressure {
+        metrics.rx_backpressure_waits.inc();
+        metrics.rx_backpressure_ns.add(waited.as_nanos() as usize);
+    }
+
+    for (ep, pkts) in by_sender {
+        tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
+
+        let msg = (transport_id, DynEndpoint::udp(ep), pkts);
+        match reservation.as_mut() {
+            Some(r) => tx.send_reserved(r, msg),
+            None => tx.send(msg),
+        }
+        .map_err(|_| ())?;
+    }
+    metrics.rx_batches.inc();
+    metrics.rx_ns.add(elapsed_ns(start));
+    Ok(())
+}
+
 /// Read datagrams from `sock` in batches.
 ///
 /// With `ingress`, each batch first reserves room in the dataplane's ingress queue and reads at
 /// most that many datagrams. A dataplane that falls behind then leaves datagrams in the kernel's
 /// receive buffer, instead of having them read and then dropped. The stream ends if the dataplane
 /// goes away.
-fn udp_rx(sock: impl Borrow<UdpSocket>, ingress: Option<UnderlayTx>) -> impl Stream<Item = UdpRx> {
+fn udp_rx(
+    sock: impl Borrow<UdpSocket>,
+    ingress: Option<UnderlayTx>,
+) -> impl Stream<Item = io::Result<RxBatch>> {
     // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
     // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
     const REQUIRED_CAPACITY: usize = u16::MAX as _;
@@ -376,7 +465,6 @@ fn udp_rx(sock: impl Borrow<UdpSocket>, ingress: Option<UnderlayTx>) -> impl Str
 
         Ok(Some((batch, (sock, buf, ingress))))
     })
-    .map(UdpRx)
 }
 
 impl Message<SendDisco> for DirectActor {
@@ -554,75 +642,6 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
     }
 }
 
-impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<UdpRx, (), ()>,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let msg = match msg {
-            StreamMessage::Next(msg) => msg.0,
-            StreamMessage::Finished(_) => {
-                tracing::warn!("udp rx stream shut down, closing");
-                return;
-            }
-            _ => return,
-        };
-
-        const ACCEPTABLE_ERR: &[io::ErrorKind] = {
-            use io::ErrorKind::*;
-            &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
-        };
-
-        match msg {
-            Ok(RxBatch {
-                by_sender,
-                syscalls,
-                pkts,
-                bytes,
-                mut reservation,
-                backpressure,
-            }) => {
-                self.record_mailbox(ctx.actor_ref());
-                let start = Instant::now();
-                self.metrics.rx_syscalls.add(syscalls);
-                self.metrics.rx_pkts.add(pkts);
-                self.metrics.rx_bytes.add(bytes);
-                if let Some(waited) = backpressure {
-                    self.metrics.rx_backpressure_waits.inc();
-                    self.metrics
-                        .rx_backpressure_ns
-                        .add(waited.as_nanos() as usize);
-                }
-
-                for (ep, pkts) in by_sender {
-                    tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
-
-                    let msg = (self.transport_id, DynEndpoint::udp(ep), pkts);
-                    match reservation.as_mut() {
-                        Some(r) => self.tx.send_reserved(r, msg),
-                        None => self.tx.send(msg),
-                    }
-                    .unwrap();
-                }
-                self.metrics.rx_batches.inc();
-                self.metrics.rx_ns.add(elapsed_ns(start));
-            }
-            Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
-                self.metrics.rx_errors.inc();
-                tracing::error!(error = %e, "udp receive error");
-            }
-            Err(e) => {
-                self.metrics.rx_errors.inc();
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,7 +664,7 @@ mod tests {
         let mut sizes = vec![];
         // Read until the socket has been quiet for a moment; a hang here would mean the cap broke
         // the stream.
-        while let Ok(Some(UdpRx(batch))) =
+        while let Ok(Some(batch)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
         {
             sizes.push(batch.unwrap().pkts);
@@ -688,13 +707,11 @@ mod tests {
         }
 
         let mut stream = Box::pin(udp_rx(rx, Some(tx.clone())));
-        let mut next = async || stream.next().await.unwrap().0.unwrap();
+        let mut next = async || stream.next().await.unwrap().unwrap();
+        let metrics: Registered<DirectMetrics> = registry.register();
         let forward = |batch: RxBatch| {
-            let mut r = batch.reservation.unwrap();
-            for (ep, pkts) in batch.by_sender {
-                tx.send_reserved(&mut r, (id, DynEndpoint::udp(ep), pkts))
-                    .unwrap();
-            }
+            assert!(batch.reservation.is_some());
+            forward_rx(batch, &tx, id, &metrics).unwrap();
         };
 
         // The first batch is capped by the room in the dataplane, not by MAX_RX_BATCH.

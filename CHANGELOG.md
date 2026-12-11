@@ -30,6 +30,9 @@ Put changes for the upcoming release here!
   reading its sockets until there is room, leaving datagrams in the kernel's receive buffer,
   instead of reading them and dropping them (`tsrs_network_drop_ingress_full`). DERP still drops.
   New metrics: `tsrs_direct_rx_backpressure_waits` and `tsrs_direct_rx_backpressure_ns`.
+- Changed (ts_runtime): direct UDP reads each socket on its own task, linked to the actor, and
+  hands datagrams straight to the dataplane. Receiving no longer waits behind send batches in the
+  actor's mailbox, which on a busy link kept the socket from being drained.
 - Added (ts_dataplane): `async_tokio::UnderlayTx::reserve` and `send_reserved`, and
   `IngressReservation`, for underlay transports that wait for room instead of dropping.
 - Added (ts_tunnel, hidden): `Endpoint::set_doorbell_waker`, called when the fast path rings a
