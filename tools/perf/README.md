@@ -209,10 +209,13 @@ the G2 fields:
     its mutexes, and writing to its output queues, then packets per step. Near 0% idle means
     the dataplane is the bottleneck; mostly idle means it's waiting on something upstream. `dp~`
     means there was no cutoff snapshot, so the shares are of total step time instead.
-  - `udp tx= blk= rx= rxwait=`: the direct UDP actor's share handling send batches (`blk`: of
-    which waiting for the socket to become writable); the socket readers' share handing receive
-    batches to the dataplane (`rx`) and waiting for room in it (`rxwait`). Since 5c20de7 the
-    readers are separate tasks; before, one task did both.
+  - `udp tx= blk= rx= rxwait= wtx= gso= gso_fb=`: time sending direct UDP (`blk`: of which
+    waiting for the socket to become writable), as a share of the test, summed over every thread
+    that sends, so it can pass 100%: the actor, and since dc40e6c the crypto workers (`wtx`, their
+    part). Then the socket readers' share handing receive batches to the dataplane (`rx`) and
+    waiting for room in it (`rxwait`); since 5c20de7 the readers are separate tasks. `gso` is
+    segments per GSO super-datagram (about 7 at an 8800-byte MTU), and `gso_fb` counts sends
+    that fell back to plain datagrams.
   - `peak`: the highest depth of each queue on the data path over the test, from the
     once-a-second `.pipeline_samples` (each sample's `tsrs_queue_*_peak` is the peak since the
     previous one). In path order: `ns_tx` (netstack to relay, packets), `dp_ov` (relay to

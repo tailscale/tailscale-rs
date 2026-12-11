@@ -434,9 +434,19 @@ def pipeline(metrics, wall, samples):
                 share(k, prefix=DIRECT)
                 for k in ("tx_ns", "tx_blocked_ns", "rx_ns", "rx_backpressure_ns")
             )
-            # rxwait: time the socket readers spent waiting for room in the dataplane's ingress
-            # queue, with datagrams left in the kernel buffer.
-            parts.append(f"udp tx={tx} blk={blk} rx={rx} rxwait={rxwait}")
+            # tx/blk: every thread sending direct UDP (the actor, and since dc40e6c the crypto
+            # workers), so it can pass 100%; wtx is the workers' part. rxwait: time the socket
+            # readers spent waiting for room in the dataplane's ingress queue, with datagrams
+            # left in the kernel buffer. gso: segments per GSO super-datagram.
+            udp = f"udp tx={tx} blk={blk} rx={rx} rxwait={rxwait}"
+            if m.get(DIRECT + "tx_worker_ns"):
+                udp += f" wtx={share('tx_worker_ns', prefix=DIRECT)}"
+            gso_msgs = m.get(DIRECT + "tx_gso_msgs", 0)
+            if gso_msgs:
+                udp += f" gso={m.get(DIRECT + 'tx_gso_pkts', 0) / gso_msgs:.1f}seg"
+            if m.get(DIRECT + "tx_gso_fallbacks"):
+                udp += f" gso_fb={m[DIRECT + 'tx_gso_fallbacks']}"
+            parts.append(udp)
         crypto = crypto_summary(m, wall, samples, steps)
         if crypto:
             parts.append(crypto)
