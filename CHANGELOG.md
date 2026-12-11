@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (ts_runtime): the netstack reuses the 64 KiB buffers it carves transmitted packets from
+  once all their packets have been dropped, instead of allocating a fresh, zeroed one each time.
 - Changed (ts_dataplane): the default crypto worker count is half the CPUs, with no upper limit
   (it was capped at 4); still none below 4 CPUs. `CryptoConfig::MAX_DEFAULT_WORKERS` is removed.
 - Fixed (ts_netstack_smoltcp): `WakingPipeReceiver::try_recv` blocked until a packet arrived

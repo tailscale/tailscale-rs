@@ -4,6 +4,7 @@
 //! without the rest of the runtime. It may change at any time.
 
 use std::{
+    collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::{Arc, LazyLock},
@@ -201,7 +202,7 @@ fn connect_direct(
             id,
             up,
             out: Vec::with_capacity(TX_BATCH),
-            slab: BytesMut::new(),
+            slabs: TxSlabs::default(),
             down,
             inbox: Vec::new().into_iter(),
             mtu,
@@ -236,6 +237,72 @@ const TX_BATCH: usize = 64;
 /// are dropped, which happens at about the same time since they're sent together.
 const TX_SLAB: usize = 64 << 10;
 
+/// Most spent [`TX_SLAB`]s an [`OverlayDev`] keeps for reuse.
+///
+/// A slab can be reused once every packet carved from it has been dropped, usually right after
+/// the crypto workers send them. The oldest is checked first; if it's still in use a new slab is
+/// allocated, and past this many the oldest is let go.
+const TX_SLAB_POOL: usize = 64;
+
+/// The slabs an [`OverlayDev`] carves transmitted packets from, reusing spent ones.
+///
+/// Allocating every slab fresh cost about a quarter of the netstack's time on the rig: glibc kept
+/// handing out new pages, and the kernel zeroed each one on first touch (`calloc`, page faults).
+#[derive(Default)]
+struct TxSlabs {
+    /// The slab being carved, if one has been allocated.
+    current: Option<BytesMut>,
+    /// The remains of spent slabs, oldest first.
+    spent: VecDeque<BytesMut>,
+    /// Slabs allocated rather than reused, for tests.
+    allocs: usize,
+}
+
+impl TxSlabs {
+    /// `need` bytes of zeroed memory for one packet.
+    fn carve(&mut self, need: usize) -> BytesMut {
+        let current = match &mut self.current {
+            Some(current) if current.len() >= need => current,
+            _ => self.next(need),
+        };
+        current.split_to(need)
+    }
+
+    /// Retire the current slab and start a zeroed one of at least `need` bytes, reusing the
+    /// oldest spent slab if all its packets are gone.
+    fn next(&mut self, need: usize) -> &mut BytesMut {
+        if let Some(mut old) = self.current.take() {
+            old.clear();
+            self.spent.push_back(old);
+            if self.spent.len() > TX_SLAB_POOL {
+                self.spent.pop_front();
+            }
+        }
+        let len = TX_SLAB.max(need);
+        let reusable = self
+            .spent
+            .front_mut()
+            .is_some_and(|oldest| oldest.try_reclaim(len));
+        let slab = match self.spent.pop_front() {
+            Some(mut slab) if reusable => {
+                // Zero it again: smoltcp doesn't write every byte of a packet (padding after a
+                // TCP option list's end, for one), and this memory held earlier packets.
+                slab.resize(len, 0);
+                slab
+            }
+            oldest => {
+                // Still in use: keep it for later.
+                if let Some(oldest) = oldest {
+                    self.spent.push_front(oldest);
+                }
+                self.allocs += 1;
+                BytesMut::zeroed(len)
+            }
+        };
+        self.current.insert(slab)
+    }
+}
+
 /// The queue gauges an [`OverlayDev`] keeps.
 struct Gauges {
     /// Transmitted packets not yet sent to the dataplane (`netstack_egress_pkts`).
@@ -261,7 +328,7 @@ struct OverlayDev {
     /// Transmitted packets not yet sent to the dataplane.
     out: Vec<PacketMut>,
     /// Zeroed memory that transmitted packets are carved from; see [`TX_SLAB`].
-    slab: BytesMut,
+    slabs: TxSlabs,
     down: OwnedMutexGuard<Rx<ToOverlay>>,
     /// The rest of the batch last taken from `down`.
     inbox: std::vec::IntoIter<PacketMut>,
@@ -345,7 +412,7 @@ impl netstack::smoltcp::phy::Device for OverlayDev {
                 id: self.id,
                 up: &self.up,
                 out: &mut self.out,
-                slab: &mut self.slab,
+                slabs: &mut self.slabs,
                 gauges: &self.gauges,
             },
         ))
@@ -359,7 +426,7 @@ impl netstack::smoltcp::phy::Device for OverlayDev {
             id: self.id,
             up: &self.up,
             out: &mut self.out,
-            slab: &mut self.slab,
+            slabs: &mut self.slabs,
             gauges: &self.gauges,
         })
     }
@@ -388,7 +455,7 @@ struct TxToken<'a> {
     id: OverlayTransportId,
     up: &'a Tx<FromOverlay>,
     out: &'a mut Vec<PacketMut>,
-    slab: &'a mut BytesMut,
+    slabs: &'a mut TxSlabs,
     gauges: &'a Gauges,
 }
 
@@ -400,10 +467,7 @@ impl netstack::smoltcp::phy::TxToken for TxToken<'_> {
         // Spare capacity so that the dataplane can add WireGuard's header, padding and tag
         // without reallocating.
         let need = len + netstack::TX_SPARE_CAPACITY;
-        if self.slab.len() < need {
-            *self.slab = BytesMut::zeroed(TX_SLAB.max(need));
-        }
-        let mut packet = self.slab.split_to(need);
+        let mut packet = self.slabs.carve(need);
         packet.truncate(len);
         let ret = f(&mut packet);
         self.out.push(PacketMut::from(packet));
@@ -430,6 +494,34 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    /// Spent slabs are reused once their packets are gone, and come back zeroed.
+    #[test]
+    fn tx_slabs_are_reused_and_zeroed() {
+        const NEED: usize = 8800 + netstack::TX_SPARE_CAPACITY;
+        let per_slab = TX_SLAB / NEED;
+        let mut slabs = TxSlabs::default();
+
+        // Fill the first slab with packets that leave garbage behind, then drop them.
+        let first: Vec<BytesMut> = (0..per_slab).map(|_| slabs.carve(NEED)).collect();
+        let first_ptr = first[0].as_ptr();
+        for mut p in first {
+            p.fill(0xff);
+        }
+        assert_eq!(slabs.allocs, 1);
+
+        // The next packet needs a new slab: the first one is free again, so it's reused.
+        let p = slabs.carve(NEED);
+        assert_eq!(slabs.allocs, 1, "the spent slab should be reused");
+        assert_eq!(p.as_ptr(), first_ptr);
+        assert!(p.iter().all(|&b| b == 0), "a reused slab must be zeroed");
+
+        // While a packet from a slab is alive, that slab isn't reused.
+        let rest: Vec<BytesMut> = (1..per_slab).map(|_| slabs.carve(NEED)).collect();
+        let next = slabs.carve(NEED);
+        assert_eq!(slabs.allocs, 2, "a slab in use must not be reused");
+        drop((p, rest, next));
+    }
 
     const LOCAL: SocketAddr = SocketAddr::new(
         core::net::IpAddr::V4(core::net::Ipv4Addr::new(100, 64, 0, 1)),
@@ -570,7 +662,7 @@ mod tests {
             id,
             up,
             out: vec![],
-            slab: BytesMut::new(),
+            slabs: TxSlabs::default(),
             down: Arc::new(Mutex::new(down)).try_lock_owned().unwrap(),
             inbox: Vec::new().into_iter(),
             mtu: 1280,
