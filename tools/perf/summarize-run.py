@@ -430,8 +430,13 @@ def pipeline(metrics, wall, samples):
         wr = share("write_underlay_ns", "write_overlay_ns")
         parts.append(f"dp{approx} idle={idle} proc={proc} lock={lock} wr={wr}{per_step}")
         if m.get(DIRECT + "tx_batches") or m.get(DIRECT + "rx_batches"):
-            tx, blk, rx = (share(k, prefix=DIRECT) for k in ("tx_ns", "tx_blocked_ns", "rx_ns"))
-            parts.append(f"udp tx={tx} blk={blk} rx={rx}")
+            tx, blk, rx, rxwait = (
+                share(k, prefix=DIRECT)
+                for k in ("tx_ns", "tx_blocked_ns", "rx_ns", "rx_backpressure_ns")
+            )
+            # rxwait: time the socket readers spent waiting for room in the dataplane's ingress
+            # queue, with datagrams left in the kernel buffer.
+            parts.append(f"udp tx={tx} blk={blk} rx={rx} rxwait={rxwait}")
         crypto = crypto_summary(m, wall, samples, steps)
         if crypto:
             parts.append(crypto)

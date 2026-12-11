@@ -26,6 +26,12 @@ Put changes for the upcoming release here!
   (worker busy time, chunk sizes, fallbacks), `tsrs_network_{rx,tx}_{fast,slow}_pkts`, queue
   gauges `tsrs_queue_crypto_{ring,tx}_pkts` and `tsrs_queue_crypto_jobs`, and more step kinds.
   `ts_runtime` reads `TS_RS_BENCH_CRYPTO_{WORKERS,RING_PACKETS,TX_PACKETS,SPIN_US}`.
+- Changed (ts_runtime): when the dataplane's underlay ingress queue is full, direct UDP stops
+  reading its sockets until there is room, leaving datagrams in the kernel's receive buffer,
+  instead of reading them and dropping them (`tsrs_network_drop_ingress_full`). DERP still drops.
+  New metrics: `tsrs_direct_rx_backpressure_waits` and `tsrs_direct_rx_backpressure_ns`.
+- Added (ts_dataplane): `async_tokio::UnderlayTx::reserve` and `send_reserved`, and
+  `IngressReservation`, for underlay transports that wait for room instead of dropping.
 - Added (ts_tunnel, hidden): `Endpoint::set_doorbell_waker`, called when the fast path rings a
   doorbell.
 - Added (ts_dataplane): `DataPlane::process_doorbells`, `DataPlane::set_clock` and
