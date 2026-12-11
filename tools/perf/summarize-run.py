@@ -483,6 +483,54 @@ def crypto_summary(m, wall, samples, steps):
     )
 
 
+def parse_udpq(path, t0, t1):
+    """Kernel UDP socket queues of the program under test, from udp-queues.sh.
+
+    Each sample sums the program's sockets. Returns the mean and peak receive and send queue in
+    KiB (as charged to the socket buffers, so including skb overhead) and the datagrams the
+    kernel dropped for those sockets, or None without samples.
+    """
+    by_time = {}
+    drops = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) != 5 or ":" not in parts[3]:
+                    continue
+                try:
+                    t = float(parts[0])
+                    tx, rx = (int(x, 16) for x in parts[3].split(":"))
+                    dropped = int(parts[4])
+                except ValueError:
+                    continue
+                sock = (parts[1], parts[2])
+                lo, hi = drops.get(sock, (dropped, dropped))
+                drops[sock] = (min(lo, dropped), max(hi, dropped))
+                if t0 <= t <= t1:
+                    q = by_time.setdefault(t, [0, 0])
+                    q[0] += rx
+                    q[1] += tx
+    except OSError:
+        return None
+    if not by_time:
+        return None
+    rxs = [q[0] for q in by_time.values()]
+    txs = [q[1] for q in by_time.values()]
+    return {
+        "rx_mean_kib": sum(rxs) / len(rxs) / 1024,
+        "rx_max_kib": max(rxs) / 1024,
+        "tx_mean_kib": sum(txs) / len(txs) / 1024,
+        "tx_max_kib": max(txs) / 1024,
+        "drops": sum(hi - lo for lo, hi in drops.values()),
+    }
+
+
+def fmt_udpq(q):
+    return (f"sock rxq={q['rx_mean_kib']:.0f}/{q['rx_max_kib']:.0f}KiB "
+            f"txq={q['tx_mean_kib']:.0f}/{q['tx_max_kib']:.0f}KiB drops={q['drops']}")
+
+
 def parse_ena(run_dir, side):
     def read(name):
         out = {}
@@ -673,6 +721,13 @@ def summarize(args):
         else:
             m, wall = metrics.get(key), None
         row[f"{side}_pipeline"] = pipeline(m, wall, pipeline_samples.get(key))
+        # The kernel socket queues behind the pipeline (mean/peak), over the CPU window.
+        if t0:
+            trim = CPU_TRIM if dur > 3 * CPU_TRIM else 0.0
+            q = parse_udpq(os.path.join(run_dir, side, "udpq.txt"), t0 + trim, t0 + dur - trim)
+            if q:
+                row[f"{side}_pipeline"] = " | ".join(
+                    x for x in (row[f"{side}_pipeline"], fmt_udpq(q)) if x)
 
     for side in ("client", "server"):
         udp = parse_snmp(run_dir, side)

@@ -156,8 +156,8 @@ Each run gets `results/<UTC date>-<sha>-<label>/`:
 - `params.txt`: the settings and the exact server and client commands.
 - `client/` and `server/`: `rig.txt`, `mpstat.txt`, `pidstat.txt` (every active thread on the
   host, each second), `ena-before.txt` / `ena-after.txt`, `snmp-before.txt` / `snmp-after.txt`
-  (`/proc/net/snmp` and `/proc/net/snmp6`), the
-  server's log, the client's JSON (`client.json`), log and exit code, and with `--perf`,
+  (`/proc/net/snmp` and `/proc/net/snmp6`), `udpq.txt` (the kernel queues of the program's UDP
+  sockets each second, from `udp-queues.sh`), the server's log, the client's JSON (`client.json`), log and exit code, and with `--perf`,
   `perf.script.gz` (`perf script` output, ready for `inferno-collapse-perf | inferno-flamegraph`).
 - `summary.json`: the run's summary row.
 
@@ -209,8 +209,10 @@ the G2 fields:
     its mutexes, and writing to its output queues, then packets per step. Near 0% idle means
     the dataplane is the bottleneck; mostly idle means it's waiting on something upstream. `dp~`
     means there was no cutoff snapshot, so the shares are of total step time instead.
-  - `udp tx= blk= rx=`: the direct UDP actor's share handling send batches (`blk`: of which
-    waiting for the socket to become writable) and receive batches. It's one task for both.
+  - `udp tx= blk= rx= rxwait=`: the direct UDP actor's share handling send batches (`blk`: of
+    which waiting for the socket to become writable); the socket readers' share handing receive
+    batches to the dataplane (`rx`) and waiting for room in it (`rxwait`). Since 5c20de7 the
+    readers are separate tasks; before, one task did both.
   - `peak`: the highest depth of each queue on the data path over the test, from the
     once-a-second `.pipeline_samples` (each sample's `tsrs_queue_*_peak` is the peak since the
     previous one). In path order: `ns_tx` (netstack to relay, packets), `dp_ov` (relay to
@@ -218,6 +220,10 @@ the G2 fields:
     messages, bounded at 64), `dp_ul` (UDP actor to dataplane, packets, bounded by the ingress
     limit), `relay` (dataplane to relay, batches) and `ns_rx` (relay to netstack, packets). The
     full queue sits before the slow stage.
+  - `sock rxq= txq= drops=`: the queues behind the pipeline, in the kernel: the mean and peak
+    bytes in the program's UDP socket receive and send buffers (summed over its sockets, as
+    charged to the buffers, so including per-packet overhead), and the datagrams the kernel
+    dropped for those sockets. A standing `rxq` is delay our gauges can't see.
 - **Threads and memory:** from `pidstat`, for the `tsperf` or `iperf3` process.
   `*_top_threads` lists the four busiest threads' mean %CPU over the same window (`rt` is a
   tokio worker). `*_hot_threads` counts threads at 90% or more, and `*_rss_peak_mb` is the peak

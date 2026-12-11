@@ -7,7 +7,8 @@
 #   2. start the server (tsperf or iperf3);
 #   3. start collectors on both hosts: `mpstat -P ALL 1`, `pidstat -t 1` (per-thread CPU and RSS),
 #      ENA *_allowance_exceeded counters and /proc/net/snmp{,6} (kernel UDP drops) before and
-#      after, and optionally `perf record`;
+#      after, udp-queues.sh (the kernel socket queues of the program under test, every second),
+#      and optionally `perf record`;
 #   4. run the client;
 #   5. collect everything into <results>/<date>-<sha>-<label>/;
 #   6. append a summary row (G2 fields) to <results>/summary.md and <results>/summary.csv.
@@ -202,10 +203,22 @@ done
 log "server ready"
 
 # 3. Collectors.
+# The program whose UDP sockets udp-queues.sh samples.
+if [[ $tool == tsperf ]]; then
+    sock_comm=$(basename "$bin")
+else
+    sock_comm=iperf3
+fi
+sock_comm=${sock_comm:0:15}  # /proc/PID/comm is truncated to 15 characters.
+
 start_collectors() {
     local host=$1 rd=$2
     run_on "$host" "
         cd $rd
+        cat >udp-queues.sh <<'UDP_QUEUES_EOF'
+$(cat "$SCRIPT_DIR/udp-queues.sh")
+UDP_QUEUES_EOF
+        { nohup bash udp-queues.sh $sock_comm 1 >udpq.txt 2>&1 </dev/null & echo \$! >udpq.pid; }
         nic=\$(ip route show default | awk '{for (i = 1; i < NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit }}')
         ethtool -S \"\$nic\" 2>/dev/null | grep allowance_exceeded >ena-before.txt
         cat /proc/net/snmp /proc/net/snmp6 >snmp-before.txt 2>/dev/null
@@ -222,7 +235,9 @@ stop_collectors() {
         nic=\$(ip route show default | awk '{for (i = 1; i < NF; i++) if (\$i == \"dev\") { print \$(i + 1); exit }}')
         ethtool -S \"\$nic\" 2>/dev/null | grep allowance_exceeded >ena-after.txt
         cat /proc/net/snmp /proc/net/snmp6 >snmp-after.txt 2>/dev/null
-        kill -INT \$(cat mpstat.pid) \$(cat pidstat.pid) 2>/dev/null; rm -f mpstat.pid pidstat.pid"
+        kill -INT \$(cat mpstat.pid) \$(cat pidstat.pid) 2>/dev/null
+        kill \$(cat udpq.pid) 2>/dev/null
+        rm -f mpstat.pid pidstat.pid udpq.pid"
 }
 
 start_perf() {
@@ -295,7 +310,7 @@ run_on "$server" "
     kill \$(cat $rd_server/server.pid) 2>/dev/null; rm -f $rd_server/server.pid; true"
 
 # 5. Collect.
-collected="mpstat.txt pidstat.txt ena-before.txt ena-after.txt snmp-before.txt snmp-after.txt perf.log perf.script.gz"
+collected="mpstat.txt pidstat.txt udpq.txt ena-before.txt ena-after.txt snmp-before.txt snmp-after.txt perf.log perf.script.gz"
 for f in client.json client.log client.rc $collected; do
     fetch "$client" "$rd_client/$f" "$out/client/$f"
 done
