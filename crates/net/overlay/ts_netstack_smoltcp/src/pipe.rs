@@ -25,6 +25,13 @@ pub trait DepthObserver: Send + Sync {
     fn popped(&self, n: usize);
 }
 
+/// Extra capacity allocated for each packet the netstack transmits, beyond its length.
+///
+/// The far end of the pipe usually wraps the packet for a tunnel: WireGuard adds a 16-byte
+/// header, pads to 16 bytes and appends a 16-byte tag. With room for that, the wrapping doesn't
+/// reallocate (and copy) every packet.
+pub const TX_SPARE_CAPACITY: usize = 64;
+
 /// An optional [`DepthObserver`], shared by the two ends of one direction of a pipe.
 type Observer = Option<Arc<dyn DepthObserver>>;
 
@@ -195,7 +202,7 @@ impl WakingPipeReceiver {
             return Some(buf);
         }
 
-        let ret = self.rx.recv().ok();
+        let ret = self.rx.try_recv().ok();
         self.popped(&ret);
         self.remote_waker.wake();
 
@@ -230,6 +237,17 @@ impl WakingPipeSender {
     /// Send a packet asynchronously.
     pub async fn send_async(&self, buf: &[u8]) {
         if let Err(_e) = self.tx.send_async(Bytes::copy_from_slice(buf)).await {
+            tracing::warn!("send dropped: remote end of pipe is gone");
+            return;
+        }
+
+        self.pushed();
+        self.remote_waker.wake();
+    }
+
+    /// Send a packet asynchronously, handing over `buf` without copying it.
+    pub async fn send_bytes_async(&self, buf: Bytes) {
+        if let Err(_e) = self.tx.send_async(buf).await {
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
         }
@@ -311,7 +329,10 @@ impl smoltcp::phy::TxToken for WakingPipeSender {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut b = BytesMut::zeroed(len);
+        // Spare capacity so that the far end can add tunnel headers and trailers (WireGuard's
+        // header, tag and padding) without reallocating.
+        let mut b = BytesMut::with_capacity(len + TX_SPARE_CAPACITY);
+        b.resize(len, 0);
 
         let ret = f(&mut b);
         if self.tx.send(b.freeze()).is_err() {
@@ -432,6 +453,30 @@ mod tests {
         fn get(&self) -> isize {
             self.0.load(Ordering::Relaxed)
         }
+    }
+
+    /// `try_recv` returns at once when the pipe is empty, rather than waiting for a packet.
+    #[test]
+    fn try_recv_does_not_block() {
+        let (_dev_end, mut far_end) = WakingPipe::unbounded();
+        assert!(far_end.rx.try_recv().is_none());
+    }
+
+    /// Transmitted packets have spare capacity for tunnel headers and trailers.
+    #[test]
+    fn transmitted_packets_have_spare_capacity() {
+        let (dev_end, mut far_end) = WakingPipe::unbounded();
+        let mut dev = WakingPipeDev {
+            pipe: dev_end,
+            medium: Medium::Ip,
+            mtu: 1500,
+        };
+        dev.transmit(Instant::from_millis(0))
+            .unwrap()
+            .consume(100, |b| b.fill(7));
+        let pkt = far_end.rx.try_recv().unwrap().try_into_mut().unwrap();
+        assert_eq!(pkt.len(), 100);
+        assert!(pkt.capacity() >= 100 + TX_SPARE_CAPACITY);
     }
 
     /// Each direction reports its own depth, whichever way packets go in and out.

@@ -25,7 +25,10 @@ mod std_clock;
 #[cfg(feature = "tun")]
 mod tun_rs_device;
 
-pub use pipe::{DepthObserver, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender};
+pub use pipe::{
+    DepthObserver, TX_SPARE_CAPACITY, WakingPipe, WakingPipeDev, WakingPipeReceiver,
+    WakingPipeSender,
+};
 pub use run::{run, run_blocking};
 #[cfg(feature = "tun")]
 pub use tun_rs_device::{TunRsDevice, TunRsDeviceAsync};

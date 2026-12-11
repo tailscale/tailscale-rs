@@ -121,6 +121,18 @@ impl From<PacketMut> for Packet {
     }
 }
 
+impl From<Packet> for Bytes {
+    fn from(value: Packet) -> Self {
+        value.contents
+    }
+}
+
+impl From<PacketMut> for Bytes {
+    fn from(value: PacketMut) -> Self {
+        value.contents.freeze()
+    }
+}
+
 impl From<Vec<u8>> for Packet {
     fn from(value: Vec<u8>) -> Self {
         Self {
@@ -658,9 +670,10 @@ impl<const N: usize> From<&[u8; N]> for PacketMut {
 }
 
 impl From<Vec<u8>> for PacketMut {
+    /// Takes over the vector's allocation, without copying.
     fn from(value: Vec<u8>) -> Self {
         Self {
-            contents: BytesMut::from(value.as_slice()),
+            contents: BytesMut::from(Bytes::from(value)),
         }
     }
 }
@@ -668,6 +681,17 @@ impl From<Vec<u8>> for PacketMut {
 impl From<BytesMut> for PacketMut {
     fn from(value: BytesMut) -> Self {
         Self { contents: value }
+    }
+}
+
+impl From<Bytes> for PacketMut {
+    /// Takes over the buffer without copying if `value` is its only reference (keeping any spare
+    /// capacity), and copies it otherwise.
+    fn from(value: Bytes) -> Self {
+        let contents = value
+            .try_into_mut()
+            .unwrap_or_else(|shared| BytesMut::from(shared.as_ref()));
+        Self { contents }
     }
 }
 
