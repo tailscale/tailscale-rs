@@ -11,7 +11,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, Notify, mpsc, watch},
     time::Instant,
 };
 use ts_metrics::{
@@ -175,6 +175,11 @@ struct PacketBudget {
     dropped: AtomicUsize,
     /// Mirrors `queued` for export. Shared by every queue of the same kind, so it's their sum.
     depth: Gauge,
+    /// Wakes [`PacketBudget::reserve`] callers when packets are released.
+    room: Notify,
+    /// How many callers are waiting in [`PacketBudget::reserve`], so that `release` only touches
+    /// `room` when someone is waiting.
+    waiters: AtomicUsize,
 }
 
 impl core::fmt::Debug for PacketBudget {
@@ -194,7 +199,54 @@ impl PacketBudget {
             limit,
             dropped: AtomicUsize::new(0),
             depth,
+            room: Notify::new(),
+            waiters: AtomicUsize::new(0),
         })
+    }
+
+    /// Take up to `max` packets of room without waiting. Returns how many were taken.
+    fn try_take(&self, max: usize) -> usize {
+        let limit = self.limit.load(Ordering::Relaxed);
+        let mut took = 0;
+        // Can't fail: the closure always returns `Some`.
+        let _ = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                took = max.min(limit.saturating_sub(queued));
+                Some(queued + took)
+            });
+        if took > 0 {
+            self.depth.add(took);
+        }
+        took
+    }
+
+    /// Wait until there is room, then take up to `max` packets of it (at least one, unless `max`
+    /// is 0). Returns how many were taken, and whether it had to wait.
+    async fn reserve(&self, max: usize) -> (usize, bool) {
+        if max == 0 {
+            return (0, false);
+        }
+        let took = self.try_take(max);
+        if took > 0 {
+            return (took, false);
+        }
+
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let took = loop {
+            let notified = self.room.notified();
+            let mut notified = core::pin::pin!(notified);
+            // Register before re-checking, so a release between the check and the await still
+            // wakes us.
+            notified.as_mut().enable();
+            let took = self.try_take(max);
+            if took > 0 {
+                break took;
+            }
+            notified.await;
+        };
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+        (took, true)
     }
 
     /// Make room for `pkts`, truncating it to what fits. Returns how many packets were dropped.
@@ -218,18 +270,29 @@ impl PacketBudget {
 
     /// Mark `n` packets as received.
     fn release(&self, n: usize) {
-        self.queued.fetch_sub(n, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        self.queued.fetch_sub(n, Ordering::SeqCst);
         self.depth.sub(n);
+        // Every access to `queued` and `waiters` on this path and in `reserve` is SeqCst, so either
+        // the waiter's re-check sees the room just made, or this load sees the waiter and wakes it.
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            self.room.notify_waiters();
+        }
     }
 }
 
 /// Send handle for packets entering the dataplane from an underlay transport.
 ///
-/// Unlike a plain channel, this is bounded: once the dataplane has
-/// [`DataPlane::set_underlay_ingress_limit`] packets queued from all underlays, further packets
-/// are dropped and counted in the `drop_ingress_full` metric, like a full NIC ring. Without the
-/// bound, a dataplane that can't keep up buffers without limit, and everything behind the backlog
-/// (including disco and the control traffic of anything using the tunnel) stalls.
+/// Unlike a plain channel, this is bounded: at most [`DataPlane::set_underlay_ingress_limit`]
+/// packets may be queued from all underlays. Without the bound, a dataplane that can't keep up
+/// buffers without limit, and everything behind the backlog (including disco and the control
+/// traffic of anything using the tunnel) stalls.
+///
+/// A transport either sends with [`UnderlayTx::send`], and packets beyond the bound are dropped
+/// and counted in the `drop_ingress_full` metric (like a full NIC ring), or reserves room first
+/// with [`UnderlayTx::reserve`], and waits for the dataplane instead of dropping.
 #[derive(Debug, Clone)]
 pub struct UnderlayTx {
     tx: Tx<FromUnderlay>,
@@ -247,6 +310,89 @@ impl UnderlayTx {
             self.budget.dropped.fetch_add(dropped, Ordering::Relaxed);
         }
         send_counted(&self.tx, &self.budget, (id, ep, pkts), |(_, _, p)| p.len())
+    }
+
+    /// Wait until the dataplane has room for more packets, then reserve room for up to `max`.
+    ///
+    /// This is the backpressure counterpart of [`UnderlayTx::send`]. A transport that can leave
+    /// packets where they are, such as a UDP socket with a kernel buffer, should reserve before it
+    /// reads, read at most [`IngressReservation::len`] packets, and send them with
+    /// [`UnderlayTx::send_reserved`]. A dataplane that falls behind then makes the transport stop
+    /// reading, instead of dropping packets the transport has already read.
+    ///
+    /// Returns `None` if the dataplane has gone away. Any reservation left unused is returned to
+    /// the budget when the [`IngressReservation`] is dropped.
+    pub async fn reserve(&self, max: usize) -> Option<IngressReservation> {
+        let (n, waited) = tokio::select! {
+            r = self.budget.reserve(max) => r,
+            () = self.tx.closed() => return None,
+        };
+        Some(IngressReservation {
+            budget: self.budget.clone(),
+            n,
+            waited,
+        })
+    }
+
+    /// Queue a batch of packets that `reservation` has room for.
+    ///
+    /// Packets beyond what is left of the reservation are dropped, as [`UnderlayTx::send`] does
+    /// when the dataplane is full. Fails only if the dataplane has gone away.
+    pub fn send_reserved(
+        &self,
+        reservation: &mut IngressReservation,
+        msg: FromUnderlay,
+    ) -> Result<(), mpsc::error::SendError<FromUnderlay>> {
+        let (id, ep, mut pkts) = msg;
+        if pkts.len() > reservation.n {
+            let dropped = pkts.len() - reservation.n;
+            pkts.truncate(reservation.n);
+            self.budget.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+        // The budget already counts these packets; hand them over to the queue.
+        reservation.n -= pkts.len();
+        send_counted(&self.tx, &self.budget, (id, ep, pkts), |(_, _, p)| p.len())
+    }
+}
+
+/// Room in the dataplane's underlay ingress queue, taken by [`UnderlayTx::reserve`].
+///
+/// Unused room is returned when this is dropped.
+#[derive(Debug)]
+pub struct IngressReservation {
+    budget: Arc<PacketBudget>,
+    n: usize,
+    waited: bool,
+}
+
+impl IngressReservation {
+    /// How many more packets this reservation has room for.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether [`UnderlayTx::reserve`] had to wait for the dataplane to make room.
+    pub fn waited(&self) -> bool {
+        self.waited
+    }
+
+    /// Whether this reservation has no room left.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Return all but `n` packets of room to the budget, so that other transports can use it.
+    pub fn shrink_to(&mut self, n: usize) {
+        if n < self.n {
+            self.budget.release(self.n - n);
+            self.n = n;
+        }
+    }
+}
+
+impl Drop for IngressReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.n);
     }
 }
 
@@ -1165,6 +1311,78 @@ mod tests {
             assert!(tx.send(batch(1)).is_err());
             assert!(tx.send(batch(0)).is_err());
         });
+    }
+
+    /// A transport that reserves room waits for the dataplane instead of dropping, never queues
+    /// past the limit, and returns room it doesn't use.
+    #[tokio::test(start_paused = true)]
+    async fn underlay_ingress_reservations_wait_for_room() {
+        let registry = MetricsRegistry::default();
+        let (dp, _disco, _stun, _active) =
+            DataPlane::new(NodeKeyPair::random(), registry.register());
+        dp.set_underlay_ingress_limit(4);
+        let (id, _to_underlay, tx) = dp.new_underlay_transport().await;
+
+        let ep = DynEndpoint::udp("192.0.2.1:41641".parse().unwrap());
+        let batch = |n: usize| (id, ep.clone(), packets(n));
+        let queued = || dp.ingress.queued.load(Ordering::SeqCst);
+
+        // A reservation takes what fits, without waiting.
+        let mut r = tx.reserve(3).await.unwrap();
+        assert_eq!((r.len(), r.waited()), (3, false));
+        assert_eq!(queued(), 3);
+
+        // Shrinking returns room; a further reservation is capped by what's left.
+        r.shrink_to(2);
+        assert_eq!(queued(), 2);
+        let r2 = tx.reserve(8).await.unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(queued(), 4);
+
+        // Sending against a reservation doesn't count the packets twice. Packets beyond it are
+        // dropped and counted, as with `send`.
+        tx.send_reserved(&mut r, batch(3)).unwrap();
+        assert!(r.is_empty());
+        assert_eq!(queued(), 4);
+        assert_eq!(dp.ingress.dropped.load(Ordering::Relaxed), 1);
+
+        // The queue is full, so the next reservation waits...
+        let wait = core::time::Duration::from_millis(10);
+        assert!(tokio::time::timeout(wait, tx.reserve(1)).await.is_err());
+
+        // ...until dropping an unused reservation makes room.
+        drop(r2);
+        assert_eq!(queued(), 2);
+        let r3 = tx.reserve(8).await.unwrap();
+        assert_eq!(r3.len(), 2);
+
+        // A waiting reservation is woken when the dataplane takes queued packets.
+        let waiter = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                let r = tx.reserve(8).await.unwrap();
+                (r.len(), r.waited())
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        dp.step().await;
+        assert_eq!(waiter.await.unwrap(), (2, true));
+        drop(r3);
+        assert_eq!(queued(), 0);
+        assert_eq!(depth(&registry, "underlay_ingress_pkts").0, 0);
+
+        // Once the dataplane is gone, waiting reservations give up.
+        let full = tx.reserve(4).await.unwrap();
+        assert_eq!(full.len(), 4);
+        let waiter = tokio::spawn({
+            let tx = tx.clone();
+            async move { tx.reserve(1).await.is_none() }
+        });
+        tokio::task::yield_now().await;
+        drop(dp);
+        assert!(waiter.await.unwrap());
+        drop(full);
     }
 
     /// The phases of each step add up to its wall time, and steps are counted by kind.
