@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use bytes::BytesMut;
 use netstack::{
     HasChannel,
     netcore::Channel,
@@ -200,6 +201,7 @@ fn connect_direct(
             id,
             up,
             out: Vec::with_capacity(TX_BATCH),
+            slab: BytesMut::new(),
             down,
             inbox: Vec::new().into_iter(),
             mtu,
@@ -225,6 +227,15 @@ fn now() -> netstack::smoltcp::time::Instant {
 /// the dataplane coalesces per step.
 const TX_BATCH: usize = 64;
 
+/// Size of the buffers [`OverlayDev`] carves transmitted packets from, so that it allocates once
+/// per buffer rather than once per packet: 7 packets at an 8800-byte MTU, more at smaller ones.
+///
+/// A packet's memory is freed by whichever thread drops it last (usually a crypto worker after
+/// sending it), so per-packet allocations of jumbo packets mean a malloc and a cross-thread free
+/// for each, both taking the allocator's locks. A buffer stays allocated until all its packets
+/// are dropped, which happens at about the same time since they're sent together.
+const TX_SLAB: usize = 64 << 10;
+
 /// The queue gauges an [`OverlayDev`] keeps.
 struct Gauges {
     /// Transmitted packets not yet sent to the dataplane (`netstack_egress_pkts`).
@@ -249,6 +260,8 @@ struct OverlayDev {
     up: Tx<FromOverlay>,
     /// Transmitted packets not yet sent to the dataplane.
     out: Vec<PacketMut>,
+    /// Zeroed memory that transmitted packets are carved from; see [`TX_SLAB`].
+    slab: BytesMut,
     down: OwnedMutexGuard<Rx<ToOverlay>>,
     /// The rest of the batch last taken from `down`.
     inbox: std::vec::IntoIter<PacketMut>,
@@ -332,6 +345,7 @@ impl netstack::smoltcp::phy::Device for OverlayDev {
                 id: self.id,
                 up: &self.up,
                 out: &mut self.out,
+                slab: &mut self.slab,
                 gauges: &self.gauges,
             },
         ))
@@ -345,6 +359,7 @@ impl netstack::smoltcp::phy::Device for OverlayDev {
             id: self.id,
             up: &self.up,
             out: &mut self.out,
+            slab: &mut self.slab,
             gauges: &self.gauges,
         })
     }
@@ -373,6 +388,7 @@ struct TxToken<'a> {
     id: OverlayTransportId,
     up: &'a Tx<FromOverlay>,
     out: &'a mut Vec<PacketMut>,
+    slab: &'a mut BytesMut,
     gauges: &'a Gauges,
 }
 
@@ -383,10 +399,14 @@ impl netstack::smoltcp::phy::TxToken for TxToken<'_> {
     {
         // Spare capacity so that the dataplane can add WireGuard's header, padding and tag
         // without reallocating.
-        let mut packet = PacketMut::with_capacity(len + netstack::TX_SPARE_CAPACITY);
-        packet.resize(len);
-        let ret = f(packet.as_mut());
-        self.out.push(packet);
+        let need = len + netstack::TX_SPARE_CAPACITY;
+        if self.slab.len() < need {
+            *self.slab = BytesMut::zeroed(TX_SLAB.max(need));
+        }
+        let mut packet = self.slab.split_to(need);
+        packet.truncate(len);
+        let ret = f(&mut packet);
+        self.out.push(PacketMut::from(packet));
         self.gauges.egress.add(1);
         if self.out.len() >= TX_BATCH {
             flush(self.id, self.up, self.out, self.gauges);
@@ -550,6 +570,7 @@ mod tests {
             id,
             up,
             out: vec![],
+            slab: BytesMut::new(),
             down: Arc::new(Mutex::new(down)).try_lock_owned().unwrap(),
             inbox: Vec::new().into_iter(),
             mtu: 1280,
