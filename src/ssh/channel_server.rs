@@ -1,4 +1,4 @@
-use std::{collections::HashMap, marker::PhantomData, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, marker::PhantomData, net::SocketAddr};
 
 use russh::{
     Channel, ChannelId, Pty, Sig,
@@ -23,7 +23,7 @@ pub trait ChannelHandler: Sized {
         handle: tokio::runtime::Handle,
         channel_id: ChannelId,
         session: Handle,
-        dev: Arc<Device>,
+        dev: Device,
     ) -> Result<Self, Self::Error>;
 
     /// Handle an event from the channel.
@@ -47,7 +47,7 @@ pub trait ChannelHandler: Sized {
 pub struct ChannelServer<H> {
     channel_state: HashMap<ChannelId, ChannelState>,
     remote: SocketAddr,
-    dev: Arc<Device>,
+    dev: Device,
     _handler: PhantomSend<H>,
 }
 
@@ -85,7 +85,7 @@ impl<H> ChannelServer<H> {
 }
 
 impl<H> TailnetServer for ChannelServer<H> {
-    fn new_client(dev: Arc<Device>, addr: SocketAddr) -> Self {
+    fn new_client(dev: Device, addr: SocketAddr) -> Self {
         Self {
             channel_state: Default::default(),
             dev,

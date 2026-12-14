@@ -420,7 +420,7 @@ impl Device {
     }
 }
 
-/// Forced shutdown of a runtime, see [`Device::force_shutdown`].
+/// Shutdown a runtime.
 async fn stop_runtime(
     runtime: &ts_runtime::ActorRef<ts_runtime::Runtime>,
     timeout: Option<Duration>,
@@ -450,14 +450,14 @@ async fn stop_runtime(
     }
 }
 
-/// The effect of trying to shutdown.
+/// The effect of trying to shut down.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ShutdownStatus {
-    /// The device was shutdown successfully.
+    /// The device was shut down successfully.
     Success,
     /// Shutdown timed out and was forced.
     TimedOut,
-    /// The ref count of the device was decremented, but since there are other references, it was not shutdown.
+    /// The ref count of the device was decremented, but since there are other references, it was not shut down.
     InUse,
 }
 

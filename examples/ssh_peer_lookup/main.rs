@@ -1,7 +1,7 @@
 //! Run an SSH server hosting a custom TUI console that lets clients look up info about
 //! peers in the tailnet.
 
-use std::{collections::VecDeque, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{collections::VecDeque, net::IpAddr, path::PathBuf};
 
 use clap::Parser;
 use itertools::Itertools;
@@ -216,7 +216,6 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
     .await?;
 
     let ipv4: IpAddr = dev.ipv4_addr().await?.into();
-    let dev = Arc::new(dev);
 
     dev.serve_ssh_tui::<PeerLookupTui>(
         russh::server::Config {

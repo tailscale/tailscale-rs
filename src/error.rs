@@ -46,8 +46,8 @@ pub enum Error {
     #[error("internal error ({0})")]
     Internal(InternalErrorKind),
 
-    /// A tailscale-rs device has been shutdown (or is in the process of being shutdown).
-    #[error("device has been shutdown (or is in the process of being shutdown)")]
+    /// A tailscale-rs device has been shut down (or is in the process of being shut down).
+    #[error("device has been shut down (or is in the process of being shut down)")]
     DeviceShutdown,
 }
 
@@ -69,7 +69,7 @@ pub enum InternalErrorKind {
     BadRequest,
     /// Buffer is full, cannot read in packet.
     BufferFull,
-    /// Actor missing or shutdown.
+    /// Actor missing or shut down.
     Actor,
 }
 
