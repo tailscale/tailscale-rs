@@ -123,6 +123,10 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -147,9 +151,36 @@ pub mod ssh;
 /// The `Device` connects to the control plane, registers itself with the tailnet, and communicates
 /// with tailnet peers. Its tailnet identity is determined by the key state provided at
 /// construction-time.
+///
+/// Cloning a `Device` creates another handle to one logical device rather than creating a new
+/// runtime.
+///
+/// If all clones of a `Device` (including the original instance) are dropped then the underlying
+/// tailscale runtime is shutdown. That means any sockets, streams, or listeners will stop working.
+/// You must hold at least one `Device` instance for the lifetime of any sockets, etc. that you
+/// want to keep alive.
+///
+/// [`Device::shutdown`] and [`Device::force_shutdown`] operate in the same way, the only difference
+/// being whether other `Device`s will keep the runtime alive. That shutdown process is different to
+/// the shutdown process on drop: the explicit shutdown methods first attempt a graceful shut down, then
+/// if a timeout is specified, after the timeout expires, the runtime is shut down abruptly (no
+/// timeout means trying graceful shutdown forever). Implicit shutdown on drop never tries to abruptly
+/// shut down the runtime and does not wait for shutdown to succeed. Furthermore, there are some
+/// subtle differences in the semantics of message handling. Both shutdown mechanisms allow the actor
+/// to finish processing the current message and any messages received by the actor before shutdown.
+/// However, the explicit shutdown allows for messages to continue to be sent to the actor (without
+/// being processed) until shutdown is complete (i.e., all messages before shutdown are processed).
+/// Abrupt shutdown will stop processing messages at the next `await` point, i.e., not even the
+/// current message may be fully processed.
+///
+/// All forms of shutdown are memory-safe and should not cause internal errors. However, abrupt
+/// shutdown could leave data in unexpected states. Explicit, graceful shutdown is most likely to
+/// leave the system in good condition.
+#[derive(Clone)]
 pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// Whether this node is authorized to join the tailnet.
@@ -220,6 +251,7 @@ impl Device {
         Ok(Self {
             runtime: rt,
             channel,
+            shutting_down: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -231,7 +263,7 @@ impl Device {
     /// The future waits until the control server has been successfully contacted before returning,
     /// i.e. it will remain pending in a network-down scenario.
     pub async fn is_authorized(&self) -> Result<AuthState, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::control_runner::AuthUrl)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -240,7 +272,7 @@ impl Device {
 
     /// Get this [`Device`]'s IPv4 tailnet address.
     pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::Ipv4)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -249,7 +281,7 @@ impl Device {
 
     /// Get this [`Device`]'s IPv6 tailnet address.
     pub async fn ipv6_addr(&self) -> Result<Ipv6Addr, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::Ipv6)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -258,7 +290,10 @@ impl Device {
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
-        self.channel.udp_bind(socket_addr).await.map_err(Into::into)
+        self.channel()?
+            .udp_bind(socket_addr)
+            .await
+            .map_err(Into::into)
     }
 
     /// Bind a TCP listener to the specified [`SocketAddr`].
@@ -266,7 +301,7 @@ impl Device {
         &self,
         socket_addr: SocketAddr,
     ) -> Result<netstack::TcpListener, Error> {
-        self.channel
+        self.channel()?
             .tcp_listen(socket_addr)
             .await
             .map_err(Into::into)
@@ -282,7 +317,7 @@ impl Device {
         // TODO(npry): collision checking
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
-        self.channel
+        self.channel()?
             .tcp_connect((ip, ephemeral_port).into(), remote)
             .await
             .map_err(Into::into)
@@ -290,7 +325,7 @@ impl Device {
 
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::SelfNode)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -299,7 +334,7 @@ impl Device {
 
     /// Look up a peer by name.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByName {
                 name: name.to_string(),
             })
@@ -310,7 +345,7 @@ impl Device {
 
     /// Look up a peer by ip.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
             .await
             .map_err(ts_runtime::Error::from)
@@ -319,7 +354,7 @@ impl Device {
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
     pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })
             .await
             .map_err(ts_runtime::Error::from)
@@ -328,35 +363,102 @@ impl Device {
 
     /// Attempt to gracefully shut down this device's runtime.
     ///
+    /// If this device is unique, the device will be shut down. If there are other references
+    /// to this device, then the ref count is decremented but the device is not shut down, and the
+    /// method returns [`ShutdownStatus::InUse`].
+    ///
     /// Reports whether the device was fully shut down before the timeout. It is still shut
     /// down if it timed out, just more violently and with potential resource leaks.
     ///
-    /// If `timeout` is `None`, then shutdown will never time-out.
-    pub async fn shutdown(self, timeout: Option<Duration>) -> bool {
-        match timeout {
-            Some(timeout) => {
-                if tokio::time::timeout(timeout, async {
-                    let _ = self.runtime.stop_gracefully().await;
-                    self.runtime.wait_for_shutdown().await;
-                })
-                .await
-                .is_err()
-                {
-                    self.runtime.kill();
-
-                    return false;
-                }
-
-                true
-            }
-            None => {
-                let _ = self.runtime.stop_gracefully().await;
-                self.runtime.wait_for_shutdown().await;
-
-                true
-            }
+    /// If `timeout` is `None`, then shutdown will never time-out (and this function will never return
+    /// [`ShutdownStatus::TimedOut`]).
+    pub async fn shutdown(self, timeout: Option<Duration>) -> ShutdownStatus {
+        if Arc::into_inner(self.shutting_down).is_some() {
+            stop_runtime(&self.runtime, timeout).await
+        } else {
+            ShutdownStatus::InUse
         }
     }
+
+    /// Attempt to gracefully shut down this device's runtime, even if there are other live references
+    /// to this device.
+    ///
+    /// Reports whether the device was fully shut down before the timeout. It is still shut
+    /// down if it timed out, just more violently and with potential resource leaks.
+    ///
+    /// If `timeout` is `None`, then shutdown will never time-out (and this function will never return
+    /// [`ShutdownStatus::TimedOut`]).
+    ///
+    /// Will never return [`ShutdownStatus::InUse`].
+    pub async fn force_shutdown(&self, timeout: Option<Duration>) -> ShutdownStatus {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        stop_runtime(&self.runtime, timeout).await
+    }
+
+    /// Get the runtime, or [`Error::DeviceShutdown`] if this device has been shut down.
+    fn runtime(&self) -> Result<&ts_runtime::ActorRef<ts_runtime::Runtime>, Error> {
+        self.check_shutdown()?;
+        Ok(&self.runtime)
+    }
+
+    /// Get the netstack channel, or [`Error::DeviceShutdown`] if this device has been shut down.
+    fn channel(&self) -> Result<&Channel, Error> {
+        self.check_shutdown()?;
+        Ok(&self.channel)
+    }
+
+    /// Prefer using [`Device::runtime`] and [`Device::channel`] to calling this directly.
+    ///
+    /// This is only to give the caller a better error; the device may still be shut down after the
+    /// check.
+    fn check_shutdown(&self) -> Result<(), Error> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            Err(Error::DeviceShutdown)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Forced shutdown of a runtime, see [`Device::force_shutdown`].
+async fn stop_runtime(
+    runtime: &ts_runtime::ActorRef<ts_runtime::Runtime>,
+    timeout: Option<Duration>,
+) -> ShutdownStatus {
+    match timeout {
+        Some(timeout) => {
+            if tokio::time::timeout(timeout, async {
+                let _ = runtime.stop_gracefully().await;
+                runtime.wait_for_shutdown().await;
+            })
+            .await
+            .is_err()
+            {
+                runtime.kill();
+
+                return ShutdownStatus::TimedOut;
+            }
+
+            ShutdownStatus::Success
+        }
+        None => {
+            let _ = runtime.stop_gracefully().await;
+            runtime.wait_for_shutdown().await;
+
+            ShutdownStatus::Success
+        }
+    }
+}
+
+/// The effect of trying to shutdown.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ShutdownStatus {
+    /// The device was shutdown successfully.
+    Success,
+    /// Shutdown timed out and was forced.
+    TimedOut,
+    /// The ref count of the device was decremented, but since there are other references, it was not shutdown.
+    InUse,
 }
 
 /// Command-channel-driven userspace network stack.

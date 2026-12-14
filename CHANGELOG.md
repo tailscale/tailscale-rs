@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- **Breaking** (Rust API): `Device` can now be cloned. The semantics and return type of `Device::shutdown`
+  have changed, and a `force_shutdown` method has been added.
 - Added (ts_netstack_smoltcp): support for explicitly half-closing and aborting TCP
   streams. [#525](https://github.com/tailscale/tailscale-rs/pull/525)
 

@@ -45,6 +45,10 @@ pub enum Error {
     /// in logs or to the end-user), rather then inspected during handling.
     #[error("internal error ({0})")]
     Internal(InternalErrorKind),
+
+    /// A tailscale-rs device has been shutdown (or is in the process of being shutdown).
+    #[error("device has been shutdown (or is in the process of being shutdown)")]
+    DeviceShutdown,
 }
 
 /// Informational detail on the kind of internal error.
