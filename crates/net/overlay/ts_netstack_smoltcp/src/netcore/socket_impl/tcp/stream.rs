@@ -151,12 +151,17 @@ impl Netstack {
             !should_remove
         });
 
+        // Only log a single warning when we exceed the threshold, and don't reset the warning flag
+        // until we've dropped below half the warning threshold. This prevents spamming the logs
+        // with warnings any time we cross the threshold, or when the number of pending closes
+        // repeatedly crosses the threshold and dips below it.
         let num_pending_closes = self.pending_tcp_closes.len();
-        let excessive = num_pending_closes > WARN_PENDING_CLOSES;
-        if excessive && !self.excessive_pending_warned {
+        if num_pending_closes > WARN_PENDING_CLOSES && !self.excessive_pending_warned {
             tracing::warn!(num_pending_closes, "excessive number of pending tcp closes");
+            self.excessive_pending_warned = true;
+        } else if self.excessive_pending_warned && num_pending_closes < (WARN_PENDING_CLOSES / 2) {
+            self.excessive_pending_warned = false;
         }
-        self.excessive_pending_warned = excessive;
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
