@@ -483,7 +483,7 @@ impl Drop for TcpStream {
         // This prevents enqueueing a second `Drop` command if one has already been processed;
         // self.dropped is set by the netstack once it's processed a `Drop` command for this
         // `TcpStream`.
-        if self.dropped.load(Ordering::Relaxed) {
+        if self.dropped.load(Ordering::Acquire) {
             return;
         }
 

@@ -103,7 +103,7 @@ impl Netstack {
             }
 
             TcpStreamCommand::Drop { abort, dropped } => {
-                if dropped.swap(true, Ordering::Relaxed) {
+                if dropped.swap(true, Ordering::AcqRel) {
                     return Response::Ok;
                 }
 
