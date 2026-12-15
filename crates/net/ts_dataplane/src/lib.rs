@@ -9,6 +9,7 @@ use std::{
 };
 
 use ts_bart::RoutingTable;
+use ts_metrics::{metric_set, registry::Registered};
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
@@ -21,6 +22,18 @@ mod packet_ident;
 pub mod underlay_router;
 
 pub use packet_ident::{PacketIdent, PacketType};
+
+metric_set! {
+    /// Metrics written by the [`DataPlane`].
+    pub struct DataplaneMetrics: "network" {
+        /// WireGuard packets received.
+        pub rx_pkts_wg: Counter,
+        /// Disco packets received.
+        pub rx_pkts_disco: Counter,
+        /// STUN packets received.
+        pub rx_pkts_stun: Counter,
+    }
+}
 
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);
@@ -65,11 +78,13 @@ pub struct DataPlane {
 
     /// Next event for the peer gc subsystem.
     pub peer_gc_next: Option<Handle<Subsystem>>,
+
+    metrics: Registered<DataplaneMetrics>,
 }
 
 impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
-    pub fn new(my_key: NodeKeyPair) -> Self {
+    pub fn new(my_key: NodeKeyPair, metrics: Registered<DataplaneMetrics>) -> Self {
         DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
@@ -81,6 +96,7 @@ impl DataPlane {
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
+            metrics,
         }
     }
 
@@ -165,6 +181,10 @@ impl DataPlane {
                 (wg, disco, stun)
             },
         );
+
+        self.metrics.rx_pkts_wg.add(wireguard.len());
+        self.metrics.rx_pkts_disco.add(disco.len());
+        self.metrics.rx_pkts_stun.add(stun.len());
 
         let ts_tunnel::RecvResult { to_local, to_peers } =
             self.wireguard.recv(Instant::now(), wireguard);
