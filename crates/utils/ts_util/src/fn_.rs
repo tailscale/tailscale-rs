@@ -66,12 +66,14 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn test_fn_sync0() {
         let f = fn_sync0(|| ());
         f();
     }
 
     #[test]
+    #[cfg(feature = "std")]
     #[should_panic]
     fn test_fn_sync0_panics() {
         let f = fn_sync0(|| ());
