@@ -24,8 +24,8 @@ pub mod underlay_router;
 pub use packet_ident::{PacketIdent, PacketType};
 
 metric_set! {
-    /// Metrics written by the [`DataPlane`].
-    pub struct DataplaneMetrics: "network" {
+    /// Dataplane underlay metrics
+    pub struct UnderlayMetrics: "underlay" {
         /// WireGuard packets received.
         pub rx_pkts_wg: Counter,
         /// Disco packets received.
@@ -79,12 +79,12 @@ pub struct DataPlane {
     /// Next event for the peer gc subsystem.
     pub peer_gc_next: Option<Handle<Subsystem>>,
 
-    metrics: Registered<DataplaneMetrics>,
+    underlay_metrics: Registered<UnderlayMetrics>,
 }
 
 impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
-    pub fn new(my_key: NodeKeyPair, metrics: Registered<DataplaneMetrics>) -> Self {
+    pub fn new(my_key: NodeKeyPair, underlay_metrics: Registered<UnderlayMetrics>) -> Self {
         DataPlane {
             wireguard: Endpoint::new(my_key),
             or_out: Default::default(),
@@ -96,7 +96,7 @@ impl DataPlane {
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
-            metrics,
+            underlay_metrics,
         }
     }
 
@@ -182,9 +182,9 @@ impl DataPlane {
             },
         );
 
-        self.metrics.rx_pkts_wg.add(wireguard.len());
-        self.metrics.rx_pkts_disco.add(disco.len());
-        self.metrics.rx_pkts_stun.add(stun.len());
+        self.underlay_metrics.rx_pkts_wg.add(wireguard.len());
+        self.underlay_metrics.rx_pkts_disco.add(disco.len());
+        self.underlay_metrics.rx_pkts_stun.add(stun.len());
 
         let ts_tunnel::RecvResult { to_local, to_peers } =
             self.wireguard.recv(Instant::now(), wireguard);

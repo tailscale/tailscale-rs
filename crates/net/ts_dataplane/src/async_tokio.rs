@@ -102,7 +102,7 @@ impl DataPlane {
     /// outgoing traffic, as tracked by the dataplane.
     pub fn new(
         my_key: NodeKeyPair,
-        metrics: Registered<crate::DataplaneMetrics>,
+        underlay_metrics: Registered<crate::UnderlayMetrics>,
     ) -> (
         Self,
         Rx<DiscoBatch>,
@@ -116,7 +116,7 @@ impl DataPlane {
         let (stun_tx, stun_rx) = mpsc::unbounded_channel();
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
-        let sync = crate::DataPlane::new(my_key, metrics);
+        let sync = crate::DataPlane::new(my_key, underlay_metrics);
 
         let dp = Self {
             underlay_down,
