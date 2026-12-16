@@ -6239,6 +6239,7 @@ dependencies = [
  "measured",
  "metrics",
  "metrics-exporter-prometheus",
+ "portable-atomic",
  "prometheus",
  "prometheus-client",
 ]
