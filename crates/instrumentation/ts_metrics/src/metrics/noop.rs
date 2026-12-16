@@ -4,12 +4,10 @@ use crate::{metrics::Metric, snapshot::Snapshot};
 pub struct Counter;
 
 impl Counter {
-    /// Increments the counter by 1.
-    #[inline]
+    /// Does nothing, because metrics are disabled.
     pub fn inc(&self) {}
 
-    /// Adds `n` to the counter.
-    #[inline]
+    /// Does nothing, because metrics are disabled.
     pub fn add(&self, _n: usize) {}
 }
 

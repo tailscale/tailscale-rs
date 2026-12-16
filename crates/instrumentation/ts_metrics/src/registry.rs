@@ -184,7 +184,6 @@ pub struct Registered<T: MetricSet> {
 impl<T: MetricSet> Deref for Registered<T> {
     type Target = T;
 
-    #[inline]
     fn deref(&self) -> &T {
         &self.shard
     }

@@ -12,7 +12,7 @@ use crate::{
 /// only correct if one thread at a time writes a given counter. Concurrent writers don't cause UB
 /// but will lose increments.
 ///
-/// Wraps around on overflow.
+/// Wraps around on overflow. If you do overflow a u64 you get a prize.
 pub struct Counter {
     id: u32,
     value: AtomicU64,
@@ -20,14 +20,11 @@ pub struct Counter {
 
 impl Counter {
     /// Increments the counter by 1.
-    #[inline]
     pub fn inc(&self) {
         self.add(1);
     }
 
     /// Adds `n` to the counter.
-    #[inline]
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     pub fn add(&self, n: usize) {
         let v = self.value.load(Ordering::Relaxed);
         self.value.store(v.wrapping_add(n as _), Ordering::Relaxed);
