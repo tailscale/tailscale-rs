@@ -11,15 +11,6 @@ use crate::netcore::{
     },
 };
 
-/// Maximum number of pending TCP closes considered "normal", after which we should log a warning.
-///
-/// A [`Netstack`] should be calling [`Netstack::drain_tcp_closes()`] at the same/higher rate than
-/// pending TCP closes are being enqueued, such that [`Netstack::pending_tcp_closes`] is not
-/// regularly growing. If the queue length exceeds this value, we're not draining the queue
-/// frequently enough, or we're not seeing sockets in the queue transitioning to the `CLOSED` state
-/// rapidly enough. Either is a problem; this value is a crude way of warning about it.
-const WARN_PENDING_CLOSES: usize = 10000;
-
 /// Opaque handle to a TCP listener.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ListenerHandle(usize);
@@ -43,12 +34,13 @@ pub struct TcpListenerState {
     /// `SYN-ACK`, and is awaiting an `ACK` to complete the handshake.
     ///
     /// Note that sockets in this queue can [transition back to the `LISTEN` state if the remote
-    /// replies with a `RST` rather than an `ACK`](https://www.rfc-editor.org/rfc/rfc793#page-70).
-    /// Sockets that return to `LISTEN` should be removed from this queue/dropped (not `close()`d);
-    /// the listener has already opened a new socket in the `LISTEN` state. Sockets in this queue
-    /// can also [transition to the `CLOSE_WAIT` state if the remote half-closes their side of the
-    /// connection with a `FIN`](https://www.rfc-editor.org/info/rfc9293/#section-3.6); half-closed
-    /// sockets should be treated identically to `ESTABLISHED` sockets.
+    /// replies with a `RST` rather than an
+    /// `ACK`](https://www.rfc-editor.org/info/rfc9293/#section-3.10.7.4).
+    /// Sockets that return to `LISTEN` are aborted and removed from this queue; the listener has
+    /// already opened a new socket in the `LISTEN` state. Sockets in this queue can also
+    /// [transition to the `CLOSE_WAIT` state if the remote half-closes their side of the connection
+    /// with a `FIN`](https://www.rfc-editor.org/info/rfc9293/#section-3.6); half-closed sockets
+    /// should be treated identically to `ESTABLISHED` sockets.
     half_open_queue: VecDeque<SocketHandle>,
 
     /// Sockets which have transitioned from `SYN-RECEIVED` (half-open) to `ESTABLISHED`
@@ -152,16 +144,15 @@ impl Netstack {
                             // socket. However, this function does not move the socket through the
                             // accept loop and surface data to callers, as it has no handle to the
                             // socket in its queues.
-                            tracing::trace!("half-open socket moved to LISTEN, closing");
-                            sock.close();
+                            tracing::trace!("half-open socket moved to LISTEN, aborting");
+                            sock.abort();
                             self.pending_tcp_closes.push(*half_open);
-                            if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
-                                tracing::warn!("large number of pending closes");
-                            }
                             false
                         }
                         _ => {
-                            tracing::warn!("half-open socket in unexpected state, dropping");
+                            tracing::warn!("half-open socket in unexpected state, aborting");
+                            sock.abort();
+                            self.pending_tcp_closes.push(*half_open);
                             false
                         }
                     }
@@ -183,12 +174,9 @@ impl Netstack {
                     .entered();
 
                     if !matches!(&state, tcp::State::Established | tcp::State::CloseWait) {
-                        tracing::warn!(?state, "accept socket in unexpected state, closing");
-                        sock.close();
+                        tracing::warn!(?state, "accept socket in unexpected state, aborting");
+                        sock.abort();
                         self.pending_tcp_closes.push(accept);
-                        if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
-                            tracing::warn!("large number of pending closes");
-                        }
                         continue;
                     }
 
@@ -218,7 +206,7 @@ impl Netstack {
                     .socket_set
                     .get_mut::<tcp::Socket>(listener.current_socket_handle);
 
-                sock.close();
+                sock.abort();
 
                 self.pending_tcp_closes.push(listener.current_socket_handle);
 
@@ -229,7 +217,7 @@ impl Netstack {
                     .copied();
                 for pending_accept in accept_handles {
                     let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
-                    sock.close();
+                    sock.abort();
 
                     self.pending_tcp_closes.push(pending_accept);
                 }
@@ -285,7 +273,7 @@ impl Netstack {
                         accept_queue_len = listener.accept_queue.len(),
                         listening_on = %listener.local_endpoint,
                         "partially-established listening socket reset or closed");
-                    sock.close();
+                    sock.abort();
                     self.pending_tcp_closes.push(listener.current_socket_handle);
                 }
             }

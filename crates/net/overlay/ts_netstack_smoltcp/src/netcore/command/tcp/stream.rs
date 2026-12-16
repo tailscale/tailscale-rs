@@ -1,8 +1,10 @@
 //! Messages for TCP streams.
 
+use alloc::sync::Arc;
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
+    sync::atomic::AtomicBool,
 };
 
 use bytes::Bytes;
@@ -58,12 +60,28 @@ pub enum Command {
         buf: Bytes,
     },
 
-    /// Close this connection.
+    /// Close or abort this connection, then drop it.
     ///
-    /// This message causes the connection to enter the closing state, but responds
-    /// immediately -- the netstack does not wait to respond until the state machine
-    /// finishes closing gracefully (this occurs in the background).
-    Close,
+    /// Responds immediately; the close/abort process is handled in the background. The stream must
+    /// not be used after this command is sent.
+    Drop {
+        /// If `false`, any data still queued for transmission is sent, followed by stepping the
+        /// socket's state machine to a `CLOSED` state. If `true`, any queued data in either
+        /// direction is dropped and a `RST` is sent to the remote. Either way, the socket is freed
+        /// after it reaches the `CLOSED` state.
+        abort: bool,
+
+        /// Set to `true` once the netstack processes a `Drop` command for the sending `TcpStream`.
+        /// Prevents a potential panic or close/abort of the incorrect socket due to a
+        /// double-delivery of a `Drop` command. See `TcpStream::dropped` for details.
+        dropped: Arc<AtomicBool>,
+    },
+
+    /// Half-close this connection.
+    ///
+    /// Closes the write-half of this connection but leaves the read-half open, allowing bytes to
+    /// be received from, but not sent to, the remote.
+    Shutdown,
 }
 
 impl Debug for Command {
@@ -79,7 +97,12 @@ impl Debug for Command {
                 .finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
             Self::Send { buf } => f.debug_struct("Send").field("buf_len", &buf.len()).finish(),
-            Self::Close => f.write_str("Close"),
+            Self::Drop { abort, dropped } => f
+                .debug_struct("Drop")
+                .field("abort", abort)
+                .field("dropped", dropped)
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
         }
     }
 }
