@@ -4,8 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aead::{AeadInOut, array::SliceExt};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
+use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, UnboundKey};
 use ts_packet::PacketMut;
 use ts_time::{Handle, TimeRange};
 use zerocopy::{
@@ -22,6 +21,14 @@ use crate::{
 };
 
 type SessionKey = chacha20poly1305::Key;
+
+fn transport_cipher(key: &SessionKey) -> LessSafeKey {
+    // `UnboundKey::new` only fails if the key length is wrong for the algorithm, and
+    // `SessionKey` is statically 32 bytes.
+    let key = UnboundKey::new(&CHACHA20_POLY1305, key.as_slice())
+        .expect("session key is the right length for ChaCha20-Poly1305");
+    LessSafeKey::new(key)
+}
 
 /// A generator of monotonically increasing 64-bit nonces.
 #[derive(Default)]
@@ -105,9 +112,11 @@ impl From<u64> for Nonce {
     }
 }
 
-impl AsRef<chacha20poly1305::Nonce> for Nonce {
-    fn as_ref(&self) -> &chacha20poly1305::Nonce {
-        self.as_bytes().as_hybrid_array().unwrap()
+impl From<Nonce> for aws_lc_rs::aead::Nonce {
+    fn from(n: Nonce) -> Self {
+        // `transmute!` checks at compile time that `Nonce` is exactly `NONCE_LEN` bytes.
+        let bytes: [u8; NONCE_LEN] = zerocopy::transmute!(n);
+        aws_lc_rs::aead::Nonce::assume_unique_for_key(bytes)
     }
 }
 
@@ -136,7 +145,7 @@ pub const SESSION_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
 /// Established session that can only receive.
 pub struct ReceiveSession {
-    cipher: ChaCha20Poly1305,
+    cipher: LessSafeKey,
     session_handle: SessionHandle,
     expiry: Instant,
     window: ReplayWindow,
@@ -162,7 +171,7 @@ impl ReceiveSession {
         let expiry = now + SESSION_LIFETIME;
 
         ReceiveSession {
-            cipher: ChaCha20Poly1305::new(&key),
+            cipher: transport_cipher(&key),
             session_handle,
             expiry,
             window: ReplayWindow::default(),
@@ -220,16 +229,19 @@ impl ReceiveSession {
         let nonce = Nonce::from(header.nonce);
         pkt.truncate_front(size_of_val(header));
 
-        match self.cipher.decrypt_in_place(nonce.as_ref(), &[], pkt) {
-            Ok(_) => {
+        let plaintext_len = match self.cipher.open_in_place(nonce.into(), Aad::empty(), pkt) {
+            Ok(buf) => {
                 self.window.set(counter);
-                true
+                buf.len()
             }
             Err(e) => {
                 tracing::error!(err = %e, "decryption failed");
-                false
+                return false;
             }
-        }
+        };
+
+        pkt.truncate(plaintext_len);
+        true
     }
 
     /// Return the session ID that will appear on received packets meant for this session.
@@ -248,7 +260,7 @@ pub struct BidiSession {
     recv: ReceiveSession,
 
     send_id: SessionId,
-    send_cipher: ChaCha20Poly1305,
+    send_cipher: LessSafeKey,
     send_nonce: NonceGenerator,
 
     is_initiator: bool,
@@ -273,7 +285,7 @@ impl BidiSession {
                 now,
             ),
             send_id: initiator_to_responder_id,
-            send_cipher: ChaCha20Poly1305::new(&keys.initiator_to_responder),
+            send_cipher: transport_cipher(&keys.initiator_to_responder),
             send_nonce: Default::default(),
             is_initiator: true,
         }
@@ -297,7 +309,7 @@ impl BidiSession {
                 now,
             ),
             send_id: responder_to_initiator_id,
-            send_cipher: ChaCha20Poly1305::new(&keys.responder_to_initiator),
+            send_cipher: transport_cipher(&keys.responder_to_initiator),
             send_nonce: Default::default(),
             is_initiator: false,
         }
@@ -312,15 +324,18 @@ impl BidiSession {
         let packets = packets.into_iter();
         let nonce = self.send_nonce.batch(packets.len());
         for (packet, nonce) in packets.zip(nonce) {
-            // Session encryption only fails if the provided packet can't grow, which ours can.
-            self.send_cipher
-                .encrypt_in_place(nonce.as_ref(), &[], packet)
-                .unwrap();
             let header = TransportDataHeader {
                 receiver_id: self.send_id,
                 nonce: nonce.counter,
                 ..Default::default()
             };
+            // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
+            // far beyond any packet.
+            let tag = self
+                .send_cipher
+                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
+                .expect("packet fits within the AEAD's per-nonce length limit");
+            packet.extend_from_slice(tag.as_ref());
             packet.grow_front(size_of_val(&header));
             // Write only fails if the packet is too small, and we just extended it to have
             // enough space.
