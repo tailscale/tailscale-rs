@@ -218,6 +218,8 @@ ts_keys.workspace = true
 
 axum = { version = "0.8", optional = true }
 bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 rand.workspace = true
 ratatui = { version = "0.30", optional = true }
 # exclude rsa to avoid https://rustsec.org/advisories/RUSTSEC-2023-0071
@@ -226,6 +228,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs"] }
+tower-service = { version = "0.3", optional = true }
 tracing.workspace = true
 url.workspace = true
 cfg-if.workspace = true
@@ -236,6 +239,7 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Security",
 [dev-dependencies]
 # Dependencies for examples
 clap = { workspace = true, features = ["derive", "env", "string"] }
+http-body-util.workspace = true
 include_dir = "0.7"
 itertools.workspace = true
 jiff.workspace = true
@@ -256,11 +260,16 @@ workspace = true
 # Enable the `axum` module, which enables you to run an `axum` HTTP server on top of a tailscale TCP
 # listener.
 axum = ["dep:axum"]
+hyper = ["dep:http", "dep:tower-service", "dep:hyper-util", "hyper-util/client-legacy", "hyper-util/tokio"]
 ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
 
 [[example]]
 name = "axum"
 required-features = ["axum"]
+
+[[example]]
+name = "hyper"
+required-features = ["hyper"]
 
 [[example]]
 name = "peer_ping"
