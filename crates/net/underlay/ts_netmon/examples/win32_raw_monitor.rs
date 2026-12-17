@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WinSock::AF_UNSPEC,
             Some(addr_cb),
             None,
-            false,
+            0,
             &mut addr_notif,
         )
         .ok()?
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WinSock::AF_UNSPEC,
             Some(interface_cb),
             None,
-            false,
+            0,
             &mut interface_notif,
         )
         .ok()?
