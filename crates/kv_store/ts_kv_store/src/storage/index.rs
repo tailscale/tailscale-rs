@@ -16,7 +16,7 @@ use crate::{
     transactions::TxnId,
 };
 
-/// How base keys for are stored in a multi-index.
+/// How base keys are stored in a multi-index.
 #[doc(hidden)]
 pub type MultiIndexKeys<B> = SmallVec<[B; 4]>;
 
