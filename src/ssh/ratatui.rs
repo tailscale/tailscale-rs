@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
 use russh::{ChannelId, Sig, server::Handle};
 
@@ -38,7 +36,7 @@ pub struct RatatuiTerm<Io> {
     channel_id: ChannelId,
     session: Handle,
     term: Terminal<Backend>,
-    dev: Arc<Device>,
+    dev: Device,
     io: Io,
 }
 
@@ -88,7 +86,7 @@ where
         rt: tokio::runtime::Handle,
         channel_id: ChannelId,
         session: Handle,
-        dev: Arc<Device>,
+        dev: Device,
     ) -> Result<Self, Self::Error> {
         let mut term = Self {
             term: make_term(rt, session.clone(), channel_id)?,

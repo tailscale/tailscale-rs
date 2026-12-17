@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Once},
+    sync::{LazyLock, Once},
 };
 
 use rustler::{Encoder, NifResult, ResourceArc, Term};
@@ -37,7 +37,7 @@ mod atoms {
 }
 
 struct Device {
-    inner: Arc<tailscale::Device>,
+    inner: tailscale::Device,
 }
 
 #[rustler::resource_impl]
@@ -81,9 +81,7 @@ fn connect<'env>(
             .await
             .map_err(term_err)?;
 
-        ok_arc(Device {
-            inner: Arc::new(dev),
-        })
+        ok_arc(Device { inner: dev })
     });
 
     dev.map(|d| d.encode(env))

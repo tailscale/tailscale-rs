@@ -46,7 +46,7 @@ pub use ratatui::{RatatuiApp, RatatuiEnv, RatatuiTerm};
 /// argument and skips the support for off-tailnet IP and Unix sockets.
 pub trait TailnetServer {
     /// Construct a new handler.
-    fn new_client(dev: Arc<crate::Device>, addr: SocketAddr) -> Self;
+    fn new_client(dev: crate::Device, addr: SocketAddr) -> Self;
 }
 
 impl crate::Device {
@@ -55,8 +55,13 @@ impl crate::Device {
     /// This is a minimal helper that just wires up the relevant pieces. All the
     /// authentication and actual SSH server logic must be implemented by the caller in
     /// the `TailnetServer` (`H`) and configured by `config`.
+    ///
+    /// Each connection holds a clone of `self` and outlives the returned future. To shut down the
+    /// device while clients may be connected, use [`Device::force_shutdown`][crate::Device::force_shutdown]
+    /// since [`Device::shutdown`][crate::Device::shutdown] will leave the device until the clients
+    /// disconnect.
     pub async fn serve_ssh<H>(
-        self: Arc<Self>,
+        &self,
         config: russh::server::Config,
         listen_addr: SocketAddr,
     ) -> Result<(), crate::Error>
@@ -98,8 +103,13 @@ impl crate::Device {
     ///
     /// Wrapper around [`serve_ssh`][crate::Device::serve_ssh] to specifically use
     /// [`ChannelServer`] around a [`RatatuiTerm`] using `App`.
+    ///
+    /// Each connection holds a clone of `self` and outlives the returned future. To shut down the
+    /// device while clients may be connected, use [`Device::force_shutdown`][crate::Device::force_shutdown]
+    /// since [`Device::shutdown`][crate::Device::shutdown] will leave the device until the clients
+    /// disconnect.
     pub async fn serve_ssh_tui<App>(
-        self: Arc<Self>,
+        &self,
         config: russh::server::Config,
         listen_addr: SocketAddr,
     ) -> Result<(), crate::Error>
