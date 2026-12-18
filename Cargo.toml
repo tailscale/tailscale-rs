@@ -59,6 +59,7 @@ rust-version = "1.92.0"
 
 [workspace.dependencies]
 aead = "0.6"
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = "0.23"
 blake2 = "0.11"
 bytes = "1"
