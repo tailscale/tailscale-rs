@@ -1,4 +1,3 @@
-use alloc::string::String;
 use core::{fmt, fmt::Write};
 
 /// Errors that may occur when parsing a string into a key type.
@@ -76,8 +75,9 @@ pub fn write_hex(key: &[u8; 32], prefix: &'static str, out: &mut impl Write) -> 
     Ok(())
 }
 
-pub fn to_hex_string(key: &[u8; 32], prefix: &'static str) -> String {
-    let mut ret = String::with_capacity(key_hex_str_len(prefix));
+#[cfg(feature = "serde")]
+pub fn to_hex_string(key: &[u8; 32], prefix: &'static str) -> alloc::string::String {
+    let mut ret = alloc::string::String::with_capacity(key_hex_str_len(prefix));
     write_hex(key, prefix, &mut ret).unwrap();
     ret
 }

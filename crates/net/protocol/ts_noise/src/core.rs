@@ -75,7 +75,7 @@ impl Aead {
             panic!("Aead used more than twice");
         }
         let mut ret = [0; 12];
-        ret[0] = self.nonce;
+        ret[4] = self.nonce;
         self.nonce += 1;
         ret
     }
