@@ -5,7 +5,7 @@ use smallvec::{SmallVec, smallvec};
 use ts_bart::{RouteModification, RoutingTable, RoutingTableExt};
 use ts_control::{DerpRegion, Node, StableNodeId};
 use ts_derp::RegionId;
-use ts_keys::{DiscoPublicKey, NodePublicKey};
+use ts_keys::NodePublicKey;
 use ts_kv_store::{
     TxnId,
     schema::index::{IndexMaintenance, MultiIndexRead, UniqueIndexRead},
@@ -24,7 +24,6 @@ ts_kv_store::store! {
             index(control_id: ts_control::NodeId = |node: &Node| Some(node.id); replace);
             index(hostname: String; replace);
             index(fqdn: String = |node: &Node| node.fqdn_opt(false); assert);
-            index(disco_key: DiscoPublicKey = |node: &Node| node.disco_key);
             index(
                 tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];
                 custom(BartIpIndex)
