@@ -65,6 +65,8 @@ int main(int argc, char** argv) {
         exit(EXIT_FAILURE);
     }
 
+    ts_init_tracing();
+
     /*
      * This example uses `ts_init_from_key_file`, which uses a `ts_config` set to defaults,  other
      * than the key state loaded from the given file.
@@ -76,6 +78,12 @@ int main(int argc, char** argv) {
         argv[2]
     );
     assert(dev);
+
+    static uint8_t URL[128];
+    if (!ts_is_authorized(dev, URL, 128)) {
+        printf("machine is not authorized, please visit: %s\n", (const char*) URL);
+        return EXIT_FAILURE;
+    }
 
     struct ts_sockaddr addr = {
         .sa_family = TS_AF_INET,

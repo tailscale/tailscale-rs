@@ -4,7 +4,7 @@ use core::{net::SocketAddr, time::Duration};
 
 use ts_netstack_smoltcp::{
     Netstack, WakingPipe, WakingPipeDev,
-    netcore::{Channel, HasChannel, NetstackControl},
+    netcore::{Channel, Error, HasChannel, NetstackControl},
     netsock::CreateSocket,
 };
 
@@ -55,21 +55,17 @@ fn listener_accepts_half_closed_connection() {
 
     let listener = server_ch.tcp_listen_blocking(server_ep).unwrap();
 
-    // Establish the connection, send a request, and drop the client to send a `FIN` from the client
-    // to the listener, all before calling accept_blocking() on the listener...
+    // Establish the connection, send a request, and half-close the client to send a `FIN` from the
+    // client to the listener, all before calling accept_blocking() on the listener...
     let client = client_ch
         .tcp_connect_blocking(client_ep, server_ep)
         .unwrap();
     client.send_blocking(b"request").unwrap();
-    // TODO (dylan): This should be a shutdown() (or equivalent) to half-close the client socket
-    //               rather than a full close with drop(), but we don't implement half-closes yet.
-    //               After https://github.com/tailscale/tailscale-rs/issues/474 merges, update this
-    //               test to half-close the client, send "response" from conn to client, and call
-    //               client.recv_blocking() to confirm the response.
-    drop(client);
+    client.shutdown_blocking().unwrap();
     std::thread::sleep(Duration::from_millis(10));
 
-    // ...so when we call accept_blocking(), the listener sees the socket in CLOSE_WAIT.
+    // ...so when we call accept_blocking(), the listener accepts the socket in CLOSE_WAIT from the
+    // start, and the stream can immediately be read.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(listener.accept_blocking()));
     let conn = rx
@@ -79,4 +75,20 @@ fn listener_accepts_half_closed_connection() {
     let mut buf = [0; 16];
     let n = conn.recv_blocking(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"request");
+
+    // Ensure the server can still send to the client, and the client can still receive from the
+    // server...
+    let mut buf = [0; 16];
+    conn.send_blocking(b"response").unwrap();
+    let n = client.recv_blocking(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"response");
+
+    // ...but the client can't send to the server, since it's been shutdown (half-closed)...
+    assert_eq!(
+        client.send_blocking(b"half-closed!"),
+        Err(Error::invalid_socket_state())
+    );
+
+    // ...and the server sees EOF from the client.
+    assert_eq!(conn.recv_blocking(&mut buf).unwrap(), 0);
 }

@@ -358,13 +358,34 @@ pub unsafe extern "C" fn ts_parse_ip(s: *const c_char, addr: &mut sockaddr) -> f
 pub extern "C" fn ts_sockaddr_set_port(addr: &mut sockaddr, port: u16) -> ffi::c_int {
     match addr.sa_family {
         AF_INET => {
-            unsafe { addr.sa_data.sockaddr_in }.sin_port = port;
+            addr.sa_data.sockaddr_in.sin_port = port;
             0
         }
         AF_INET6 => {
-            unsafe { addr.sa_data.sockaddr_in6 }.sin6_port = port;
+            addr.sa_data.sockaddr_in6.sin6_port = port;
             0
         }
         _ => -1,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn sockaddr_set_port() {
+        let addrs: &[SocketAddr] = &["1.2.3.4:0".parse().unwrap(), "[::1]:0".parse().unwrap()];
+
+        for &addr in addrs {
+            let mut addr = sockaddr::from(addr);
+
+            let result = ts_sockaddr_set_port(&mut addr, 53);
+            assert_eq!(result, 0);
+
+            let sa = SocketAddr::try_from(&addr).unwrap();
+
+            assert_eq!(sa.port(), 53);
+        }
     }
 }

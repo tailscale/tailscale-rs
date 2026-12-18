@@ -24,14 +24,22 @@
 int main(int argc, char** argv) {
     if (argc != 4) {
         puts(USAGE);
-        exit(EXIT_FAILURE);
+        return EXIT_FAILURE;
     }
+
+    ts_init_tracing();
 
     const struct ts_device* dev = ts_init_from_key_file(
         argv[1],
         argv[2]
     );
     assert(dev);
+
+    static uint8_t URL[128];
+    if (!ts_is_authorized(dev, URL, 128)) {
+        printf("machine is not authorized, please visit: %s\n", (const char*) URL);
+        return EXIT_FAILURE;
+    }
 
     ts_in_addr_t addrv4;
     ts_in6_addr_t addrv6;

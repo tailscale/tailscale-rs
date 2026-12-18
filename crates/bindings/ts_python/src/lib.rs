@@ -92,7 +92,7 @@ pub mod _internal {
                 .await
                 .map_err(py_value_err)?;
 
-            Ok(Device { dev: Arc::new(dev) })
+            Ok(Device { dev })
         })
     }
 }
@@ -100,7 +100,7 @@ pub mod _internal {
 /// Tailscale client.
 #[pyclass(frozen, module = "tailscale")]
 pub struct Device {
-    dev: Arc<ts::Device>,
+    dev: ts::Device,
 }
 
 #[pymethods]
