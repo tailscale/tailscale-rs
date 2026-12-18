@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-/// A measurement of a metric. `kind` and `id` are stable for different snapshots from the same
-/// [crate::MetricsRegistry]
+/// A measurement of a metric. `id`s are stable for different snapshots from the same
+/// [MetricsRegistry](crate::MetricsRegistry)
 #[derive(Copy, Clone, Debug)]
 pub struct Point {
     /// The id of the metric. Each time series (currently, a named metric) has a unique id.

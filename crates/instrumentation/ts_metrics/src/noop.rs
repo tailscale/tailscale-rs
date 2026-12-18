@@ -18,3 +18,5 @@ impl crate::Metric for Counter {
 
     fn accumulate(&self, _: &mut impl Snapshot) {}
 }
+
+impl crate::private::Sealed for Counter {}

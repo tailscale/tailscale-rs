@@ -46,3 +46,5 @@ impl Metric for Counter {
         snapshot.add_counter(self.id, self.value.load(Ordering::Relaxed));
     }
 }
+
+impl crate::private::Sealed for Counter {}
