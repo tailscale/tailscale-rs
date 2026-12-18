@@ -19,6 +19,9 @@ Put changes for the upcoming release here!
   address and left the argument unchanged.
 - Changed (ts_ffi): tracing is now disabled by default, and you must call `ts_init_tracing` to
   enable it.
+- Changed (ts_tunnel): use aws-lc-rs for session crypto instead of RustCrypto.
+  [#560](https://github.com/tailscale/tailscale-rs/pull/560)
+- Added (ts_metrics): performance counter library. [#558](https://github.com/tailscale/tailscale-rs/pull/558)
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
