@@ -8,6 +8,7 @@ mod keystate;
 mod macros;
 mod util;
 
+#[cfg(feature = "serde")]
 use alloc::string::ToString;
 use core::{
     fmt,
