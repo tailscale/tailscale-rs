@@ -62,12 +62,12 @@ impl ReceivedHandshake {
 
     /// Finalize the handshake and generate a response.
     ///
-    /// The response is written to `packet`, which must be exactly
-    /// [`ReceivedHandshake::RESP_SIZE`] bytes.
+    /// The response is written to `out`, which must be exactly [`ReceivedHandshake::RESP_SIZE`]
+    /// bytes.
     ///
     /// # Panics
     ///
-    /// If `packet` is the wrong size.
+    /// If `out` is the wrong size.
     pub fn finish(self, psk: &Psk, out: &mut [u8]) -> Session {
         let ephemeral = X25519KeyPair::random();
         self.finish_with_ephemeral(psk, ephemeral, out)
