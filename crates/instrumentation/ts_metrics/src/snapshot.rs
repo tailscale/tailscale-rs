@@ -1,18 +1,9 @@
 use std::collections::BTreeMap;
 
-/// All of the metric types supported by this crate.
-#[derive(Copy, Clone, Debug)]
-pub enum Kind {
-    /// A monotonic counter.
-    Counter,
-}
-
 /// A measurement of a metric. `kind` and `id` are stable for different snapshots from the same
-/// [crate::registry::MetricsRegistry]
+/// [crate::MetricsRegistry]
 #[derive(Copy, Clone, Debug)]
 pub struct Point {
-    /// What kind of metric this is.
-    pub kind: Kind,
     /// The id of the metric. Each time series (currently, a named metric) has a unique id.
     pub id: u32,
     /// The metric value.
@@ -20,10 +11,14 @@ pub struct Point {
 }
 
 /// Base trait for snapshots. [FullSnapshot] is the interesting and useful type for external code.
-/// This type is public only so that [crate::metric_set::MetricSet] implementations can see it.
-pub trait Snapshot: Send {
-    /// Add a point to a snapshot. The caller must ensure that `p.id` is valid.
-    fn add_point(&mut self, p: Point);
+/// This type is public only so that [crate::MetricSet] implementations can see it.
+pub trait Snapshot: Send + private::Sealed {
+    /// Add a counter value to this snapshot. Duplicates are summed together.
+    fn add_counter(&mut self, metric_id: u32, value: u64);
+}
+
+mod private {
+    pub trait Sealed {}
 }
 
 pub(crate) struct PartialSnapshot(BTreeMap<u32, u64>);
@@ -35,16 +30,15 @@ impl PartialSnapshot {
 }
 
 impl Snapshot for PartialSnapshot {
-    fn add_point(&mut self, p: Point) {
-        match p.kind {
-            Kind::Counter => self
-                .0
-                .entry(p.id)
-                .and_modify(|v| *v += p.value)
-                .or_insert(p.value),
-        };
+    fn add_counter(&mut self, metric_id: u32, value: u64) {
+        self.0
+            .entry(metric_id)
+            .and_modify(|v| *v += value)
+            .or_insert(value);
     }
 }
+
+impl private::Sealed for PartialSnapshot {}
 
 /// A snapshot of all metrics known to the [crate::registry::MetricsRegistry] at the time of creation.
 pub struct FullSnapshot(Vec<u64>);
@@ -56,11 +50,7 @@ impl FullSnapshot {
 
     pub(crate) fn add_partial(&mut self, other: &PartialSnapshot) {
         other.0.iter().for_each(|(id, v)| {
-            self.add_point(Point {
-                kind: Kind::Counter,
-                id: *id,
-                value: *v,
-            })
+            self.add_counter(*id, *v);
         })
     }
 
@@ -70,7 +60,6 @@ impl FullSnapshot {
             .iter()
             .enumerate()
             .map(|(id, v)| Point {
-                kind: Kind::Counter,
                 id: (id + 1) as u32,
                 value: *v,
             })
@@ -79,9 +68,11 @@ impl FullSnapshot {
 }
 
 impl Snapshot for FullSnapshot {
-    fn add_point(&mut self, p: Point) {
-        match p.kind {
-            Kind::Counter => self.0.get_mut(p.id as usize).map(|v| *v += p.value),
-        };
+    fn add_counter(&mut self, metric_id: u32, value: u64) {
+        if let Some(v) = self.0.get_mut(metric_id as usize) {
+            *v += value;
+        }
     }
 }
+
+impl private::Sealed for FullSnapshot {}

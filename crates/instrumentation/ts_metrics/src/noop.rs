@@ -1,6 +1,6 @@
-use crate::{metrics::Metric, snapshot::Snapshot};
+use crate::Snapshot;
 
-/// A monotonic counter. The `metrics` feature is disabled, so this is a no-op.
+/// A no-op counter that discards all events. Used when the `metrics` feature is disabled.
 pub struct Counter;
 
 impl Counter {
@@ -11,7 +11,7 @@ impl Counter {
     pub fn add(&self, _n: usize) {}
 }
 
-impl Metric for Counter {
+impl crate::Metric for Counter {
     fn __zeroed(_metric_id: u32) -> Self {
         Counter
     }

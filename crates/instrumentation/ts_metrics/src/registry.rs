@@ -8,7 +8,7 @@ use std::{
 use crossbeam_utils::CachePadded;
 
 use crate::{
-    metric_set::MetricSet,
+    MetricSet,
     snapshot::{FullSnapshot, PartialSnapshot},
 };
 

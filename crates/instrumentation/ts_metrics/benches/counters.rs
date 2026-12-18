@@ -23,10 +23,7 @@
 use std::sync::LazyLock;
 
 use divan::{Bencher, black_box};
-use ts_metrics::{
-    metric_set,
-    registry::{MetricsRegistry, Registered},
-};
+use ts_metrics::{MetricsRegistry, Registered, metric_set};
 
 fn main() {
     metrics_exporter_prometheus::PrometheusBuilder::new()
