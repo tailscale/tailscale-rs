@@ -56,7 +56,7 @@ impl FullSnapshot {
 
     /// Create a copy of the points stored in this snapshot.
     pub fn points(&self) -> Vec<Point> {
-        self.0[1..]
+        self.0[1..] // Metric ids start from 1 (see MetricIdRegistry::default for why) so index 0 is always junk
             .iter()
             .enumerate()
             .map(|(id, v)| Point {

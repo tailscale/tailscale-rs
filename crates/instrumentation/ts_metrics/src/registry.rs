@@ -71,6 +71,8 @@ impl MetricIdRegistry {
 impl Default for MetricIdRegistry {
     fn default() -> Self {
         MetricIdRegistry {
+            // logtail expects metric ids >= 1 and not needing to maintain a mapping is really
+            // convenient. So, metric ids start from 1.
             next_id: 1,
             id_map: HashMap::new(),
             name_map: HashMap::new(),
