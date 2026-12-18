@@ -1,0 +1,149 @@
+cabal-version:      3.14
+name:               tailscale
+version:            0.8.0.0
+build-type:         Hooks
+synopsis:           Haskell bindings to tailscale-rs
+description:
+    Userspace tailscale client built on top of C FFI bindings to tailscale-rs.
+license:            BSD-3-Clause
+category:           Network
+extra-source-files:
+    cbits/*.h
+    Setup/**/*.hs
+data-files:
+    examples/http/index.html
+    examples/http/assets/*.png
+    examples/http/assets/*.jpg
+    examples/http/assets/*.css
+    examples/http/assets/*.js
+maintainer:         Tailscale Rust Authors <rust@tailscale.com>
+
+flag rust-workspace
+    description:
+        Build ts_ffi from the local Cargo workspace instead of crates.io.
+    default:     False
+    manual:      True
+
+flag unstable-warp
+    description:
+        Enable bindings for running warp on top of Tailscale TCP sockets.
+        Uses Warp's Internal API, so is unstable and may break.
+    default:        False
+    manual:         True
+
+custom-setup
+    setup-depends:
+        , aeson        ^>=2.3
+        , base         >=4.18 && <5
+        , binary       ^>=0.8
+        , bytestring   ^>=0.12
+        , Cabal        ^>=3.16
+        , Cabal-hooks  ^>=3.16
+        , directory    ^>=1.3
+        , filepath     ^>=1.5
+        , process      ^>=1.6
+
+common shared
+    default-language: GHC2021
+    ghc-options:      -Wall
+
+library
+    import:          shared
+    hs-source-dirs:  src
+    exposed-modules:
+        Network.Tailscale
+        Network.Tailscale.Device
+        Network.Tailscale.HTTP.Client
+        Network.Tailscale.TCP.Stream
+        Network.Tailscale.TCP.Listener
+        Network.Tailscale.UDP
+    other-modules:
+        Network.Tailscale.Error
+        Network.Tailscale.Address
+        Network.Tailscale.Device.Internal
+        Network.Tailscale.FFI
+        Network.Tailscale.FFI.Config
+        Network.Tailscale.FFI.KeyState
+        Network.Tailscale.FFI.SockAddr
+        Network.Tailscale.TCP.Stream.Internal
+        -- Written by the cargo pre-build rule in SetupHooks.hs. It also exists so
+        -- that the rule is "demanded": Cabal only runs pre-build rules reachable
+        -- from a rule that produces a declared autogen module.
+        Network.Tailscale.FFI.BuildInfo
+    autogen-modules: Network.Tailscale.FFI.BuildInfo
+    build-depends:
+        , base        >=4.18 && <5
+        , text        ^>=2.1
+        , bytestring  ^>=0.12
+        , network     ^>=3.2
+        , iproute     ^>=1.8
+        , http-client ^>=0.7
+        , tls         ^>=2.7
+
+    c-sources:       cbits/ts_haskell.c
+    include-dirs:    cbits
+
+    -- Dev only: makes Rust workspace edits trigger a rebuild of this package
+    -- (see ../../../ts-haskell-dev-watch.cabal).
+    if flag(rust-workspace)
+        build-depends: ts-haskell-dev-watch
+
+    if flag(unstable-warp)
+        build-depends:
+            , warp        ^>=3.4
+            , wai         ^>=3.2
+            , stm         ^>=2.5
+        exposed-modules: Network.Tailscale.HTTP.Warp
+        cpp-options: -DTAILSCALE_WARP
+
+    -- Rust (current stable) emits `-exclude-symbols:` .drectve directives that
+    -- lld < 16 rejects. GHC 9.10.3's Windows toolchain bundles lld 14.0.6;
+    -- 9.14.2's bundles 20.1.7. base-4.22 == GHC 9.14.
+    if os(windows)
+        build-depends: base >=4.22
+
+test-suite unit-test
+    import: shared
+    type: exitcode-stdio-1.0
+    main-is: Driver.hs
+    hs-source-dirs:
+        test
+    other-modules:
+        Network.Tailscale.BuildInfoTest
+        Network.Tailscale.DeviceTest
+        Network.Tailscale.TCPTest
+        Network.Tailscale.UDPTest
+        Test.Tailscale.Util
+    ghc-options: -threaded -rtsopts -with-rtsopts=-N
+    build-depends:
+        , tailscale
+        , base         >=4.7  && <5
+        , directory    ^>=1.3
+        , filepath     ^>=1.5
+        , temporary    ^>=1.3
+        , iproute      ^>=1.8
+        , tasty
+        , tasty-hunit
+        , tasty-discover
+        , tasty-expected-failure
+    build-tool-depends:
+        tasty-discover:tasty-discover
+
+executable ts-haskell-example-http
+    import:         shared
+    hs-source-dirs: examples/http
+    main-is:        Main.hs
+    ghc-options:    -threaded
+    other-modules:
+        Paths_tailscale
+    build-depends:
+        , base        >=4.18 && <5
+        , bytestring  >=0.12
+        , directory   ^>=1.3
+        , filepath    ^>=1.5
+        , text        ^>=2.1
+        , tailscale
+        , iproute     ^>=1.8
+        , warp        ^>=3.4
+        , wai         ^>=3.2
+        , http-types  ^>=0.12

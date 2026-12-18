@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+    <title>ts-haskell</title>
+    <link rel="stylesheet" href="assets/index.css"/>
+    <script type="module">
+        const count = document.querySelector('#count');
+
+        setInterval(async () => {
+            const resp = await fetch('/count', {
+                method: 'POST',
+                signal: AbortSignal.timeout(500),
+            });
+
+            const body = await resp.json();
+            count.innerHTML = body['count'].toString();
+        }, 1000);
+    </script>
+</head>
+
+<body>
+<main>
+    <div>
+        <h1><code>ts-haskell</code></h1>
+
+        <p>
+            This page was served by <a href="https://hackage-content.haskell.org/package/warp"><code>warp</code></a> over
+            <a href="https://hackage-content.haskell.org/package/tailscale"><code>ts_haskell</code></a>.
+        </p>
+
+        <span>
+            Count: <span id="count"></span>
+        </span>
+    </div>
+
+    <img src="assets/Tailscale_icon_reversed.png" id="ts_logo"/>
+</main>
+</body>
+</html>

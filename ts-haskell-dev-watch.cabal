@@ -1,0 +1,43 @@
+cabal-version: 3.14
+name:          ts-haskell-dev-watch
+version:       0
+build-type:    Simple
+synopsis:      Dev-only: Rust sources whose changes should rebuild ts-haskell.
+description:
+  cabal-install only rebuilds a local package when a file it monitors changes,
+  and it monitors exactly the files that would be in the package's sdist.
+  ts-haskell's sdist deliberately contains no Rust, so on its own an edit to
+  the workspace would leave `cabal build` "Up to date". When ts-haskell is
+  built with +rust-workspace (crates/bindings/ts_haskell/cabal.project) it
+  depends on this empty package, whose "sources" are the workspace's Rust
+  files; touching any of them rebuilds this, then ts-haskell, whose pre-build
+  rule re-runs cargo. Never published.
+
+  It has to live at the workspace root: cabal globs can't reach outside the
+  package directory. Cabal requires `**` to be the second-to-last component,
+  hence one entry per extension.
+
+extra-source-files:
+  Cargo.toml
+  Cargo.lock
+  rust-toolchain.toml
+  src/**/*.rs
+  crates/bindings/ts_ffi/**/*.rs
+  crates/bindings/ts_ffi/**/*.toml
+  crates/capabilities/**/*.rs
+  crates/capabilities/**/*.toml
+  crates/control_plane/**/*.rs
+  crates/control_plane/**/*.toml
+  crates/data_structures/**/*.rs
+  crates/data_structures/**/*.toml
+  crates/kv_store/**/*.rs
+  crates/kv_store/**/*.toml
+  crates/net/**/*.rs
+  crates/net/**/*.toml
+  crates/ts_runtime/**/*.rs
+  crates/ts_runtime/**/*.toml
+  crates/utils/**/*.rs
+  crates/utils/**/*.toml
+
+library
+  default-language: Haskell2010

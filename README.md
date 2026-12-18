@@ -18,6 +18,7 @@ The following instructions are for Rust! For other languages, see the language-s
 - [C](crates/bindings/ts_ffi/README.md)
 - [Elixir](crates/bindings/ts_elixir/README.md)
 - [Python](crates/bindings/ts_python/README.md)
+- [Haskell](crates/bindings/ts_haskell/README.md) (experimental, unpublished)
 
 Add this dependency line to your `Cargo.toml`:
 
@@ -117,7 +118,7 @@ These are features that we currently implement:
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
 - Language support
     - Rust API
-    - C, Elixir, and Python bindings
+    - C, Elixir, Python, and Haskell (experimental) bindings
 
 ### Coming Soon
 

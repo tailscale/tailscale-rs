@@ -16,3 +16,5 @@ ts_python/python/tailscale/*.so
 *.dll
 *.lib
 tailscale.h
+# cabal
+dist-newstyle/
