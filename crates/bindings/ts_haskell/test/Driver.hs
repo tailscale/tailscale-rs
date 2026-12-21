@@ -1,0 +1,1 @@
+{-# OPTIONS_GHC -F -pgmF tasty-discover -optF --modules=*Test.hs -optF --ingredient=Test.Tailscale.Util.netIngredient -optF --ingredient=Test.Tailscale.Util.authIngredient -optF --ingredient=Test.Tailscale.Util.controlServerIngredient -optF --tree-display #-}
