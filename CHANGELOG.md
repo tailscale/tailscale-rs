@@ -2,23 +2,34 @@
 
 Record breaking or significant changes here. All dates are UTC.
 
-## Unreleased - December 2026
+## Unreleased - January 2027
 
 Put changes for the upcoming release here!
+
+## [0.8.0](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.0) - 2026-12-22
 
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
-  in a future release.
+  in a future
+  release. [#493](https://github.com/tailscale/tailscale-rs/pull/493), [#504](https://github.com/tailscale/tailscale-rs/pull/504)
 - **Breaking** (Rust API): `Device` can now be cloned. The semantics and return type of `Device::shutdown`
   have changed, and a `force_shutdown` method has been added. The `ssh` module now uses `Device` rather than
-  `Arc<Device>`.
+  `Arc<Device>`. [#545](https://github.com/tailscale/tailscale-rs/pull/545)
 - Added (ts_netstack_smoltcp): support for explicitly half-closing and aborting TCP
   streams. [#525](https://github.com/tailscale/tailscale-rs/pull/525)
-- Fixed (ts_ffi): `ts_sockaddr_set_port` now sets the port; it previously assigned to a copy of the
+- Added (ts_ffi): `ts_is_authorized` exposes support for
+  `Device::is_authorized`. [#573](https://github.com/tailscale/tailscale-rs/pull/573)
   address and left the argument unchanged.
+- Fixed (ts_ffi): `ts_sockaddr_set_port` now sets the port; it previously assigned to a copy of the
+  address and left the argument unchanged. [#571](https://github.com/tailscale/tailscale-rs/pull/571)
+- Fixed (ts_runtime): UDP sockets for direct connections now reuse the existing receive buffer rather than
+  allocating a 64K buffer for each packet. Thanks to @leojrfs for the
+  report! [#491](https://github.com/tailscale/tailscale-rs/pull/491)
+- Changed (ts_tunnel): `aws-lc-rs` is now used for ChaCha20-Poly1305 encryption for better performance on
+  ARM devices. [#560](https://github.com/tailscale/tailscale-rs/pull/560)
 - Changed (ts_ffi): tracing is now disabled by default, and you must call `ts_init_tracing` to
-  enable it.
+  enable it. [#574](https://github.com/tailscale/tailscale-rs/pull/574)
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
