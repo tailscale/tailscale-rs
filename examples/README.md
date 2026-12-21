@@ -22,6 +22,10 @@ Brief descriptions and links to each example.
 
 An `axum`-based HTTP server that serves a simple webpage over the tailnet.
 
+### [Hyper](hyper)
+
+An HTTP client which uses the Hyper legacy client to fetch a URL from a tailnet peer.
+
 ### [Peer Ping](peer_ping)
 
 A UDP client that sends "hello" to a tailnet peer on a configurable interval.

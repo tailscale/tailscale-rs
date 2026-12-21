@@ -82,6 +82,8 @@
 //!
 //! - `axum`: enables the [`axum`] module, which enables you to run an [`axum` HTTP server] on top
 //!   of a [`netstack::TcpListener`].
+//! - `hyper`: enables the [`hyper`] module, which enables running a [Hyper legacy client] using
+//!   [`netstack::TcpStream`]s.
 //!
 //! ## Platform Support
 //!
@@ -120,6 +122,7 @@
 //! [`examples/`]: https://github.com/tailscale/tailscale-rs/blob/main/examples/README.md
 //! [open an issue]: https://github.com/tailscale/tailscale-rs/issues
 //! [`axum` HTTP server]: https://docs.rs/axum/latest/axum/
+//! [Hyper legacy client]: https://docs.rs/hyper-util/latest/hyper_util/client/legacy/index.html
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -143,6 +146,8 @@ use ts_runtime::{Spawn, control_runner::AuthResponse};
 pub mod axum;
 pub mod config;
 mod error;
+#[cfg(feature = "hyper")]
+pub mod hyper;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 

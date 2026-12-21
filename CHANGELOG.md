@@ -19,6 +19,8 @@ Put changes for the upcoming release here!
   address and left the argument unchanged.
 - Changed (ts_ffi): tracing is now disabled by default, and you must call `ts_init_tracing` to
   enable it.
+- Added (Rust API): support for using a Tailscale TCP stream in a Hyper legacy client (requires the
+  `hyper` feature).
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
