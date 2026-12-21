@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WinSock::AF_UNSPEC,
             Some(route_cb),
             null(),
-            false,
+            0,
             &mut route_notif,
         )
         .ok()?
