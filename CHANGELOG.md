@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+## [0.8.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.1) - 2026-12-22
+
+- Fixed: created the `ts_kv_store_kameo` crate that prevented publishing `0.8.0` to crates.io.
+- Fixed: updated erlef/setup-beam action that prevented publishing `0.8.0` to hex.pm.
+
 ## [0.8.0](https://github.com/tailscale/tailscale-rs/releases/tag/v0.8.0) - 2026-12-22
 
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
