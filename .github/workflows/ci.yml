@@ -182,6 +182,16 @@ jobs:
         run: cargo publish --workspace --dry-run
         env:
           TS_FFI_BUILDRS_STRICT: 1
+      - name: Install mdbook
+        run: command -v mdbook || cargo binstall --no-confirm --force mdbook
+      - name: Install mdbook-linkcheck2
+        run: command -v mdbook-linkcheck2 || cargo binstall --no-confirm --force mdbook-linkcheck2
+      - name: Test user guide examples (cargo test)
+        working-directory: guide
+        run: cargo test --workspace --manifest-path=./examples/Cargo.toml --target-dir ./target
+      - name: Build user guide (mdbook build)
+        working-directory: guide
+        run: mdbook build
 
   publish:
     name: publish
