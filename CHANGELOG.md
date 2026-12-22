@@ -20,7 +20,6 @@ Put changes for the upcoming release here!
   streams. [#525](https://github.com/tailscale/tailscale-rs/pull/525)
 - Added (ts_ffi): `ts_is_authorized` exposes support for
   `Device::is_authorized`. [#573](https://github.com/tailscale/tailscale-rs/pull/573)
-  address and left the argument unchanged.
 - Fixed (ts_ffi): `ts_sockaddr_set_port` now sets the port; it previously assigned to a copy of the
   address and left the argument unchanged. [#571](https://github.com/tailscale/tailscale-rs/pull/571)
 - Fixed (ts_runtime): UDP sockets for direct connections now reuse the existing receive buffer rather than
