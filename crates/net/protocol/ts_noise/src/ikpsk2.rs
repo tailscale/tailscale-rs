@@ -62,12 +62,12 @@ impl ReceivedHandshake {
 
     /// Finalize the handshake and generate a response.
     ///
-    /// The response is written to `packet`, which must be exactly
-    /// [`ReceivedHandshake::RESP_SIZE`] bytes.
+    /// The response is written to `out`, which must be exactly [`ReceivedHandshake::RESP_SIZE`]
+    /// bytes.
     ///
     /// # Panics
     ///
-    /// If `packet` is the wrong size.
+    /// If `out` is the wrong size.
     pub fn finish(self, psk: &Psk, out: &mut [u8]) -> Session {
         let ephemeral = X25519KeyPair::random();
         self.finish_with_ephemeral(psk, ephemeral, out)
@@ -96,7 +96,7 @@ impl ReceivedHandshake {
 
 /// A partially completed handshake, where the peer is the handshake's responder.
 pub struct SentHandshake<P: Pod> {
-    state: State,
+    state: Box<State>,
     my_ephemeral: x25519_dalek::StaticSecret,
     _phantom: PhantomData<P>,
 }
@@ -146,7 +146,7 @@ impl<P: Pod> SentHandshake<P> {
             .seal(out.payload.as_mut_bytes(), &mut out.payload_tag); // payload
 
         SentHandshake {
-            state,
+            state: Box::new(state),
             my_ephemeral: my_ephemeral.private,
             _phantom: PhantomData,
         }
