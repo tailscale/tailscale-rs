@@ -23,7 +23,7 @@ Add this dependency line to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tailscale = { version = "0.7" }
+tailscale = { version = "0.8" }
 ```
 
 Examples of using the `tailscale` crate can be found in [`examples/`](examples/README.md).
@@ -124,6 +124,7 @@ These are features that we currently implement:
 These are features or efforts we have in the pipeline and are actively working towards, but provide no guarantees on
 timeline or completion:
 
+- Post-quantum cryptography equivalent to/interoperable with `tailscaled`/`tsnet`
 - DNS forwarding
 - Integrations with more HTTP client/server libraries
 - Peer lookups (addressing peers by hostname)
